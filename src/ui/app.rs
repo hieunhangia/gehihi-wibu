@@ -38,6 +38,7 @@ pub enum AppMessage {
     },
     AnimationTick(Instant),
     LocalCursorMoved(Point),
+    CycleWindowScale,
     DragWindow,
     CloseWindow,
     Runtime(UiRuntimeEvent),
@@ -57,6 +58,7 @@ pub struct DesktopApp {
     avatar_backend: Option<AvatarBackend>,
     avatar_load_seq: u64,
     avatar_loading: bool,
+    window_scale: theme::WindowScalePreset,
     last_tick: Option<Instant>,
     last_global_cursor_at: Option<Instant>,
 }
@@ -153,6 +155,7 @@ impl DesktopApp {
             avatar_backend,
             avatar_load_seq: 0,
             avatar_loading: false,
+            window_scale: theme::WindowScalePreset::OneX,
             last_tick: None,
             last_global_cursor_at: None,
         }
@@ -180,6 +183,15 @@ impl DesktopApp {
 
     pub fn avatar_pose(&self) -> AvatarPose {
         self.avatar_pose
+    }
+
+    pub fn window_scale(&self) -> theme::WindowScalePreset {
+        self.window_scale
+    }
+
+    pub fn cycle_window_scale(&mut self) -> theme::WindowScalePreset {
+        self.window_scale = self.window_scale.next();
+        self.window_scale
     }
 
     fn apply_loaded_avatar_asset(&mut self, asset: LoadedAvatarAsset) {
@@ -343,12 +355,8 @@ impl DesktopApp {
                 self.last_tick = Some(now);
                 self.avatar_pose = self.avatar_animator.step(dt);
                 if let Some(AvatarBackend::ThreeDVrm { model, rig }) = &mut self.avatar_backend {
-                    let _ = rig.evaluate(
-                        model,
-                        &self.avatar_pose,
-                        dt,
-                        theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT,
-                    );
+                    let sz = self.window_scale.window_size();
+                    let _ = rig.evaluate(model, &self.avatar_pose, dt, sz.width / sz.height);
                 }
             }
             AppMessage::LocalCursorMoved(pt) => {
@@ -357,8 +365,9 @@ impl DesktopApp {
                         .last_global_cursor_at
                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))
                 {
-                    let cx = theme::WINDOW_WIDTH * 0.5;
-                    let cy = theme::WINDOW_HEIGHT * 0.42;
+                    let sz = self.window_scale.window_size();
+                    let cx = sz.width * 0.5;
+                    let cy = sz.height * 0.42;
                     let x = ((pt.x - cx) / cx.max(1.0)).clamp(-1.0, 1.0);
                     let y = ((cy - pt.y) / cy.max(1.0)).clamp(-1.0, 1.0);
                     self.avatar_animator.set_gaze_target(GazeTarget {
@@ -367,6 +376,11 @@ impl DesktopApp {
                         active: true,
                     });
                 }
+            }
+            AppMessage::CycleWindowScale => {
+                let next_scale = self.cycle_window_scale();
+                let new_size = next_scale.window_size();
+                return window::latest().and_then(move |id| window::resize(id, new_size));
             }
             AppMessage::DragWindow => {
                 return window::latest().and_then(window::drag);
@@ -472,12 +486,8 @@ impl DesktopApp {
                         return Task::none();
                     }
                     self.last_global_cursor_at = Some(Instant::now());
-                    let gaze = cursor_to_gaze(
-                        sample,
-                        self.avatar_anchor,
-                        theme::WINDOW_WIDTH,
-                        theme::WINDOW_HEIGHT,
-                    );
+                    let sz = self.window_scale.window_size();
+                    let gaze = cursor_to_gaze(sample, self.avatar_anchor, sz.width, sz.height);
                     self.avatar_animator.set_gaze_target(gaze);
                 }
                 UiRuntimeEvent::ScreenStateChanged { run_id, active } => {
@@ -539,18 +549,20 @@ impl DesktopApp {
         &'a self,
         map_app: impl Fn(AppMessage) -> M + Copy + 'a,
         on_cycle_corner: M,
+        on_cycle_scale: M,
         on_close: M,
     ) -> Element<'a, M> {
-        self.render_view(map_app, Some((on_cycle_corner, on_close)))
+        self.render_view(map_app, Some((on_cycle_corner, on_cycle_scale, on_close)))
     }
 
     fn render_view<'a, M: Clone + 'a>(
         &'a self,
         map_app: impl Fn(AppMessage) -> M + Copy + 'a,
-        overlay_controls: Option<(M, M)>,
+        overlay_controls: Option<(M, M, M)>,
     ) -> Element<'a, M> {
         let status = self.ui_state.derive_status();
         let palette = theme::status_palette(status.tone);
+        let compact = self.window_scale.is_compact();
         let bold_font = Font {
             weight: Weight::Bold,
             ..Font::DEFAULT
@@ -589,69 +601,104 @@ impl DesktopApp {
         let mapped_avatar_layer: Element<'a, M> = avatar_layer.map(map_app);
 
         // Compact Top HUD
-        let top_row_content = row![
-            container(space().width(7).height(7)).style(theme::dot_style(palette.dot)),
-            text(compact_status_label(status.kind))
-                .size(11)
+        let top_pill = if compact {
+            container(container(space().width(7).height(7)).style(theme::dot_style(palette.dot)))
+                .padding(Padding::from([5, 6]))
+                .style(theme::floating_pill_style)
+        } else {
+            let top_row_content = row![
+                container(space().width(7).height(7)).style(theme::dot_style(palette.dot)),
+                text(compact_status_label(status.kind))
+                    .size(11)
+                    .wrapping(text::Wrapping::None)
+                    .color(Color::WHITE),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+
+            container(top_row_content)
+                .padding(Padding::from([4, 7]))
+                .style(theme::floating_pill_style)
+        };
+
+        let mut action_pills = row![]
+            .spacing(if compact { 2 } else { 3 })
+            .align_y(Alignment::Center);
+
+        let (corner_msg, scale_msg, close_msg) = match overlay_controls {
+            Some((on_cycle_corner, on_cycle_scale, on_close)) => {
+                (Some(on_cycle_corner), on_cycle_scale, on_close)
+            }
+            None => (
+                None,
+                map_app(AppMessage::CycleWindowScale),
+                map_app(AppMessage::CloseWindow),
+            ),
+        };
+
+        if let Some(on_cycle_corner) = corner_msg {
+            let corner_icon = svg(icons::move_corner_icon())
+                .width(11)
+                .height(11)
+                .style(|_t, _s| svg::Style {
+                    color: Some(Color::WHITE),
+                });
+            let corner_btn = if compact {
+                button(corner_icon)
+                    .padding(Padding::from([3, 5]))
+                    .style(theme::floating_icon_button_style)
+                    .on_press(on_cycle_corner)
+            } else {
+                button(
+                    row![
+                        corner_icon,
+                        text("Đổi góc")
+                            .size(11)
+                            .wrapping(text::Wrapping::None)
+                            .color(Color::WHITE),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([4, 6]))
+                .style(theme::floating_icon_button_style)
+                .on_press(on_cycle_corner)
+            };
+
+            action_pills = action_pills.push(corner_btn);
+        }
+
+        let scale_btn = button(
+            text(self.window_scale.label())
+                .size(if compact { 10 } else { 11 })
+                .font(bold_font)
                 .wrapping(text::Wrapping::None)
                 .color(Color::WHITE),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center);
+        )
+        .padding(Padding::from(if compact { [2, 5] } else { [4, 6] }))
+        .style(theme::floating_icon_button_style)
+        .on_press(scale_msg);
 
-        let top_pill = container(top_row_content)
-            .padding(Padding::from([4, 8]))
-            .style(theme::floating_pill_style);
+        let close_icon_size = if compact { 11 } else { 12 };
+        let close_btn = button(
+            svg(icons::close_icon())
+                .width(close_icon_size)
+                .height(close_icon_size)
+                .style(|_t, _s| svg::Style {
+                    color: Some(Color::WHITE),
+                }),
+        )
+        .padding(Padding::from(if compact { [3, 5] } else { [4, 6] }))
+        .style(theme::floating_icon_button_style)
+        .on_press(close_msg);
 
-        let mut action_pills = row![].spacing(3).align_y(Alignment::Center);
-
-        if let Some((on_cycle_corner, on_close)) = overlay_controls {
-            let corner_btn = button(
-                svg(icons::move_corner_icon())
-                    .width(12)
-                    .height(12)
-                    .style(|_t, _s| svg::Style {
-                        color: Some(Color::WHITE),
-                    }),
-            )
-            .padding(Padding::from([4, 6]))
-            .style(theme::floating_icon_button_style)
-            .on_press(on_cycle_corner);
-
-            let close_btn = button(
-                svg(icons::close_icon())
-                    .width(12)
-                    .height(12)
-                    .style(|_t, _s| svg::Style {
-                        color: Some(Color::WHITE),
-                    }),
-            )
-            .padding(Padding::from([4, 6]))
-            .style(theme::floating_icon_button_style)
-            .on_press(on_close);
-
-            action_pills = action_pills.push(corner_btn).push(close_btn);
-        } else {
-            let close_btn = button(
-                svg(icons::close_icon())
-                    .width(12)
-                    .height(12)
-                    .style(|_t, _s| svg::Style {
-                        color: Some(Color::WHITE),
-                    }),
-            )
-            .padding(Padding::from([4, 6]))
-            .style(theme::floating_icon_button_style)
-            .on_press(map_app(AppMessage::CloseWindow));
-
-            action_pills = action_pills.push(close_btn);
-        }
+        action_pills = action_pills.push(scale_btn).push(close_btn);
 
         let top_bar = row![
             top_pill,
             space::horizontal(),
             container(action_pills)
-                .padding(Padding::from([2, 4]))
+                .padding(Padding::from(if compact { [2, 3] } else { [2, 4] }))
                 .style(theme::floating_pill_style),
         ]
         .spacing(4)
@@ -664,7 +711,9 @@ impl DesktopApp {
         if let Some(notice) = &self.notice {
             let notice_toast = container(
                 row![
-                    text(&notice.message).size(11).width(Length::Fill),
+                    text(&notice.message)
+                        .size(if compact { 9 } else { 11 })
+                        .width(Length::Fill),
                     button(
                         svg(icons::close_icon())
                             .width(11)
@@ -680,7 +729,7 @@ impl DesktopApp {
                 .spacing(4)
                 .align_y(Alignment::Center),
             )
-            .padding(Padding::from([5, 8]))
+            .padding(Padding::from(if compact { [3, 5] } else { [5, 8] }))
             .width(Length::Fill)
             .style(theme::notice_style(notice.kind));
 
@@ -708,25 +757,38 @@ impl DesktopApp {
             Color::WHITE
         };
 
-        let mut primary_btn = button(
-            row![
+        let mut primary_btn = if compact {
+            button(
                 svg(primary_icon)
-                    .width(13)
-                    .height(13)
+                    .width(12)
+                    .height(12)
                     .style(move |_t, _s| svg::Style {
                         color: Some(primary_ink),
                     }),
-                text(primary_label)
-                    .size(12)
-                    .font(bold_font)
-                    .wrapping(text::Wrapping::None)
-                    .color(primary_ink),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
-        )
-        .padding(Padding::from([6, 10]))
-        .style(theme::floating_icon_button_style);
+            )
+            .padding(Padding::from([5, 7]))
+            .style(theme::floating_icon_button_style)
+        } else {
+            button(
+                row![
+                    svg(primary_icon)
+                        .width(13)
+                        .height(13)
+                        .style(move |_t, _s| svg::Style {
+                            color: Some(primary_ink),
+                        }),
+                    text(primary_label)
+                        .size(12)
+                        .font(bold_font)
+                        .wrapping(text::Wrapping::None)
+                        .color(primary_ink),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding(Padding::from([6, 10]))
+            .style(theme::floating_icon_button_style)
+        };
 
         if !is_stopping {
             primary_btn = primary_btn.on_press(map_app(AppMessage::ToggleSession));
@@ -747,24 +809,37 @@ impl DesktopApp {
         };
         let mic_label = if muted { "Tắt mic" } else { "Mic" };
 
-        let mut mic_btn = button(
-            row![
+        let mut mic_btn = if compact {
+            button(
                 svg(mic_icon)
-                    .width(13)
-                    .height(13)
+                    .width(12)
+                    .height(12)
                     .style(move |_t, _s| svg::Style {
                         color: Some(mic_ink),
                     }),
-                text(mic_label)
-                    .size(12)
-                    .wrapping(text::Wrapping::None)
-                    .color(mic_ink),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .padding(Padding::from([6, 9]))
-        .style(theme::floating_icon_button_style);
+            )
+            .padding(Padding::from([5, 7]))
+            .style(theme::floating_icon_button_style)
+        } else {
+            button(
+                row![
+                    svg(mic_icon)
+                        .width(13)
+                        .height(13)
+                        .style(move |_t, _s| svg::Style {
+                            color: Some(mic_ink),
+                        }),
+                    text(mic_label)
+                        .size(12)
+                        .wrapping(text::Wrapping::None)
+                        .color(mic_ink),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding(Padding::from([6, 9]))
+            .style(theme::floating_icon_button_style)
+        };
 
         if !is_stopping {
             mic_btn = mic_btn.on_press(map_app(AppMessage::ToggleMic));
@@ -784,7 +859,7 @@ impl DesktopApp {
         hud_col = hud_col.push(bottom_row);
 
         let hud_overlay = container(hud_col)
-            .padding(8)
+            .padding(if compact { 4 } else { 8 })
             .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::transparent_container_style);
@@ -1531,5 +1606,60 @@ mod tests {
             app.avatar_pose().eye_x,
             app.avatar_pose().eye_y
         );
+    }
+
+    #[test]
+    fn cycle_window_scale_cycles_presets_and_updates_local_cursor_center() {
+        let tmp = TempDirGuard::new("scale_cycle");
+        let mut app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
+        assert_eq!(app.window_scale(), theme::WindowScalePreset::OneX);
+
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::ControllerReady(cmd_tx)));
+        let _ = app.update(AppMessage::ToggleSession);
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::SessionReady {
+            run_id: 1,
+            model: "m".to_string(),
+            voice: "v".to_string(),
+            web_search_enabled: false,
+        }));
+
+        // Cycle 1x -> 1.3x -> 1.6x -> 2x (520x640)
+        let _ = app.update(AppMessage::CycleWindowScale);
+        assert_eq!(app.window_scale(), theme::WindowScalePreset::OnePointThreeX);
+
+        let _ = app.update(AppMessage::CycleWindowScale);
+        assert_eq!(app.window_scale(), theme::WindowScalePreset::OnePointSixX);
+
+        let _ = app.update(AppMessage::CycleWindowScale);
+        assert_eq!(app.window_scale(), theme::WindowScalePreset::TwoX);
+
+        // First move cursor to right edge of 2x window so gaze moves away from center
+        let mut now = Instant::now();
+        let _ = app.update(AppMessage::LocalCursorMoved(Point::new(520.0, 268.8)));
+        for _ in 0..20 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(app.avatar_pose().eye_x > 0.2);
+
+        // Moving cursor to (260.0, 268.8) at 2x (520x640) must target center, not right edge
+        let _ = app.update(AppMessage::LocalCursorMoved(Point::new(260.0, 268.8)));
+        for _ in 0..90 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(
+            app.avatar_pose().eye_x.abs() < 0.02,
+            "expected centered gaze at 2x (260.0, 268.8), got eye_x={}",
+            app.avatar_pose().eye_x
+        );
+
+        // Continue cycling 2x -> 0.5x -> 1x
+        let _ = app.update(AppMessage::CycleWindowScale);
+        assert_eq!(app.window_scale(), theme::WindowScalePreset::Half);
+
+        let _ = app.update(AppMessage::CycleWindowScale);
+        assert_eq!(app.window_scale(), theme::WindowScalePreset::OneX);
     }
 }

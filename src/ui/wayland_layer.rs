@@ -96,6 +96,7 @@ pub fn probe_wlr_layer_shell() -> bool {
 enum LayerMessage {
     App(AppMessage),
     CycleCorner,
+    CycleScale,
     CloseApp,
 }
 
@@ -122,7 +123,14 @@ impl WaylandLayerApp {
                 self.app.set_avatar_anchor(self.corner.to_avatar_anchor());
                 Task::done(LayerMessage::LayoutChange {
                     anchor: self.corner.to_anchor(),
-                    size: surface_size(),
+                    size: surface_size(self.app.window_scale()),
+                })
+            }
+            LayerMessage::CycleScale => {
+                let next_scale = self.app.cycle_window_scale();
+                Task::done(LayerMessage::LayoutChange {
+                    anchor: self.corner.to_anchor(),
+                    size: surface_size(next_scale),
                 })
             }
             LayerMessage::CloseApp => {
@@ -141,13 +149,15 @@ impl WaylandLayerApp {
         self.app.view_with_overlay_controls(
             LayerMessage::App,
             LayerMessage::CycleCorner,
+            LayerMessage::CycleScale,
             LayerMessage::CloseApp,
         )
     }
 }
 
-fn surface_size() -> LayerSize {
-    LayerSize::px(theme::WINDOW_WIDTH as u32, theme::WINDOW_HEIGHT as u32)
+fn surface_size(scale: theme::WindowScalePreset) -> LayerSize {
+    let (w, h) = scale.window_size_px();
+    LayerSize::px(w, h)
 }
 
 /// Launch the desktop application inside a floating `wlr-layer-shell` surface.
@@ -159,7 +169,7 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> Result<(), iced_ex
             anchor: OverlayCorner::TopRight.to_anchor(),
             layer: Layer::Top,
             exclusive_zone: 0,
-            size: surface_size(),
+            size: surface_size(theme::WindowScalePreset::OneX),
             margin: Margin {
                 top: LAYER_MARGIN,
                 right: LAYER_MARGIN,
@@ -224,5 +234,72 @@ mod tests {
             OverlayCorner::TopLeft.to_avatar_anchor(),
             AvatarAnchor::TopLeft
         );
+    }
+
+    #[test]
+    fn surface_size_matches_all_window_scale_presets() {
+        assert_eq!(
+            surface_size(theme::WindowScalePreset::Half),
+            LayerSize::px(130, 160)
+        );
+        assert_eq!(
+            surface_size(theme::WindowScalePreset::OneX),
+            LayerSize::px(260, 320)
+        );
+        assert_eq!(
+            surface_size(theme::WindowScalePreset::OnePointThreeX),
+            LayerSize::px(338, 416)
+        );
+        assert_eq!(
+            surface_size(theme::WindowScalePreset::OnePointSixX),
+            LayerSize::px(416, 512)
+        );
+        assert_eq!(
+            surface_size(theme::WindowScalePreset::TwoX),
+            LayerSize::px(520, 640)
+        );
+    }
+
+    #[test]
+    fn wayland_layer_app_preserves_scale_across_corner_cycles() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_dir = std::env::temp_dir().join(format!(
+            "gehihi_wl_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let runtime_cfg = RuntimeConfig {
+            app_config: None,
+            avatar_config: crate::avatar::AvatarConfig {
+                avatar_dir: temp_dir.clone(),
+                avatar_model: None,
+            },
+            voice_fx_config: crate::audio::voice_fx::VoiceFxConfig::default(),
+            startup_error: None,
+            tools: std::sync::Arc::new(crate::tools::ToolRegistry::new()),
+        };
+
+        let mut layer_app = WaylandLayerApp::new(runtime_cfg);
+        assert_eq!(layer_app.app.window_scale(), theme::WindowScalePreset::OneX);
+
+        let _ = layer_app.update(LayerMessage::CycleScale);
+        assert_eq!(
+            layer_app.app.window_scale(),
+            theme::WindowScalePreset::OnePointThreeX
+        );
+
+        let _ = layer_app.update(LayerMessage::CycleCorner);
+        assert_eq!(layer_app.corner, OverlayCorner::BottomRight);
+        assert_eq!(
+            layer_app.app.window_scale(),
+            theme::WindowScalePreset::OnePointThreeX
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
