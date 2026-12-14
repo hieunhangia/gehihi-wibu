@@ -16,6 +16,9 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| EnvFilter::new("info,gehihi_talking_desktop_wibu=debug"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    dotenvy::dotenv().ok();
+    let _gpu_report = gehihi_talking_desktop_wibu::ui::gpu::configure_preferred_gpu_from_env();
+
     let avatar_config = AvatarConfig::from_env();
     let voice_fx_config = VoiceFxConfig::from_env();
 
