@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::font::Weight;
@@ -10,11 +11,13 @@ use iced::{
 use tokio::sync::mpsc;
 
 use crate::avatar::{
-    Avatar2DModel, AvatarAnimator, AvatarPose, GazeTarget, LipSyncSample,
+    Avatar2DModel, AvatarAnimator, AvatarBackend, AvatarPose, GazeTarget, LipSyncSample, VrmModel,
+    VrmRigState,
 };
 use crate::cursor::{AvatarAnchor, cursor_to_gaze};
 use crate::session::ui_state::{ConnectionPhase, DesktopUiState, UiStatusKind};
 use crate::ui::avatar_canvas::avatar_canvas_widget;
+use crate::ui::avatar_vrm::avatar_vrm_widget;
 use crate::ui::controller::{
     ControllerCommand, NoticeBanner, NoticeKind, RuntimeConfig, UiRuntimeEvent,
     runtime_subscription,
@@ -46,7 +49,7 @@ pub struct DesktopApp {
     avatar_animator: AvatarAnimator,
     avatar_pose: AvatarPose,
     avatar_anchor: AvatarAnchor,
-    avatar_2d: Avatar2DModel,
+    avatar_backend: AvatarBackend,
     last_tick: Option<Instant>,
     is_hovered: bool,
     has_global_cursor: bool,
@@ -78,7 +81,7 @@ impl DesktopApp {
             avatar_animator,
             avatar_pose,
             avatar_anchor: AvatarAnchor::TopRight,
-            avatar_2d: Avatar2DModel::BuiltinAnime,
+            avatar_backend: AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime),
             last_tick: None,
             is_hovered: false,
             has_global_cursor: false,
@@ -94,7 +97,15 @@ impl DesktopApp {
     }
 
     pub fn set_avatar_2d_model(&mut self, model: Avatar2DModel) {
-        self.avatar_2d = model;
+        self.avatar_backend = AvatarBackend::TwoD(model);
+    }
+
+    pub fn set_avatar_vrm_model(&mut self, model: Arc<VrmModel>) {
+        let rig = VrmRigState::new(&model);
+        self.avatar_backend = AvatarBackend::ThreeDVrm {
+            model,
+            rig: Box::new(rig),
+        };
     }
 
     pub fn avatar_pose(&self) -> AvatarPose {
@@ -184,6 +195,14 @@ impl DesktopApp {
                 });
                 self.last_tick = Some(now);
                 self.avatar_pose = self.avatar_animator.step(dt);
+                if let AvatarBackend::ThreeDVrm { model, rig } = &mut self.avatar_backend {
+                    let _ = rig.evaluate(
+                        model,
+                        &self.avatar_pose,
+                        dt,
+                        theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT,
+                    );
+                }
             }
             AppMessage::LocalCursorMoved(pt) => {
                 if !self.has_global_cursor {
@@ -383,20 +402,32 @@ impl DesktopApp {
             ..Font::DEFAULT
         };
 
-        let avatar_layer: Element<'a, AppMessage> = avatar_canvas_widget(
-            self.avatar_pose,
-            &self.avatar_2d,
-            status.tone,
-            AppMessage::LocalCursorMoved,
-            if overlay_controls.is_none() {
-                Some(AppMessage::DragWindow)
-            } else {
-                None
-            },
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into();
+        let drag_opt = if overlay_controls.is_none() {
+            Some(AppMessage::DragWindow)
+        } else {
+            None
+        };
+        let avatar_layer: Element<'a, AppMessage> = match &self.avatar_backend {
+            AvatarBackend::TwoD(model_2d) => avatar_canvas_widget(
+                self.avatar_pose,
+                model_2d,
+                status.tone,
+                AppMessage::LocalCursorMoved,
+                drag_opt,
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+            AvatarBackend::ThreeDVrm { model, rig } => avatar_vrm_widget(
+                Arc::clone(model),
+                rig.latest_snapshot(),
+                AppMessage::LocalCursorMoved,
+                drag_opt,
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into(),
+        };
         let mapped_avatar_layer: Element<'a, M> = avatar_layer.map(map_app);
 
         // Compact Top HUD
@@ -916,5 +947,67 @@ mod tests {
         // Stopped resets speaking
         let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::Stopped { run_id: 1 }));
         assert!(!app.avatar_animator.pose().is_speaking);
+    }
+
+    #[test]
+    fn switching_to_vrm_model_and_stepping_animation_tick_updates_snapshot() {
+        let mut json_bytes = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["VRMC_vrm"],
+            "extensions": {
+                "VRMC_vrm": {
+                    "specVersion": "1.0",
+                    "meta": { "name": "UiTestVrm" },
+                    "humanoid": { "humanBones": { "head": { "node": 0 } } }
+                }
+            },
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "translation": [0.0, 1.5, 0.0], "mesh": 0 }],
+            "buffers": [{ "byteLength": 36 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [0.1, 0.1, 0.0] }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        }))
+        .unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let bin: Vec<u8> = [0.0f32, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.1, 0.0]
+            .into_iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let vrm_model = Arc::new(VrmModel::load_from_bytes(&glb).expect("minimal VRM should load"));
+        let model_id = vrm_model.id;
+
+        let mut app = DesktopApp::new(test_runtime_cfg(None));
+        app.set_avatar_vrm_model(vrm_model);
+
+        let mut now = Instant::now();
+        for _ in 0..3 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+
+        match &app.avatar_backend {
+            AvatarBackend::ThreeDVrm { rig, .. } => {
+                let snap = rig.latest_snapshot();
+                assert_eq!(snap.model_id, model_id);
+                assert_eq!(snap.vertices.len(), 3);
+                assert_eq!(snap.indices.len(), 3);
+            }
+            AvatarBackend::TwoD(_) => panic!("expected ThreeDVrm backend"),
+        }
     }
 }

@@ -1,5 +1,6 @@
 pub mod app;
 pub mod avatar_canvas;
+pub mod avatar_vrm;
 pub mod controller;
 pub mod icons;
 pub mod shell;
