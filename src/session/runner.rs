@@ -1,0 +1,1893 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use bytes::Bytes;
+use chrono::Local;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+use crate::config::AppConfig;
+use crate::gemini::client::{self, GeminiReceiver, GeminiSender, GeminiSessionConfig};
+use crate::gemini::protocol::{FunctionResponsePayload, GeminiEvent};
+use crate::session::prompt::{INITIAL_GREETING_TRIGGER, build_effective_system_instruction};
+use crate::session::state::{GoAwayDecision, ServerActivity, SessionState, ToolRunId};
+use crate::tools::ToolRegistry;
+use crate::tools::web_search::WEB_SEARCH_TOOL_NAME;
+
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+const RECONNECT_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+const CMD_CHANNEL_CAPACITY: usize = 64;
+const EVENT_CHANNEL_CAPACITY: usize = 128;
+pub const MAX_VIDEO_FRAME_BYTES: usize = 1024 * 1024;
+const RECONNECT_BACKOFFS: [Duration; 3] = [
+    Duration::from_millis(200),
+    Duration::from_millis(600),
+    Duration::from_millis(1500),
+];
+
+#[derive(Debug, Clone)]
+pub struct StartSessionOptions {
+    pub voice_override: Option<String>,
+    pub initial_screen_active: bool,
+    pub greet_on_connect: bool,
+}
+
+impl Default for StartSessionOptions {
+    fn default() -> Self {
+        Self {
+            voice_override: None,
+            initial_screen_active: true,
+            greet_on_connect: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionCommand {
+    AudioPcm(Bytes),
+    VideoFrame {
+        mime_type: &'static str,
+        data: Bytes,
+    },
+    AudioStreamEnd,
+    Text(String),
+    ScreenState {
+        active: bool,
+    },
+    Stop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    Ready {
+        model: String,
+        voice: String,
+        web_search_enabled: bool,
+    },
+    AudioOutput {
+        mime_type: String,
+        pcm_data: Bytes,
+    },
+    InputTranscript {
+        text: String,
+    },
+    OutputTranscript {
+        text: String,
+    },
+    TextDelta {
+        text: String,
+    },
+    Activity(ServerActivity),
+    ToolError {
+        tool: String,
+        message: String,
+    },
+    Interrupted,
+    TurnComplete,
+    GoAway {
+        time_left: Option<String>,
+    },
+    Error {
+        message: String,
+    },
+    Stopped,
+}
+
+#[derive(Clone)]
+pub struct SessionHandle {
+    cmd_tx: mpsc::Sender<SessionCommand>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl SessionHandle {
+    /// Non-blocking audio PCM send so real-time audio capture threads never stall.
+    pub fn try_send_audio_pcm(&self, pcm: Bytes) -> bool {
+        if pcm.is_empty() {
+            return true;
+        }
+        self.cmd_tx.try_send(SessionCommand::AudioPcm(pcm)).is_ok()
+    }
+
+    /// Async audio PCM send; empty `Bytes` is a clean no-op.
+    pub async fn send_audio_pcm(&self, pcm: Bytes) -> Result<()> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        self.cmd_tx
+            .send(SessionCommand::AudioPcm(pcm))
+            .await
+            .context("session command channel closed")
+    }
+
+    /// Non-blocking video frame send; drops frames cleanly under backpressure.
+    pub fn try_send_video_frame(&self, mime_type: &'static str, data: Bytes) -> bool {
+        self.cmd_tx
+            .try_send(SessionCommand::VideoFrame { mime_type, data })
+            .is_ok()
+    }
+
+    pub async fn send_audio_stream_end(&self) -> Result<()> {
+        self.cmd_tx
+            .send(SessionCommand::AudioStreamEnd)
+            .await
+            .context("session command channel closed")
+    }
+
+    pub async fn send_text(&self, text: String) -> Result<()> {
+        self.cmd_tx
+            .send(SessionCommand::Text(text))
+            .await
+            .context("session command channel closed")
+    }
+
+    pub async fn send_screen_state(&self, active: bool) -> Result<()> {
+        self.cmd_tx
+            .send(SessionCommand::ScreenState { active })
+            .await
+            .context("session command channel closed")
+    }
+
+    /// Request immediate session stop, cancelling pending connects or active turns.
+    pub fn request_stop(&self) {
+        let _ = self.cmd_tx.try_send(SessionCommand::Stop);
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Normalize a supported video frame MIME type (`image/jpeg`, `image/png`, `image/webp`).
+pub fn normalize_video_mime_type(mime_type: &str) -> Option<&'static str> {
+    match mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" => Some("image/jpeg"),
+        "image/png" => Some("image/png"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// Validate a video frame's MIME type and payload size (non-empty and <= `MAX_VIDEO_FRAME_BYTES`).
+pub fn validate_video_frame_bytes(mime_type: &str, data: &[u8]) -> Result<&'static str, &'static str> {
+    let normalized = normalize_video_mime_type(mime_type).ok_or("unsupported video mime type")?;
+    if data.is_empty() {
+        return Err("empty video frame");
+    }
+    if data.len() > MAX_VIDEO_FRAME_BYTES {
+        return Err("video frame exceeds maximum size");
+    }
+    Ok(normalized)
+}
+
+/// Spawn the background live session task and return its control handle, event stream, and join handle.
+pub fn spawn_session(
+    config: AppConfig,
+    tools: Arc<ToolRegistry>,
+    opts: StartSessionOptions,
+) -> (SessionHandle, mpsc::Receiver<SessionEvent>, JoinHandle<()>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAPACITY);
+    let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let handle = SessionHandle {
+        cmd_tx,
+        shutdown_tx,
+    };
+    let join_handle = tokio::spawn(run_session(
+        config,
+        tools,
+        opts,
+        cmd_rx,
+        event_tx,
+        shutdown_rx,
+    ));
+
+    (handle, event_rx, join_handle)
+}
+
+struct ToolFinishedMsg {
+    session_gen: u64,
+    run_id: ToolRunId,
+    payload: FunctionResponsePayload,
+    error_notice: Option<String>,
+}
+
+enum LoopStep {
+    Continue,
+    Reconnect {
+        immediate_first_attempt: bool,
+        emit_error_if_unresumable: bool,
+    },
+    Break,
+}
+
+enum ReconnectOutcome {
+    Reconnected((GeminiSender, GeminiReceiver)),
+    Aborted,
+}
+
+async fn emit_event(event_tx: &mpsc::Sender<SessionEvent>, event: SessionEvent) -> bool {
+    event_tx.send(event).await.is_ok()
+}
+
+async fn flush_activity(
+    session_state: &mut SessionState,
+    event_tx: &mpsc::Sender<SessionEvent>,
+) -> bool {
+    if let Some(activity) = session_state.take_activity_update() {
+        emit_event(event_tx, SessionEvent::Activity(activity)).await
+    } else {
+        true
+    }
+}
+
+fn abort_all_tools(tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>) {
+    for (_, handle) in tool_handles.drain() {
+        handle.abort();
+    }
+}
+
+async fn send_with_timeout<F>(fut: F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    tokio::time::timeout(WRITE_TIMEOUT, fut)
+        .await
+        .context("timed out writing to Gemini WebSocket")?
+}
+
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    let _ = shutdown_rx.wait_for(|s| *s).await;
+}
+
+async fn run_session(
+    config: AppConfig,
+    tools: Arc<ToolRegistry>,
+    opts: StartSessionOptions,
+    mut cmd_rx: mpsc::Receiver<SessionCommand>,
+    event_tx: mpsc::Sender<SessionEvent>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let mut active_tx: Option<GeminiSender> = None;
+    let mut tool_handles: HashMap<ToolRunId, JoinHandle<()>> = HashMap::new();
+
+    run_session_inner(
+        &config,
+        &tools,
+        &opts,
+        &mut cmd_rx,
+        &event_tx,
+        &mut shutdown_rx,
+        &mut active_tx,
+        &mut tool_handles,
+    )
+    .await;
+
+    abort_all_tools(&mut tool_handles);
+    if let Some(mut tx) = active_tx.take() {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, tx.close()).await;
+    }
+    let _ = event_tx.send(SessionEvent::Stopped).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session_inner(
+    config: &AppConfig,
+    tools: &Arc<ToolRegistry>,
+    opts: &StartSessionOptions,
+    cmd_rx: &mut mpsc::Receiver<SessionCommand>,
+    event_tx: &mpsc::Sender<SessionEvent>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    active_tx: &mut Option<GeminiSender>,
+    tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
+) {
+    let mut session_cfg = GeminiSessionConfig::from(config);
+    if let Some(voice) = opts
+        .voice_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        session_cfg.voice = voice.to_string();
+    }
+    session_cfg.tool_declarations = tools.declarations();
+    session_cfg.system_instruction = build_effective_system_instruction(
+        tools,
+        Local::now(),
+        session_cfg.proactive_video,
+        opts.initial_screen_active,
+    );
+
+    let mut latest_screen_active = opts.initial_screen_active;
+    let (mut tx, mut gemini_rx) = {
+        let connect_fut = client::connect_session(&session_cfg);
+        tokio::pin!(connect_fut);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(shutdown_rx) => {
+                    return;
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        None | Some(SessionCommand::Stop) => return,
+                        Some(SessionCommand::ScreenState { active }) => {
+                            latest_screen_active = active;
+                        }
+                        Some(_) => {}
+                    }
+                }
+                res = &mut connect_fut => {
+                    match res {
+                        Ok(pair) => break pair,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "Failed to connect to Gemini Live session");
+                            let _ = emit_event(
+                                event_tx,
+                                SessionEvent::Error {
+                                    message: "Không thể kết nối tới trợ lý Gemini. Vui lòng thử lại.".to_string(),
+                                },
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if latest_screen_active != opts.initial_screen_active {
+        let updated = build_effective_system_instruction(
+            tools,
+            Local::now(),
+            session_cfg.proactive_video,
+            latest_screen_active,
+        );
+        session_cfg.system_instruction = updated.clone();
+        if let Err(err) = send_with_timeout(tx.send_context_update(Some(&updated), None)).await {
+            tracing::warn!(error = %err, "Failed to send initial screen state contextUpdate");
+        }
+    }
+
+    *active_tx = Some(tx);
+
+    if !emit_event(
+        event_tx,
+        SessionEvent::Ready {
+            model: session_cfg.model.clone(),
+            voice: session_cfg.voice.clone(),
+            web_search_enabled: tools.contains(WEB_SEARCH_TOOL_NAME),
+        },
+    )
+    .await
+    {
+        return;
+    }
+
+    if opts.greet_on_connect
+        && let Some(tx) = active_tx.as_mut()
+    {
+        let send_res = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown_rx) => return,
+            res = send_with_timeout(tx.send_text(INITIAL_GREETING_TRIGGER)) => res,
+        };
+        if let Err(err) = send_res {
+            tracing::warn!(error = %err, "Failed to send initial greeting trigger");
+            let _ = emit_event(
+                event_tx,
+                SessionEvent::Error {
+                    message: "Kết nối với trợ lý bị gián đoạn. Bạn vui lòng bấm Bắt đầu lại."
+                        .to_string(),
+                },
+            )
+            .await;
+            return;
+        }
+    }
+
+    let (tool_done_tx, mut tool_done_rx) = mpsc::channel::<ToolFinishedMsg>(CMD_CHANNEL_CAPACITY);
+    let mut session_state = SessionState::new(
+        session_cfg.enable_session_resumption,
+        latest_screen_active,
+    );
+
+    loop {
+        let step = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(shutdown_rx) => {
+                LoopStep::Break
+            }
+            tool_msg = tool_done_rx.recv() => {
+                match tool_msg {
+                    Some(msg) => {
+                        tool_handles.remove(&msg.run_id);
+                        if !session_state.finish_tool(msg.session_gen, msg.run_id) {
+                            LoopStep::Continue
+                        } else {
+                            let tool_name = msg.payload.name.clone();
+                            let write_res = if let Some(tx) = active_tx.as_mut() {
+                                send_with_timeout(tx.send_tool_response(&[msg.payload])).await
+                            } else {
+                                Ok(())
+                            };
+
+                            match write_res {
+                                Ok(()) => {
+                                    if let Some(message) = msg.error_notice
+                                        && !emit_event(
+                                            event_tx,
+                                            SessionEvent::ToolError {
+                                                tool: tool_name,
+                                                message,
+                                            },
+                                        )
+                                        .await
+                                    {
+                                        LoopStep::Break
+                                    } else if !flush_activity(&mut session_state, event_tx).await {
+                                        LoopStep::Break
+                                    } else if session_state.should_reconnect_for_go_away() {
+                                        LoopStep::Reconnect {
+                                            immediate_first_attempt: true,
+                                            emit_error_if_unresumable: true,
+                                        }
+                                    } else {
+                                        LoopStep::Continue
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "Failed to send toolResponse to Gemini");
+                                    LoopStep::Reconnect {
+                                        immediate_first_attempt: false,
+                                        emit_error_if_unresumable: true,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => LoopStep::Continue,
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                handle_command(
+                    cmd,
+                    tools,
+                    &mut session_cfg,
+                    &mut session_state,
+                    active_tx,
+                )
+                .await
+            }
+            events_res = gemini_rx.next_events() => {
+                match events_res {
+                    Ok(Some(events)) => {
+                        handle_gemini_events(
+                            events,
+                            tools,
+                            &session_cfg,
+                            &mut session_state,
+                            tool_handles,
+                            &tool_done_tx,
+                            event_tx,
+                        )
+                        .await
+                    }
+                    Ok(None) => LoopStep::Reconnect {
+                        immediate_first_attempt: false,
+                        emit_error_if_unresumable: false,
+                    },
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Gemini WebSocket receive error");
+                        LoopStep::Reconnect {
+                            immediate_first_attempt: false,
+                            emit_error_if_unresumable: true,
+                        }
+                    }
+                }
+            }
+        };
+
+        match step {
+            LoopStep::Continue => {}
+            LoopStep::Break => break,
+            LoopStep::Reconnect {
+                immediate_first_attempt,
+                emit_error_if_unresumable,
+            } => {
+                if !session_state.can_reconnect() || *shutdown_rx.borrow() {
+                    if emit_error_if_unresumable {
+                        let _ = emit_event(
+                            event_tx,
+                            SessionEvent::Error {
+                                message: "Kết nối với trợ lý bị gián đoạn. Bạn vui lòng bấm Bắt đầu lại.".to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                    break;
+                }
+
+                match attempt_upstream_reconnect(
+                    tools,
+                    &mut session_cfg,
+                    &mut session_state,
+                    active_tx,
+                    tool_handles,
+                    cmd_rx,
+                    event_tx,
+                    shutdown_rx,
+                    immediate_first_attempt,
+                )
+                .await
+                {
+                    ReconnectOutcome::Reconnected((new_tx, new_rx)) => {
+                        *active_tx = Some(new_tx);
+                        gemini_rx = new_rx;
+                    }
+                    ReconnectOutcome::Aborted => break,
+                }
+            }
+        }
+    }
+}
+
+async fn handle_command(
+    cmd: Option<SessionCommand>,
+    tools: &Arc<ToolRegistry>,
+    session_cfg: &mut GeminiSessionConfig,
+    session_state: &mut SessionState,
+    active_tx: &mut Option<GeminiSender>,
+) -> LoopStep {
+    let Some(cmd) = cmd else {
+        return LoopStep::Break;
+    };
+
+    let Some(tx) = active_tx.as_mut() else {
+        return LoopStep::Break;
+    };
+
+    let write_res = match cmd {
+        SessionCommand::Stop => return LoopStep::Break,
+        SessionCommand::AudioPcm(pcm) => {
+            if pcm.is_empty() {
+                Ok(())
+            } else {
+                send_with_timeout(tx.send_audio_pcm(&pcm)).await
+            }
+        }
+        SessionCommand::VideoFrame { mime_type, data } => {
+            match validate_video_frame_bytes(mime_type, &data) {
+                Ok(norm_mime) => send_with_timeout(tx.send_video_frame(norm_mime, &data)).await,
+                Err(reason) => {
+                    tracing::debug!(reason, size = data.len(), "Ignoring invalid video frame");
+                    Ok(())
+                }
+            }
+        }
+        SessionCommand::AudioStreamEnd => send_with_timeout(tx.send_audio_stream_end()).await,
+        SessionCommand::Text(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(())
+            } else {
+                send_with_timeout(tx.send_text(trimmed)).await
+            }
+        }
+        SessionCommand::ScreenState { active } => {
+            if session_state.set_screen_active(active) {
+                let new_instruction = build_effective_system_instruction(
+                    tools,
+                    Local::now(),
+                    session_cfg.proactive_video,
+                    active,
+                );
+                session_cfg.system_instruction = new_instruction.clone();
+                send_with_timeout(tx.send_context_update(Some(&new_instruction), None)).await
+            } else {
+                Ok(())
+            }
+        }
+    };
+
+    if let Err(err) = write_res {
+        tracing::warn!(error = %err, "Failed to write command to Gemini WebSocket");
+        return LoopStep::Reconnect {
+            immediate_first_attempt: false,
+            emit_error_if_unresumable: true,
+        };
+    }
+
+    LoopStep::Continue
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_gemini_events(
+    events: Vec<GeminiEvent>,
+    tools: &Arc<ToolRegistry>,
+    session_cfg: &GeminiSessionConfig,
+    session_state: &mut SessionState,
+    tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
+    tool_done_tx: &mpsc::Sender<ToolFinishedMsg>,
+    event_tx: &mpsc::Sender<SessionEvent>,
+) -> LoopStep {
+    for event in events {
+        match event {
+            GeminiEvent::SessionResumptionUpdate {
+                new_handle,
+                resumable,
+            } => {
+                session_state.on_resumption_update(new_handle, resumable);
+            }
+            GeminiEvent::GoAway { time_left } => {
+                if session_state.on_go_away() == GoAwayDecision::ForwardToClient
+                    && !emit_event(event_tx, SessionEvent::GoAway { time_left }).await
+                {
+                    return LoopStep::Break;
+                }
+            }
+            GeminiEvent::InteractionStatus { status } => {
+                session_state.on_interaction_status(status);
+            }
+            GeminiEvent::AudioChunk {
+                mime_type,
+                pcm_data,
+            } => {
+                session_state.on_model_output();
+                if !emit_event(
+                    event_tx,
+                    SessionEvent::AudioOutput {
+                        mime_type,
+                        pcm_data: Bytes::from(pcm_data),
+                    },
+                )
+                .await
+                {
+                    return LoopStep::Break;
+                }
+            }
+            GeminiEvent::OutputTranscript { text } => {
+                session_state.on_model_output();
+                if !emit_event(event_tx, SessionEvent::OutputTranscript { text }).await {
+                    return LoopStep::Break;
+                }
+            }
+            GeminiEvent::TextDelta { text } => {
+                session_state.on_model_output();
+                if !emit_event(event_tx, SessionEvent::TextDelta { text }).await {
+                    return LoopStep::Break;
+                }
+            }
+            GeminiEvent::InputTranscript { text } => {
+                if !emit_event(event_tx, SessionEvent::InputTranscript { text }).await {
+                    return LoopStep::Break;
+                }
+            }
+            GeminiEvent::Interrupted => {
+                session_state.on_interrupted();
+                if !emit_event(event_tx, SessionEvent::Interrupted).await {
+                    return LoopStep::Break;
+                }
+            }
+            GeminiEvent::TurnComplete => {
+                session_state.on_turn_complete();
+                if !emit_event(event_tx, SessionEvent::TurnComplete).await {
+                    return LoopStep::Break;
+                }
+            }
+            GeminiEvent::ToolCall { function_calls } => {
+                tool_handles.retain(|_, handle| !handle.is_finished());
+
+                for call in function_calls {
+                    let label = tools.busy_status_text(&call.name).to_string();
+                    let start_res =
+                        session_state.start_tool(call.id.clone(), call.name.clone(), label);
+                    if let Some(replaced_id) = start_res.replaced_run_id
+                        && let Some(old_handle) = tool_handles.remove(&replaced_id)
+                    {
+                        old_handle.abort();
+                    }
+
+                    let tools_clone = Arc::clone(tools);
+                    let tool_done_tx = tool_done_tx.clone();
+                    let session_gen = session_state.session_gen();
+                    let run_id = start_res.run_id;
+                    let scheduling =
+                        tools.resolve_scheduling(&call.name, session_cfg.thinking_level);
+
+                    let handle = tokio::spawn(async move {
+                        let outcome = tools_clone.execute(&call).await;
+                        let error_notice = if outcome.failed {
+                            Some(tools_clone.error_notice_text(&call.name).to_string())
+                        } else {
+                            None
+                        };
+                        let payload = FunctionResponsePayload {
+                            id: call.id,
+                            name: call.name,
+                            response: outcome.response,
+                            scheduling,
+                        };
+                        let _ = tool_done_tx
+                            .send(ToolFinishedMsg {
+                                session_gen,
+                                run_id,
+                                payload,
+                                error_notice,
+                            })
+                            .await;
+                    });
+                    tool_handles.insert(run_id, handle);
+                }
+            }
+            GeminiEvent::ToolCallCancellation { ids } => {
+                for run_id in session_state.cancel_tools(&ids) {
+                    if let Some(handle) = tool_handles.remove(&run_id) {
+                        handle.abort();
+                    }
+                }
+            }
+            GeminiEvent::SetupComplete => {}
+        }
+    }
+
+    if !flush_activity(session_state, event_tx).await {
+        return LoopStep::Break;
+    }
+
+    if session_state.should_reconnect_for_go_away() {
+        return LoopStep::Reconnect {
+            immediate_first_attempt: true,
+            emit_error_if_unresumable: true,
+        };
+    }
+
+    LoopStep::Continue
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_upstream_reconnect(
+    tools: &Arc<ToolRegistry>,
+    session_cfg: &mut GeminiSessionConfig,
+    session_state: &mut SessionState,
+    active_tx: &mut Option<GeminiSender>,
+    tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
+    cmd_rx: &mut mpsc::Receiver<SessionCommand>,
+    event_tx: &mpsc::Sender<SessionEvent>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    immediate_first_attempt: bool,
+) -> ReconnectOutcome {
+    let Some(handle) = session_state.begin_reconnect() else {
+        return ReconnectOutcome::Aborted;
+    };
+
+    abort_all_tools(tool_handles);
+    if let Some(mut old_tx) = active_tx.take() {
+        let _ = tokio::time::timeout(RECONNECT_CLOSE_TIMEOUT, old_tx.close()).await;
+    }
+
+    if !flush_activity(session_state, event_tx).await {
+        return ReconnectOutcome::Aborted;
+    }
+
+    for (attempt, backoff) in RECONNECT_BACKOFFS.iter().enumerate() {
+        if !(attempt == 0 && immediate_first_attempt) {
+            let sleep = tokio::time::sleep(*backoff);
+            tokio::pin!(sleep);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(shutdown_rx) => return ReconnectOutcome::Aborted,
+                    cmd = cmd_rx.recv() => {
+                        match cmd {
+                            None | Some(SessionCommand::Stop) => return ReconnectOutcome::Aborted,
+                            Some(SessionCommand::ScreenState { active }) => {
+                                session_state.set_screen_active(active);
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                    _ = &mut sleep => break,
+                }
+            }
+        }
+
+        let screen_at_connect = session_state.screen_active();
+        let mut reconnect_cfg = session_cfg.clone();
+        reconnect_cfg.session_resumption_handle = Some(handle.clone());
+        reconnect_cfg.system_instruction = build_effective_system_instruction(
+            tools,
+            Local::now(),
+            reconnect_cfg.proactive_video,
+            screen_at_connect,
+        );
+
+        let connect_fut = client::connect_session(&reconnect_cfg);
+        tokio::pin!(connect_fut);
+
+        let connect_res = loop {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(shutdown_rx) => return ReconnectOutcome::Aborted,
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        None | Some(SessionCommand::Stop) => return ReconnectOutcome::Aborted,
+                        Some(SessionCommand::ScreenState { active }) => {
+                            session_state.set_screen_active(active);
+                        }
+                        Some(_) => {}
+                    }
+                }
+                res = &mut connect_fut => break res,
+            }
+        };
+
+        match connect_res {
+            Ok((mut new_tx, new_rx)) => {
+                session_cfg.system_instruction = reconnect_cfg.system_instruction.clone();
+                let latest_screen = session_state.screen_active();
+                if latest_screen != screen_at_connect {
+                    let updated = build_effective_system_instruction(
+                        tools,
+                        Local::now(),
+                        session_cfg.proactive_video,
+                        latest_screen,
+                    );
+                    session_cfg.system_instruction = updated.clone();
+                    if let Err(err) =
+                        send_with_timeout(new_tx.send_context_update(Some(&updated), None)).await
+                    {
+                        tracing::warn!(error = %err, "Failed to send post-reconnect screen state contextUpdate");
+                    }
+                }
+
+                session_state.finish_reconnect();
+                if !flush_activity(session_state, event_tx).await {
+                    let _ = tokio::time::timeout(CLOSE_TIMEOUT, new_tx.close()).await;
+                    return ReconnectOutcome::Aborted;
+                }
+                return ReconnectOutcome::Reconnected((new_tx, new_rx));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    error = %err,
+                    "Failed to reconnect Gemini Live session"
+                );
+            }
+        }
+    }
+
+    let _ = emit_event(
+        event_tx,
+        SessionEvent::Error {
+            message: "Kết nối với trợ lý bị gián đoạn. Bạn vui lòng bấm Bắt đầu lại.".to_string(),
+        },
+    )
+    .await;
+    ReconnectOutcome::Aborted
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    use super::*;
+    use crate::config::DEFAULT_TAVILY_API_URL;
+    use crate::gemini::protocol::{
+        FunctionBehavior, FunctionDeclaration, ThinkingLevel,
+    };
+    use crate::tools::{BoxFuture, Tool, ToolOutcome};
+
+    fn test_app_config(ws_url: String) -> AppConfig {
+        AppConfig {
+            gemini_api_key: "super-secret-gemini-key".to_string(),
+            gemini_model: "gemini-4-live".to_string(),
+            gemini_voice: "Aoede".to_string(),
+            gemini_ws_url: ws_url,
+            tavily_api_key: None,
+            tavily_api_url: DEFAULT_TAVILY_API_URL.to_string(),
+            gemini_language_code: None,
+            gemini_thinking_level: None,
+            gemini_proactive_video: true,
+            gemini_session_resumption: true,
+            gemini_greet_on_connect: true,
+        }
+    }
+
+    async fn recv_event(rx: &mut mpsc::Receiver<SessionEvent>) -> SessionEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for SessionEvent")
+            .expect("SessionEvent channel closed unexpectedly")
+    }
+
+    struct MockTool {
+        name: &'static str,
+        busy_label: &'static str,
+        err_notice: &'static str,
+        fail: bool,
+        delay: Duration,
+        started_notify: Option<Arc<Notify>>,
+        cancelled_flag: Option<Arc<AtomicBool>>,
+    }
+
+    struct DropGuard(Arc<AtomicBool>);
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Tool for MockTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn declaration(&self) -> FunctionDeclaration {
+            FunctionDeclaration {
+                name: self.name.to_string(),
+                description: "mock tool".to_string(),
+                parameters: json!({ "type": "object", "properties": {} }),
+                behavior: Some(FunctionBehavior::NonBlocking),
+            }
+        }
+
+        fn busy_status_text(&self) -> &str {
+            self.busy_label
+        }
+
+        fn error_notice_text(&self) -> &str {
+            self.err_notice
+        }
+
+        fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+            let fail = self.fail;
+            let delay = self.delay;
+            let started_notify = self.started_notify.clone();
+            let cancelled_flag = self.cancelled_flag.clone();
+            Box::pin(async move {
+                let guard = cancelled_flag.map(DropGuard);
+                if let Some(notify) = started_notify {
+                    notify.notify_one();
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if let Some(g) = guard {
+                    std::mem::forget(g);
+                }
+                if fail {
+                    ToolOutcome::err("boom")
+                } else {
+                    ToolOutcome::ok(json!({ "ok": true }))
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn video_mime_and_bytes_validation() {
+        assert_eq!(normalize_video_mime_type(" IMAGE/JPEG "), Some("image/jpeg"));
+        assert_eq!(normalize_video_mime_type("image/png"), Some("image/png"));
+        assert_eq!(normalize_video_mime_type("Image/WebP"), Some("image/webp"));
+        assert_eq!(normalize_video_mime_type("image/gif"), None);
+
+        assert_eq!(
+            validate_video_frame_bytes("image/jpeg", b"123"),
+            Ok("image/jpeg")
+        );
+        assert!(validate_video_frame_bytes("image/gif", b"123").is_err());
+        assert!(validate_video_frame_bytes("image/jpeg", b"").is_err());
+
+        let oversized = vec![0u8; MAX_VIDEO_FRAME_BYTES + 1];
+        assert!(validate_video_frame_bytes("image/jpeg", &oversized).is_err());
+    }
+
+    #[tokio::test]
+    async fn happy_path_end_to_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let setup: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(setup["setup"]["model"], "models/gemini-4-live");
+            assert_eq!(
+                setup["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
+                    ["voiceName"],
+                "Puck"
+            );
+
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            let audio_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(
+                audio_msg["realtimeInput"]["audio"]["mimeType"],
+                "audio/pcm;rate=16000"
+            );
+
+            let video_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(video_msg["realtimeInput"]["video"]["mimeType"], "image/jpeg");
+
+            let end_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(end_msg["realtimeInput"]["audioStreamEnd"], true);
+
+            let text_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(
+                text_msg["clientContent"]["turns"][0]["parts"][0]["text"],
+                "Xin chào"
+            );
+
+            write
+                .send(Message::text(
+                    json!({
+                        "serverContent": {
+                            "inputTranscription": { "text": "Xin chào" },
+                            "outputTranscription": { "text": "Chào bạn" },
+                            "modelTurn": {
+                                "parts": [{
+                                    "inlineData": {
+                                        "mimeType": "audio/pcm;rate=24000",
+                                        "data": STANDARD.encode(b"\x01\x02")
+                                    }
+                                }]
+                            },
+                            "interrupted": true,
+                            "turnComplete": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            // Wait for client close
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let cfg = test_app_config(format!("ws://{addr}"));
+        let tools = Arc::new(ToolRegistry::new());
+        let (handle, mut rx, join) = spawn_session(
+            cfg,
+            tools,
+            StartSessionOptions {
+                voice_override: Some("  Puck  ".to_string()),
+                initial_screen_active: true,
+                greet_on_connect: false,
+            },
+        );
+
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Ready {
+                model: "gemini-4-live".to_string(),
+                voice: "Puck".to_string(),
+                web_search_enabled: false,
+            }
+        );
+
+        assert!(handle.try_send_audio_pcm(Bytes::from_static(b"\x10\x20")));
+        // Invalid/oversized frames are ignored cleanly without tearing down session
+        assert!(handle.try_send_video_frame("image/gif", Bytes::from_static(b"bad")));
+        assert!(handle.try_send_video_frame(
+            "image/jpeg",
+            Bytes::from(vec![0u8; MAX_VIDEO_FRAME_BYTES + 1])
+        ));
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"jpeg-bytes")));
+        handle.send_audio_stream_end().await.unwrap();
+        handle.send_text("  Xin chào  ".to_string()).await.unwrap();
+
+        let mut saw_interrupted = false;
+        let mut saw_audio = false;
+        let mut saw_input = false;
+        let mut saw_output = false;
+        let mut saw_turn_complete = false;
+
+        for _ in 0..5 {
+            match recv_event(&mut rx).await {
+                SessionEvent::Interrupted => saw_interrupted = true,
+                SessionEvent::AudioOutput {
+                    mime_type,
+                    pcm_data,
+                } => {
+                    assert_eq!(mime_type, "audio/pcm;rate=24000");
+                    assert_eq!(pcm_data, Bytes::from_static(b"\x01\x02"));
+                    saw_audio = true;
+                }
+                SessionEvent::InputTranscript { text } => {
+                    assert_eq!(text, "Xin chào");
+                    saw_input = true;
+                }
+                SessionEvent::OutputTranscript { text } => {
+                    assert_eq!(text, "Chào bạn");
+                    saw_output = true;
+                }
+                SessionEvent::TurnComplete => saw_turn_complete = true,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(saw_interrupted && saw_audio && saw_input && saw_output && saw_turn_complete);
+
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_lifecycle_scheduling_failure_and_cancellation() {
+        for thinking_level in [None, Some(ThinkingLevel::Low)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let slow_started = Arc::new(Notify::new());
+            let slow_cancelled = Arc::new(AtomicBool::new(false));
+            let slow_started_srv = Arc::clone(&slow_started);
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = accept_async(stream).await.unwrap();
+                let (mut write, mut read) = ws.split();
+
+                let _setup = read.next().await.unwrap().unwrap();
+                write
+                    .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                    .await
+                    .unwrap();
+
+                // 1. Success tool call
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCall": {
+                                "functionCalls": [{
+                                    "id": "c-ok",
+                                    "name": "ok_tool",
+                                    "args": {}
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let resp_ok: Value =
+                    serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(resp_ok["toolResponse"]["functionResponses"][0]["id"], "c-ok");
+                if thinking_level.is_some() {
+                    assert!(
+                        resp_ok["toolResponse"]["functionResponses"][0]
+                            .get("scheduling")
+                            .is_none()
+                    );
+                } else {
+                    assert_eq!(
+                        resp_ok["toolResponse"]["functionResponses"][0]["scheduling"],
+                        "WHEN_IDLE"
+                    );
+                }
+
+                // 2. Failing tool call
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCall": {
+                                "functionCalls": [{
+                                    "id": "c-fail",
+                                    "name": "fail_tool",
+                                    "args": {}
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let resp_fail: Value =
+                    serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(
+                    resp_fail["toolResponse"]["functionResponses"][0]["id"],
+                    "c-fail"
+                );
+                assert_eq!(
+                    resp_fail["toolResponse"]["functionResponses"][0]["response"]["error"],
+                    "boom"
+                );
+
+                // 3. Cancellable slow tool call
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCall": {
+                                "functionCalls": [{
+                                    "id": "c-slow",
+                                    "name": "slow_tool",
+                                    "args": {}
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                slow_started_srv.notified().await;
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCallCancellation": {
+                                "ids": ["c-slow"]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                while let Some(Ok(msg)) = read.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let mut cfg = test_app_config(format!("ws://{addr}"));
+            cfg.gemini_thinking_level = thinking_level;
+
+            let mut reg = ToolRegistry::new();
+            reg.register(MockTool {
+                name: "ok_tool",
+                busy_label: "Đang chạy ok_tool...",
+                err_notice: "err",
+                fail: false,
+                delay: Duration::ZERO,
+                started_notify: None,
+                cancelled_flag: None,
+            })
+            .unwrap();
+            reg.register(MockTool {
+                name: "fail_tool",
+                busy_label: "Đang chạy fail_tool...",
+                err_notice: "Lỗi công cụ!",
+                fail: true,
+                delay: Duration::ZERO,
+                started_notify: None,
+                cancelled_flag: None,
+            })
+            .unwrap();
+            reg.register(MockTool {
+                name: "slow_tool",
+                busy_label: "Đang chạy slow_tool...",
+                err_notice: "err",
+                fail: false,
+                delay: Duration::from_secs(10),
+                started_notify: Some(slow_started),
+                cancelled_flag: Some(Arc::clone(&slow_cancelled)),
+            })
+            .unwrap();
+
+            let (handle, mut rx, join) = spawn_session(
+                cfg,
+                Arc::new(reg),
+                StartSessionOptions {
+                    greet_on_connect: false,
+                    ..Default::default()
+                },
+            );
+
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::tool_running(
+                    "ok_tool",
+                    "Đang chạy ok_tool..."
+                ))
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::tool_running(
+                    "fail_tool",
+                    "Đang chạy fail_tool..."
+                ))
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::ToolError {
+                    tool: "fail_tool".to_string(),
+                    message: "Lỗi công cụ!".to_string(),
+                }
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::tool_running(
+                    "slow_tool",
+                    "Đang chạy slow_tool..."
+                ))
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(slow_cancelled.load(Ordering::SeqCst));
+
+            handle.request_stop();
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn screen_state_change_sends_context_update_and_deduplicates() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(Notify::new());
+        let done_srv = Arc::clone(&done);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            let ctx_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            let inst = ctx_msg["contextUpdate"]["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(inst.contains("ĐANG TẮT"));
+
+            let text_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(
+                text_msg["clientContent"]["turns"][0]["parts"][0]["text"],
+                "after-dedup"
+            );
+            done_srv.notify_one();
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let cfg = test_app_config(format!("ws://{addr}"));
+        let (handle, mut rx, join) = spawn_session(
+            cfg,
+            Arc::new(ToolRegistry::new()),
+            StartSessionOptions {
+                voice_override: None,
+                initial_screen_active: true,
+                greet_on_connect: false,
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+        // Duplicate `true` is ignored; `false` sends contextUpdate; duplicate `false` is ignored
+        handle.send_screen_state(true).await.unwrap();
+        handle.send_screen_state(false).await.unwrap();
+        handle.send_screen_state(false).await.unwrap();
+        handle.send_text("after-dedup".to_string()).await.unwrap();
+
+        done.notified().await;
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_resumption_on_go_away_and_unexpected_close_and_disabled_go_away() {
+        // 1. GoAway with resumption enabled -> reconnects with handle and delivers text on conn #2
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(Notify::new());
+            let done_srv = Arc::clone(&done);
+
+            let server = tokio::spawn(async move {
+                // Connection 1
+                let (s1, _) = listener.accept().await.unwrap();
+                let ws1 = accept_async(s1).await.unwrap();
+                let (mut w1, mut r1) = ws1.split();
+                let _setup1 = r1.next().await.unwrap().unwrap();
+                w1.send(Message::text(
+                    json!({
+                        "setupComplete": {},
+                        "sessionResumptionUpdate": {
+                            "newHandle": "resume-token-1",
+                            "resumable": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+                w1.send(Message::text(
+                    json!({ "goAway": { "timeLeft": "5s" } }).to_string(),
+                ))
+                .await
+                .unwrap();
+
+                // Connection 2
+                let (s2, _) = listener.accept().await.unwrap();
+                let ws2 = accept_async(s2).await.unwrap();
+                let (mut w2, mut r2) = ws2.split();
+                let setup2: Value =
+                    serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(
+                    setup2["setup"]["sessionResumption"]["handle"],
+                    "resume-token-1"
+                );
+                w2.send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                    .await
+                    .unwrap();
+
+                let text_msg: Value =
+                    serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(
+                    text_msg["clientContent"]["turns"][0]["parts"][0]["text"],
+                    "on-conn-2"
+                );
+                done_srv.notify_one();
+
+                while let Some(Ok(msg)) = r2.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let cfg = test_app_config(format!("ws://{addr}"));
+            let (handle, mut rx, join) = spawn_session(
+                cfg,
+                Arc::new(ToolRegistry::new()),
+                StartSessionOptions {
+                    greet_on_connect: false,
+                    ..Default::default()
+                },
+            );
+
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::reconnecting())
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+
+            handle.send_text("on-conn-2".to_string()).await.unwrap();
+            done.notified().await;
+            handle.request_stop();
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+
+        // 2. Unexpected upstream close -> reconnects with handle
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(Notify::new());
+            let done_srv = Arc::clone(&done);
+
+            let server = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.unwrap();
+                let ws1 = accept_async(s1).await.unwrap();
+                let (mut w1, mut r1) = ws1.split();
+                let _setup1 = r1.next().await.unwrap().unwrap();
+                w1.send(Message::text(
+                    json!({
+                        "setupComplete": {},
+                        "sessionResumptionUpdate": {
+                            "newHandle": "resume-token-2",
+                            "resumable": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+                w1.send(Message::Close(None)).await.unwrap();
+
+                let (s2, _) = listener.accept().await.unwrap();
+                let ws2 = accept_async(s2).await.unwrap();
+                let (mut w2, mut r2) = ws2.split();
+                let setup2: Value =
+                    serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(
+                    setup2["setup"]["sessionResumption"]["handle"],
+                    "resume-token-2"
+                );
+                w2.send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                    .await
+                    .unwrap();
+
+                let text_msg: Value =
+                    serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(
+                    text_msg["clientContent"]["turns"][0]["parts"][0]["text"],
+                    "after-drop"
+                );
+                done_srv.notify_one();
+
+                while let Some(Ok(msg)) = r2.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let cfg = test_app_config(format!("ws://{addr}"));
+            let (handle, mut rx, join) = spawn_session(
+                cfg,
+                Arc::new(ToolRegistry::new()),
+                StartSessionOptions {
+                    greet_on_connect: false,
+                    ..Default::default()
+                },
+            );
+
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::reconnecting())
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+
+            handle.send_text("after-drop".to_string()).await.unwrap();
+            done.notified().await;
+            handle.request_stop();
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+
+        // 3. GoAway forwarded when resumption is disabled
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (s, _) = listener.accept().await.unwrap();
+                let ws = accept_async(s).await.unwrap();
+                let (mut w, mut r) = ws.split();
+                let _setup = r.next().await.unwrap().unwrap();
+                w.send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                    .await
+                    .unwrap();
+                w.send(Message::text(
+                    json!({ "goAway": { "timeLeft": "3s" } }).to_string(),
+                ))
+                .await
+                .unwrap();
+
+                while let Some(Ok(msg)) = r.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let mut cfg = test_app_config(format!("ws://{addr}"));
+            cfg.gemini_session_resumption = false;
+            let (handle, mut rx, join) = spawn_session(
+                cfg,
+                Arc::new(ToolRegistry::new()),
+                StartSessionOptions {
+                    greet_on_connect: false,
+                    ..Default::default()
+                },
+            );
+
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::GoAway {
+                    time_left: Some("3s".to_string()),
+                }
+            );
+
+            handle.request_stop();
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn early_stop_during_pending_connect_and_handshake_failure() {
+        // 1. Early stop during pending connect emits Stopped without Error
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = accept_async(stream).await.unwrap();
+                let (_w, mut r) = ws.split();
+                // Read setup but never send setupComplete; wait for client disconnect
+                while let Some(Ok(_)) = r.next().await {}
+            });
+
+            let cfg = test_app_config(format!("ws://{addr}"));
+            let (handle, mut rx, join) =
+                spawn_session(cfg, Arc::new(ToolRegistry::new()), StartSessionOptions::default());
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            handle.request_stop();
+
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+
+        // 2. Upstream handshake failure emits Error (without leaking API key) followed by Stopped
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = accept_async(stream).await.unwrap();
+                let (mut w, mut r) = ws.split();
+                let _setup = r.next().await.unwrap().unwrap();
+                w.send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "invalid api key".into(),
+                })))
+                .await
+                .unwrap();
+            });
+
+            let cfg = test_app_config(format!("ws://{addr}"));
+            let api_key = cfg.gemini_api_key.clone();
+            let (_handle, mut rx, join) =
+                spawn_session(cfg, Arc::new(ToolRegistry::new()), StartSessionOptions::default());
+
+            match recv_event(&mut rx).await {
+                SessionEvent::Error { message } => {
+                    assert!(!message.contains(&api_key));
+                    assert!(message.contains("Không thể kết nối"));
+                }
+                other => panic!("expected Error event, got {other:?}"),
+            }
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn proactive_greeting_sent_on_initial_connect_and_skipped_on_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(Notify::new());
+        let done_srv = Arc::clone(&done);
+
+        let server = tokio::spawn(async move {
+            // Connection 1
+            let (s1, _) = listener.accept().await.unwrap();
+            let ws1 = accept_async(s1).await.unwrap();
+            let (mut w1, mut r1) = ws1.split();
+            let _setup1 = r1.next().await.unwrap().unwrap();
+            w1.send(Message::text(
+                json!({
+                    "setupComplete": {},
+                    "sessionResumptionUpdate": {
+                        "newHandle": "resume-greet-1",
+                        "resumable": true
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let greet_msg: Value =
+                serde_json::from_str(r1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                greet_msg["clientContent"]["turns"][0]["parts"][0]["text"],
+                INITIAL_GREETING_TRIGGER
+            );
+
+            w1.send(Message::text(
+                json!({
+                    "serverContent": {
+                        "outputTranscription": { "text": "Chào buổi trưa bạn!" },
+                        "modelTurn": {
+                            "parts": [{
+                                "inlineData": {
+                                    "mimeType": "audio/pcm;rate=24000",
+                                    "data": STANDARD.encode(b"\x03\x04")
+                                }
+                            }]
+                        },
+                        "turnComplete": true
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            w1.send(Message::text(
+                json!({ "goAway": { "timeLeft": "5s" } }).to_string(),
+            ))
+            .await
+            .unwrap();
+
+            // Connection 2
+            let (s2, _) = listener.accept().await.unwrap();
+            let ws2 = accept_async(s2).await.unwrap();
+            let (mut w2, mut r2) = ws2.split();
+            let setup2: Value =
+                serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                setup2["setup"]["sessionResumption"]["handle"],
+                "resume-greet-1"
+            );
+            w2.send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            let text_msg: Value =
+                serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                text_msg["clientContent"]["turns"][0]["parts"][0]["text"],
+                "Sau khi kết nối lại"
+            );
+            done_srv.notify_one();
+
+            while let Some(Ok(msg)) = r2.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let cfg = test_app_config(format!("ws://{addr}"));
+        let (handle, mut rx, join) = spawn_session(
+            cfg,
+            Arc::new(ToolRegistry::new()),
+            StartSessionOptions {
+                greet_on_connect: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+        let mut saw_audio = false;
+        let mut saw_output = false;
+        let mut saw_turn_complete = false;
+        for _ in 0..3 {
+            match recv_event(&mut rx).await {
+                SessionEvent::AudioOutput {
+                    mime_type,
+                    pcm_data,
+                } => {
+                    assert_eq!(mime_type, "audio/pcm;rate=24000");
+                    assert_eq!(pcm_data, Bytes::from_static(b"\x03\x04"));
+                    saw_audio = true;
+                }
+                SessionEvent::OutputTranscript { text } => {
+                    assert_eq!(text, "Chào buổi trưa bạn!");
+                    saw_output = true;
+                }
+                SessionEvent::TurnComplete => saw_turn_complete = true,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(saw_audio && saw_output && saw_turn_complete);
+
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::reconnecting())
+        );
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        handle
+            .send_text("Sau khi kết nối lại".to_string())
+            .await
+            .unwrap();
+        done.notified().await;
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+}

@@ -1,0 +1,11 @@
+//! Core library for `gehihi-talking-desktop`.
+
+pub mod audio;
+pub mod config;
+pub mod gemini;
+pub mod screen;
+pub mod session;
+pub mod tavily;
+pub mod tools;
+pub mod typing;
+pub mod ui;
