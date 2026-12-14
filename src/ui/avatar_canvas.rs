@@ -268,7 +268,12 @@ fn draw_custom_pack(frame: &mut Frame, bounds: Size, pack: &LoadedAvatarPack2D, 
                 }
             }
 
-            frame.draw_image(local_rect, &layer.handle);
+            let handle = iced::widget::image::Handle::from_rgba(
+                layer.width,
+                layer.height,
+                layer.rgba.to_vec(),
+            );
+            frame.draw_image(local_rect, &handle);
         });
     }
 }
@@ -354,8 +359,8 @@ mod tests {
     ) -> LoadedAvatarPack2D {
         use crate::avatar::pack2d::LoadedLayer2D;
         let spec = test_spec([0.5, 0.5], [0.0, 0.0], 1.0);
-        let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![255, 255, 255, 255]);
         LoadedAvatarPack2D {
+            id: 1,
             name: "FullBody2D".to_string(),
             canvas_width: canvas_w,
             canvas_height: canvas_h,
@@ -363,7 +368,7 @@ mod tests {
                 spec,
                 width: layer_w,
                 height: layer_h,
-                handle,
+                rgba: std::sync::Arc::from([255_u8, 255, 255, 255]),
             }],
         }
     }

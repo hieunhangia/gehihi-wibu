@@ -3,9 +3,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
 use bytes::Bytes;
 use futures_util::{SinkExt, Stream};
-use iced::futures::channel::mpsc as futures_mpsc;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -268,6 +268,68 @@ pub fn should_emit_input_level(
     elapsed_ok && (next_level - last_level).abs() >= INPUT_LEVEL_DELTA_THRESHOLD
 }
 
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Framework-agnostic handle owning the background Tokio runtime and controller loop.
+pub struct RuntimeBridge {
+    runtime: Option<tokio::runtime::Runtime>,
+    cmd_tx: Option<mpsc::UnboundedSender<ControllerCommand>>,
+    event_rx: mpsc::UnboundedReceiver<UiRuntimeEvent>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl RuntimeBridge {
+    /// Starts the background Tokio runtime and spawns `run_controller_loop`.
+    pub fn start(runtime_cfg: RuntimeConfig, wake: Option<WakeCallback>) -> anyhow::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("gehihi-runtime")
+            .build()
+            .context("failed to start background Tokio runtime")?;
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ControllerCommand>();
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<UiRuntimeEvent>();
+        let join = runtime.spawn(run_controller_loop(runtime_cfg, cmd_rx, event_tx, wake));
+        Ok(Self {
+            runtime: Some(runtime),
+            cmd_tx: Some(cmd_tx),
+            event_rx,
+            join: Some(join),
+        })
+    }
+
+    pub fn command_sender(&self) -> Option<mpsc::UnboundedSender<ControllerCommand>> {
+        self.cmd_tx.clone()
+    }
+
+    pub fn try_recv_event(&mut self) -> Option<UiRuntimeEvent> {
+        self.event_rx.try_recv().ok()
+    }
+
+    pub fn drain_events(&mut self) -> Vec<UiRuntimeEvent> {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.event_rx.try_recv() {
+            events.push(ev);
+        }
+        events
+    }
+
+    pub fn shutdown(&mut self) {
+        drop(self.cmd_tx.take());
+        if let (Some(rt), Some(join)) = (self.runtime.take(), self.join.take()) {
+            let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(6), join).await });
+            rt.shutdown_timeout(Duration::from_secs(2));
+        } else if let Some(rt) = self.runtime.take() {
+            rt.shutdown_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
+impl Drop for RuntimeBridge {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 struct SubscriptionSeed {
     runtime_cfg: RuntimeConfig,
 }
@@ -288,383 +350,420 @@ fn build_runtime_stream(
 ) -> Pin<Box<dyn Stream<Item = UiRuntimeEvent> + Send>> {
     let runtime_cfg = seed.runtime_cfg.clone();
     Box::pin(iced::stream::channel(128, async move |mut output| {
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ControllerCommand>();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ControllerCommand>();
         if output.send(UiRuntimeEvent::ControllerReady(cmd_tx)).await.is_err() {
             return;
         }
-
-        let mut active: Option<ActiveRuntime> = None;
-        let mut pending_start: Option<(u64, bool)> = None;
-
-        loop {
-            if let Some((run_id, mic_muted)) = pending_start.take() {
-                if let Some(prev) = active.take() {
-                    teardown_active(prev).await;
-                }
-                match start_runtime(
-                    &runtime_cfg,
-                    &mut cmd_rx,
-                    &mut output,
-                    run_id,
-                    mic_muted,
-                )
-                .await
-                {
-                    StartOutcome::Started(rt) => active = Some(*rt),
-                    StartOutcome::Restart(next_id, next_muted) => {
-                        pending_start = Some((next_id, next_muted));
-                    }
-                    StartOutcome::Done => {}
-                    StartOutcome::ChannelClosed => break,
-                }
-                continue;
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<UiRuntimeEvent>();
+        tokio::spawn(run_controller_loop(runtime_cfg, cmd_rx, event_tx, None));
+        while let Some(ev) = event_rx.recv().await {
+            if output.send(ev).await.is_err() {
+                break;
             }
+        }
+    }))
+}
 
-            let Some(rt) = active.as_mut() else {
-                match cmd_rx.recv().await {
-                    None => break,
-                    Some(ControllerCommand::Start { run_id, mic_muted }) => {
-                        pending_start = Some((run_id, mic_muted));
-                    }
-                    Some(ControllerCommand::Stop { run_id }) => {
-                        let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
-                    }
-                    Some(ControllerCommand::SetMicMuted(_)) => {}
+pub async fn run_controller_loop(
+    runtime_cfg: RuntimeConfig,
+    mut cmd_rx: mpsc::UnboundedReceiver<ControllerCommand>,
+    event_tx: mpsc::UnboundedSender<UiRuntimeEvent>,
+    wake: Option<WakeCallback>,
+) {
+    let mut active: Option<ActiveRuntime> = None;
+    let mut pending_start: Option<(u64, bool)> = None;
+
+    loop {
+        if let Some((run_id, mic_muted)) = pending_start.take() {
+            if let Some(prev) = active.take() {
+                teardown_active(prev).await;
+            }
+            match start_runtime(
+                &runtime_cfg,
+                &mut cmd_rx,
+                &event_tx,
+                wake.as_ref(),
+                run_id,
+                mic_muted,
+            )
+            .await
+            {
+                StartOutcome::Started(rt) => active = Some(*rt),
+                StartOutcome::Restart(next_id, next_muted) => {
+                    pending_start = Some((next_id, next_muted));
                 }
-                continue;
-            };
+                StartOutcome::Done => {}
+                StartOutcome::ChannelClosed => break,
+            }
+            continue;
+        }
 
-            let step = tokio::select! {
-                cmd = cmd_rx.recv() => match cmd {
-                    None => RuntimeStep::Exit,
-                    Some(ControllerCommand::Stop { run_id: stop_id }) => {
-                        if stop_id == rt.run_id {
-                            RuntimeStep::StopCurrent
-                        } else {
-                            RuntimeStep::Continue
-                        }
+        let Some(rt) = active.as_mut() else {
+            match cmd_rx.recv().await {
+                None => break,
+                Some(ControllerCommand::Start { run_id, mic_muted }) => {
+                    pending_start = Some((run_id, mic_muted));
+                }
+                Some(ControllerCommand::Stop { run_id }) => {
+                    if matches!(
+                        emit_ui_event(&event_tx, wake.as_ref(), UiRuntimeEvent::Stopped { run_id }),
+                        RuntimeStep::Exit
+                    ) {
+                        break;
                     }
-                    Some(ControllerCommand::SetMicMuted(muted)) => {
-                        rt.audio.set_mic_muted(muted);
-                        if muted && rt.ready && !rt.is_reconnecting {
-                            let _ = rt.session.send_audio_stream_end().await;
-                        }
-                        RuntimeStep::Continue
-                    }
-                    Some(ControllerCommand::Start { run_id, mic_muted }) => {
-                        RuntimeStep::Restart(run_id, mic_muted)
-                    }
-                },
-                audio_ev = recv_opt(&mut rt.audio_rx) => match audio_ev {
-                    Some(AudioEvent::CaptureChunk(pcm)) => {
-                        if rt.ready && !rt.is_reconnecting {
-                            rt.session.try_send_audio_pcm(pcm);
-                        }
-                        RuntimeStep::Continue
-                    }
-                    Some(AudioEvent::InputLevel(level)) => {
-                        let now = Instant::now();
-                        if should_emit_input_level(rt.last_level, rt.last_level_at, level, now) {
-                            rt.last_level = level;
-                            rt.last_level_at = Some(now);
-                            send_ui(
-                                &mut output,
-                                UiRuntimeEvent::InputLevel {
-                                    run_id: rt.run_id,
-                                    level,
-                                },
-                            )
-                            .await
-                        } else {
-                            RuntimeStep::Continue
-                        }
-                    }
-                    Some(AudioEvent::OutputLipSync(sample)) => {
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::OutputLipSync {
-                                run_id: rt.run_id,
-                                sample,
-                            },
-                        )
-                        .await
-                    }
-                    Some(AudioEvent::PlaybackStateChanged(playing)) => {
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::PlaybackChanged {
-                                run_id: rt.run_id,
-                                playing,
-                            },
-                        )
-                        .await
-                    }
-                    Some(AudioEvent::BargeInStateChanged(active_barge)) => {
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::BargeInChanged {
-                                run_id: rt.run_id,
-                                active: active_barge,
-                            },
-                        )
-                        .await
-                    }
-                    Some(AudioEvent::Error(msg)) => {
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::Notice {
-                                run_id: Some(rt.run_id),
-                                notice: NoticeBanner {
-                                    kind: NoticeKind::Error,
-                                    message: msg,
-                                },
-                            },
-                        )
-                        .await
-                    }
-                    None => {
-                        rt.audio_rx = None;
-                        RuntimeStep::Continue
-                    }
-                },
-                screen_ev = recv_opt(&mut rt.screen_rx) => match screen_ev {
-                    Some(ScreenEvent::Frame(frame)) => {
-                        if rt.ready && !rt.is_reconnecting {
-                            rt.session.try_send_video_frame(frame.mime_type, frame.data);
-                        }
-                        RuntimeStep::Continue
-                    }
-                    Some(ScreenEvent::StateChanged { active: screen_active }) => {
-                        let step = send_ui(
-                            &mut output,
-                            UiRuntimeEvent::ScreenStateChanged {
-                                run_id: rt.run_id,
-                                active: screen_active,
-                            },
-                        )
-                        .await;
-                        if matches!(step, RuntimeStep::Exit) {
-                            step
-                        } else {
-                            if rt.ready {
-                                let _ = rt.session.send_screen_state(screen_active).await;
-                            }
-                            if !screen_active && rt.ready && !rt.is_reconnecting {
-                                if rt.screen_off_sentinel.is_none()
-                                    && let Ok(sentinel) = create_screen_off_sentinel_jpeg()
-                                {
-                                    rt.screen_off_sentinel = Some(sentinel);
-                                }
-                                if let Some(sentinel) = rt.screen_off_sentinel.clone() {
-                                    rt.session.try_send_video_frame("image/jpeg", sentinel);
-                                }
-                            }
-                            RuntimeStep::Continue
-                        }
-                    }
-                    Some(ScreenEvent::Error(msg)) => {
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::Notice {
-                                run_id: Some(rt.run_id),
-                                notice: NoticeBanner {
-                                    kind: NoticeKind::Warning,
-                                    message: msg,
-                                },
-                            },
-                        )
-                        .await
-                    }
-                    None => {
-                        rt.screen_rx = None;
-                        RuntimeStep::Continue
-                    }
-                },
-                session_ev = rt.session_rx.recv() => match session_ev {
-                    Some(SessionEvent::Ready { model, voice, web_search_enabled }) => {
-                        rt.ready = true;
-                        if let Some(screen) = &rt.screen {
-                            screen.request_immediate_frame();
-                        }
-                        let step = send_ui(
-                            &mut output,
-                            UiRuntimeEvent::SessionReady {
-                                run_id: rt.run_id,
-                                model,
-                                voice,
-                                web_search_enabled,
-                            },
-                        )
-                        .await;
-                        if matches!(step, RuntimeStep::Exit) {
-                            step
-                        } else {
-                            let initial_sample = *rt.cursor_rx.borrow_and_update();
-                            if let Some(sample) = initial_sample {
-                                send_ui(&mut output, UiRuntimeEvent::CursorSample(sample)).await
-                            } else {
-                                RuntimeStep::Continue
-                            }
-                        }
-                    }
-                    Some(SessionEvent::AudioOutput { pcm_data, .. }) => {
-                        rt.audio.enqueue_pcm24k(&pcm_data);
-                        RuntimeStep::Continue
-                    }
-                    Some(SessionEvent::OutputTranscript { text }) => {
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::OutputTranscript {
-                                run_id: rt.run_id,
-                                text,
-                            },
-                        )
-                        .await
-                    }
-                    Some(SessionEvent::TextDelta { text }) => {
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::TextDelta {
-                                run_id: rt.run_id,
-                                text,
-                            },
-                        )
-                        .await
-                    }
-                    Some(SessionEvent::Activity(activity)) => {
-                        let was_reconnecting = rt.is_reconnecting;
-                        rt.is_reconnecting = activity.state == ServerActivityState::Reconnecting;
-                        if was_reconnecting
-                            && !rt.is_reconnecting
-                            && rt.ready
-                            && let Some(screen) = &rt.screen
-                        {
-                            screen.request_immediate_frame();
-                        }
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::Activity {
-                                run_id: rt.run_id,
-                                activity,
-                            },
-                        )
-                        .await
-                    }
-                    Some(SessionEvent::ToolError { message, .. }) => {
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::Notice {
-                                run_id: Some(rt.run_id),
-                                notice: NoticeBanner {
-                                    kind: NoticeKind::Warning,
-                                    message,
-                                },
-                            },
-                        )
-                        .await
-                    }
-                    Some(SessionEvent::Interrupted) => {
-                        rt.audio.interrupt_playback();
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::Interrupted { run_id: rt.run_id },
-                        )
-                        .await
-                    }
-                    Some(SessionEvent::TurnComplete) => {
-                        rt.audio.flush_playback_fx();
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::TurnComplete { run_id: rt.run_id },
-                        )
-                        .await
-                    }
-                    Some(SessionEvent::GoAway { time_left }) => {
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::Notice {
-                                run_id: Some(rt.run_id),
-                                notice: NoticeBanner {
-                                    kind: NoticeKind::Warning,
-                                    message: format_go_away_notice(time_left.as_deref()),
-                                },
-                            },
-                        )
-                        .await
-                    }
-                    Some(SessionEvent::Error { message }) => {
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::Notice {
-                                run_id: Some(rt.run_id),
-                                notice: NoticeBanner {
-                                    kind: NoticeKind::Error,
-                                    message,
-                                },
-                            },
-                        )
-                        .await
-                    }
-                    Some(SessionEvent::Stopped) | None => RuntimeStep::StopCurrent,
-                    Some(SessionEvent::InputTranscript { .. }) => RuntimeStep::Continue,
-                },
-                avatar_cmd = recv_broadcast_opt(&mut rt.avatar_state_rx) => match avatar_cmd {
-                    Ok(command) => {
-                        send_ui(
-                            &mut output,
-                            UiRuntimeEvent::AvatarCommand {
-                                run_id: rt.run_id,
-                                command,
-                            },
-                        )
-                        .await
-                    }
-                    Err(broadcast::error::RecvError::Lagged(lagged)) => {
-                        tracing::debug!(lagged, "avatar_state broadcast receiver lagged");
-                        RuntimeStep::Continue
-                    }
-                    Err(broadcast::error::RecvError::Closed) => {
-                        rt.avatar_state_rx = None;
-                        RuntimeStep::Continue
-                    }
-                },
-                changed = rt.cursor_rx.changed() => {
-                    if changed.is_ok() {
-                        let sample_opt = *rt.cursor_rx.borrow_and_update();
-                        if rt.ready
-                            && let Some(sample) = sample_opt
-                        {
-                            send_ui(&mut output, UiRuntimeEvent::CursorSample(sample)).await
-                        } else {
-                            RuntimeStep::Continue
-                        }
+                }
+                Some(ControllerCommand::SetMicMuted(_)) => {}
+            }
+            continue;
+        };
+
+        let step = tokio::select! {
+            cmd = cmd_rx.recv() => match cmd {
+                None => RuntimeStep::Exit,
+                Some(ControllerCommand::Stop { run_id: stop_id }) => {
+                    if stop_id == rt.run_id {
+                        RuntimeStep::StopCurrent
                     } else {
                         RuntimeStep::Continue
                     }
                 }
-            };
-
-            match step {
-                RuntimeStep::Continue => {}
-                RuntimeStep::StopCurrent => {
-                    if let Some(prev) = active.take() {
-                        let stopped_id = prev.run_id;
-                        teardown_active(prev).await;
-                        let _ = output.send(UiRuntimeEvent::Stopped { run_id: stopped_id }).await;
+                Some(ControllerCommand::SetMicMuted(muted)) => {
+                    rt.audio.set_mic_muted(muted);
+                    if muted && rt.ready && !rt.is_reconnecting {
+                        let _ = rt.session.send_audio_stream_end().await;
+                    }
+                    RuntimeStep::Continue
+                }
+                Some(ControllerCommand::Start { run_id, mic_muted }) => {
+                    RuntimeStep::Restart(run_id, mic_muted)
+                }
+            },
+            audio_ev = recv_opt(&mut rt.audio_rx) => match audio_ev {
+                Some(AudioEvent::CaptureChunk(pcm)) => {
+                    if rt.ready && !rt.is_reconnecting {
+                        rt.session.try_send_audio_pcm(pcm);
+                    }
+                    RuntimeStep::Continue
+                }
+                Some(AudioEvent::InputLevel(level)) => {
+                    let now = Instant::now();
+                    if should_emit_input_level(rt.last_level, rt.last_level_at, level, now) {
+                        rt.last_level = level;
+                        rt.last_level_at = Some(now);
+                        emit_ui_event(
+                            &event_tx,
+                            wake.as_ref(),
+                            UiRuntimeEvent::InputLevel {
+                                run_id: rt.run_id,
+                                level,
+                            },
+                        )
+                    } else {
+                        RuntimeStep::Continue
                     }
                 }
-                RuntimeStep::Restart(next_id, next_muted) => {
-                    pending_start = Some((next_id, next_muted));
+                Some(AudioEvent::OutputLipSync(sample)) => {
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::OutputLipSync {
+                            run_id: rt.run_id,
+                            sample,
+                        },
+                    )
                 }
-                RuntimeStep::Exit => {
-                    if let Some(prev) = active.take() {
-                        teardown_active(prev).await;
+                Some(AudioEvent::PlaybackStateChanged(playing)) => {
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::PlaybackChanged {
+                            run_id: rt.run_id,
+                            playing,
+                        },
+                    )
+                }
+                Some(AudioEvent::BargeInStateChanged(active_barge)) => {
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::BargeInChanged {
+                            run_id: rt.run_id,
+                            active: active_barge,
+                        },
+                    )
+                }
+                Some(AudioEvent::Error(msg)) => {
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::Notice {
+                            run_id: Some(rt.run_id),
+                            notice: NoticeBanner {
+                                kind: NoticeKind::Error,
+                                message: msg,
+                            },
+                        },
+                    )
+                }
+                None => {
+                    rt.audio_rx = None;
+                    RuntimeStep::Continue
+                }
+            },
+            screen_ev = recv_opt(&mut rt.screen_rx) => match screen_ev {
+                Some(ScreenEvent::Frame(frame)) => {
+                    if rt.ready && !rt.is_reconnecting {
+                        rt.session.try_send_video_frame(frame.mime_type, frame.data);
                     }
-                    break;
+                    RuntimeStep::Continue
+                }
+                Some(ScreenEvent::StateChanged { active: screen_active }) => {
+                    let step = emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::ScreenStateChanged {
+                            run_id: rt.run_id,
+                            active: screen_active,
+                        },
+                    );
+                    if matches!(step, RuntimeStep::Exit) {
+                        step
+                    } else {
+                        if rt.ready {
+                            let _ = rt.session.send_screen_state(screen_active).await;
+                        }
+                        if !screen_active && rt.ready && !rt.is_reconnecting {
+                            if rt.screen_off_sentinel.is_none()
+                                && let Ok(sentinel) = create_screen_off_sentinel_jpeg()
+                            {
+                                rt.screen_off_sentinel = Some(sentinel);
+                            }
+                            if let Some(sentinel) = rt.screen_off_sentinel.clone() {
+                                rt.session.try_send_video_frame("image/jpeg", sentinel);
+                            }
+                        }
+                        RuntimeStep::Continue
+                    }
+                }
+                Some(ScreenEvent::Error(msg)) => {
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::Notice {
+                            run_id: Some(rt.run_id),
+                            notice: NoticeBanner {
+                                kind: NoticeKind::Warning,
+                                message: msg,
+                            },
+                        },
+                    )
+                }
+                None => {
+                    rt.screen_rx = None;
+                    RuntimeStep::Continue
+                }
+            },
+            session_ev = rt.session_rx.recv() => match session_ev {
+                Some(SessionEvent::Ready { model, voice, web_search_enabled }) => {
+                    rt.ready = true;
+                    if let Some(screen) = &rt.screen {
+                        screen.request_immediate_frame();
+                    }
+                    let step = emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::SessionReady {
+                            run_id: rt.run_id,
+                            model,
+                            voice,
+                            web_search_enabled,
+                        },
+                    );
+                    if matches!(step, RuntimeStep::Exit) {
+                        step
+                    } else {
+                        let initial_sample = *rt.cursor_rx.borrow_and_update();
+                        if let Some(sample) = initial_sample {
+                            emit_ui_event(
+                                &event_tx,
+                                wake.as_ref(),
+                                UiRuntimeEvent::CursorSample(sample),
+                            )
+                        } else {
+                            RuntimeStep::Continue
+                        }
+                    }
+                }
+                Some(SessionEvent::AudioOutput { pcm_data, .. }) => {
+                    rt.audio.enqueue_pcm24k(&pcm_data);
+                    RuntimeStep::Continue
+                }
+                Some(SessionEvent::OutputTranscript { text }) => {
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::OutputTranscript {
+                            run_id: rt.run_id,
+                            text,
+                        },
+                    )
+                }
+                Some(SessionEvent::TextDelta { text }) => {
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::TextDelta {
+                            run_id: rt.run_id,
+                            text,
+                        },
+                    )
+                }
+                Some(SessionEvent::Activity(activity)) => {
+                    let was_reconnecting = rt.is_reconnecting;
+                    rt.is_reconnecting = activity.state == ServerActivityState::Reconnecting;
+                    if was_reconnecting
+                        && !rt.is_reconnecting
+                        && rt.ready
+                        && let Some(screen) = &rt.screen
+                    {
+                        screen.request_immediate_frame();
+                    }
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::Activity {
+                            run_id: rt.run_id,
+                            activity,
+                        },
+                    )
+                }
+                Some(SessionEvent::ToolError { message, .. }) => {
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::Notice {
+                            run_id: Some(rt.run_id),
+                            notice: NoticeBanner {
+                                kind: NoticeKind::Warning,
+                                message,
+                            },
+                        },
+                    )
+                }
+                Some(SessionEvent::Interrupted) => {
+                    rt.audio.interrupt_playback();
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::Interrupted { run_id: rt.run_id },
+                    )
+                }
+                Some(SessionEvent::TurnComplete) => {
+                    rt.audio.flush_playback_fx();
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::TurnComplete { run_id: rt.run_id },
+                    )
+                }
+                Some(SessionEvent::GoAway { time_left }) => {
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::Notice {
+                            run_id: Some(rt.run_id),
+                            notice: NoticeBanner {
+                                kind: NoticeKind::Warning,
+                                message: format_go_away_notice(time_left.as_deref()),
+                            },
+                        },
+                    )
+                }
+                Some(SessionEvent::Error { message }) => {
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::Notice {
+                            run_id: Some(rt.run_id),
+                            notice: NoticeBanner {
+                                kind: NoticeKind::Error,
+                                message,
+                            },
+                        },
+                    )
+                }
+                Some(SessionEvent::Stopped) | None => RuntimeStep::StopCurrent,
+                Some(SessionEvent::InputTranscript { .. }) => RuntimeStep::Continue,
+            },
+            avatar_cmd = recv_broadcast_opt(&mut rt.avatar_state_rx) => match avatar_cmd {
+                Ok(command) => {
+                    emit_ui_event(
+                        &event_tx,
+                        wake.as_ref(),
+                        UiRuntimeEvent::AvatarCommand {
+                            run_id: rt.run_id,
+                            command,
+                        },
+                    )
+                }
+                Err(broadcast::error::RecvError::Lagged(lagged)) => {
+                    tracing::debug!(lagged, "avatar_state broadcast receiver lagged");
+                    RuntimeStep::Continue
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    rt.avatar_state_rx = None;
+                    RuntimeStep::Continue
+                }
+            },
+            changed = rt.cursor_rx.changed() => {
+                if changed.is_ok() {
+                    let sample_opt = *rt.cursor_rx.borrow_and_update();
+                    if rt.ready
+                        && let Some(sample) = sample_opt
+                    {
+                        emit_ui_event(
+                            &event_tx,
+                            wake.as_ref(),
+                            UiRuntimeEvent::CursorSample(sample),
+                        )
+                    } else {
+                        RuntimeStep::Continue
+                    }
+                } else {
+                    RuntimeStep::Continue
                 }
             }
+        };
+
+        match step {
+            RuntimeStep::Continue => {}
+            RuntimeStep::StopCurrent => {
+                if let Some(prev) = active.take() {
+                    let stopped_id = prev.run_id;
+                    teardown_active(prev).await;
+                    if matches!(
+                        emit_ui_event(
+                            &event_tx,
+                            wake.as_ref(),
+                            UiRuntimeEvent::Stopped { run_id: stopped_id },
+                        ),
+                        RuntimeStep::Exit
+                    ) {
+                        break;
+                    }
+                }
+            }
+            RuntimeStep::Restart(next_id, next_muted) => {
+                pending_start = Some((next_id, next_muted));
+            }
+            RuntimeStep::Exit => {
+                if let Some(prev) = active.take() {
+                    teardown_active(prev).await;
+                }
+                break;
+            }
         }
-    }))
+    }
 }
 
 async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
@@ -683,11 +782,15 @@ async fn recv_broadcast_opt<T: Clone>(
     }
 }
 
-async fn send_ui(
-    output: &mut futures_mpsc::Sender<UiRuntimeEvent>,
+fn emit_ui_event(
+    event_tx: &mpsc::UnboundedSender<UiRuntimeEvent>,
+    wake: Option<&WakeCallback>,
     ev: UiRuntimeEvent,
 ) -> RuntimeStep {
-    if output.send(ev).await.is_ok() {
+    if event_tx.send(ev).is_ok() {
+        if let Some(cb) = wake {
+            cb();
+        }
         RuntimeStep::Continue
     } else {
         RuntimeStep::Exit
@@ -730,7 +833,8 @@ struct ActiveRuntime {
 async fn start_runtime(
     runtime_cfg: &RuntimeConfig,
     cmd_rx: &mut mpsc::UnboundedReceiver<ControllerCommand>,
-    output: &mut futures_mpsc::Sender<UiRuntimeEvent>,
+    event_tx: &mpsc::UnboundedSender<UiRuntimeEvent>,
+    wake: Option<&WakeCallback>,
     run_id: u64,
     mut mic_muted: bool,
 ) -> StartOutcome {
@@ -739,16 +843,28 @@ async fn start_runtime(
         let message = runtime_cfg.startup_error.clone().unwrap_or_else(|| {
             "Chưa tìm thấy cấu hình kết nối. Bạn vui lòng kiểm tra lại tệp .env trước khi bấm Bắt đầu.".to_string()
         });
-        let _ = output
-            .send(UiRuntimeEvent::Notice {
-                run_id: Some(run_id),
-                notice: NoticeBanner {
-                    kind: NoticeKind::Error,
-                    message,
+        if matches!(
+            emit_ui_event(
+                event_tx,
+                wake,
+                UiRuntimeEvent::Notice {
+                    run_id: Some(run_id),
+                    notice: NoticeBanner {
+                        kind: NoticeKind::Error,
+                        message,
+                    },
                 },
-            })
-            .await;
-        let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
+            ),
+            RuntimeStep::Exit
+        ) {
+            return StartOutcome::ChannelClosed;
+        }
+        if matches!(
+            emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
+            RuntimeStep::Exit
+        ) {
+            return StartOutcome::ChannelClosed;
+        }
         return StartOutcome::Done;
     };
 
@@ -770,25 +886,53 @@ async fn start_runtime(
                 match res {
                     Ok(Ok(engine)) => break engine,
                     Ok(Err(err)) => {
-                        let _ = output.send(UiRuntimeEvent::Notice {
-                            run_id: Some(run_id),
-                            notice: NoticeBanner {
-                                kind: NoticeKind::Error,
-                                message: err.to_string(),
-                            },
-                        }).await;
-                        let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
+                        if matches!(
+                            emit_ui_event(
+                                event_tx,
+                                wake,
+                                UiRuntimeEvent::Notice {
+                                    run_id: Some(run_id),
+                                    notice: NoticeBanner {
+                                        kind: NoticeKind::Error,
+                                        message: err.to_string(),
+                                    },
+                                },
+                            ),
+                            RuntimeStep::Exit
+                        ) {
+                            return StartOutcome::ChannelClosed;
+                        }
+                        if matches!(
+                            emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
+                            RuntimeStep::Exit
+                        ) {
+                            return StartOutcome::ChannelClosed;
+                        }
                         return StartOutcome::Done;
                     }
                     Err(join_err) => {
-                        let _ = output.send(UiRuntimeEvent::Notice {
-                            run_id: Some(run_id),
-                            notice: NoticeBanner {
-                                kind: NoticeKind::Error,
-                                message: format!("Không thể khởi tạo thiết bị âm thanh: {join_err}"),
-                            },
-                        }).await;
-                        let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
+                        if matches!(
+                            emit_ui_event(
+                                event_tx,
+                                wake,
+                                UiRuntimeEvent::Notice {
+                                    run_id: Some(run_id),
+                                    notice: NoticeBanner {
+                                        kind: NoticeKind::Error,
+                                        message: format!("Không thể khởi tạo thiết bị âm thanh: {join_err}"),
+                                    },
+                                },
+                            ),
+                            RuntimeStep::Exit
+                        ) {
+                            return StartOutcome::ChannelClosed;
+                        }
+                        if matches!(
+                            emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
+                            RuntimeStep::Exit
+                        ) {
+                            return StartOutcome::ChannelClosed;
+                        }
                         return StartOutcome::Done;
                     }
                 }
@@ -811,7 +955,12 @@ async fn start_runtime(
                             let _ = tokio::task::spawn_blocking(move || engine.stop()).await;
                         }
                     });
-                    let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
+                    if matches!(
+                        emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
+                        RuntimeStep::Exit
+                    ) {
+                        return StartOutcome::ChannelClosed;
+                    }
                     return StartOutcome::Done;
                 }
                 Some(ControllerCommand::Start { run_id: new_id, mic_muted: new_muted }) => {
@@ -820,7 +969,12 @@ async fn start_runtime(
                             let _ = tokio::task::spawn_blocking(move || engine.stop()).await;
                         }
                     });
-                    let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
+                    if matches!(
+                        emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
+                        RuntimeStep::Exit
+                    ) {
+                        return StartOutcome::ChannelClosed;
+                    }
                     return StartOutcome::Restart(new_id, new_muted);
                 }
                 Some(_) => {}
@@ -862,12 +1016,22 @@ async fn start_runtime(
                 }
                 Some(ControllerCommand::Stop { run_id: stop_id }) if stop_id == run_id => {
                     stop_pending_screen_and_audio(audio, cursor_tracker, screen_cancel_tx, screen_join).await;
-                    let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
+                    if matches!(
+                        emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
+                        RuntimeStep::Exit
+                    ) {
+                        return StartOutcome::ChannelClosed;
+                    }
                     return StartOutcome::Done;
                 }
                 Some(ControllerCommand::Start { run_id: new_id, mic_muted: new_muted }) => {
                     stop_pending_screen_and_audio(audio, cursor_tracker, screen_cancel_tx, screen_join).await;
-                    let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
+                    if matches!(
+                        emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
+                        RuntimeStep::Exit
+                    ) {
+                        return StartOutcome::ChannelClosed;
+                    }
                     return StartOutcome::Restart(new_id, new_muted);
                 }
                 Some(_) => {}
@@ -877,48 +1041,102 @@ async fn start_runtime(
 
     let (screen, initial_screen_active) = match screen_result {
         Ok(Ok(engine)) => {
-            let _ = output
-                .send(UiRuntimeEvent::ScreenStateChanged {
-                    run_id,
-                    active: true,
-                })
+            if matches!(
+                emit_ui_event(
+                    event_tx,
+                    wake,
+                    UiRuntimeEvent::ScreenStateChanged {
+                        run_id,
+                        active: true,
+                    },
+                ),
+                RuntimeStep::Exit
+            ) {
+                let _ = tokio::time::timeout(
+                    MEDIA_STOP_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        cursor_tracker.stop();
+                        engine.stop();
+                        audio.stop();
+                    }),
+                )
                 .await;
+                return StartOutcome::ChannelClosed;
+            }
             (Some(engine), true)
         }
         Ok(Err(err)) => {
-            let _ = output
-                .send(UiRuntimeEvent::Notice {
+            let notice_step = emit_ui_event(
+                event_tx,
+                wake,
+                UiRuntimeEvent::Notice {
                     run_id: Some(run_id),
                     notice: NoticeBanner {
                         kind: NoticeKind::Warning,
                         message: err.to_string(),
                     },
-                })
+                },
+            );
+            let screen_step = if matches!(notice_step, RuntimeStep::Exit) {
+                RuntimeStep::Exit
+            } else {
+                emit_ui_event(
+                    event_tx,
+                    wake,
+                    UiRuntimeEvent::ScreenStateChanged {
+                        run_id,
+                        active: false,
+                    },
+                )
+            };
+            if matches!(screen_step, RuntimeStep::Exit) {
+                let _ = tokio::time::timeout(
+                    MEDIA_STOP_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        cursor_tracker.stop();
+                        audio.stop();
+                    }),
+                )
                 .await;
-            let _ = output
-                .send(UiRuntimeEvent::ScreenStateChanged {
-                    run_id,
-                    active: false,
-                })
-                .await;
+                return StartOutcome::ChannelClosed;
+            }
             (None, false)
         }
         Err(join_err) => {
-            let _ = output
-                .send(UiRuntimeEvent::Notice {
+            let notice_step = emit_ui_event(
+                event_tx,
+                wake,
+                UiRuntimeEvent::Notice {
                     run_id: Some(run_id),
                     notice: NoticeBanner {
                         kind: NoticeKind::Warning,
                         message: format!("Chưa bật được chia sẻ màn hình: {join_err}"),
                     },
-                })
+                },
+            );
+            let screen_step = if matches!(notice_step, RuntimeStep::Exit) {
+                RuntimeStep::Exit
+            } else {
+                emit_ui_event(
+                    event_tx,
+                    wake,
+                    UiRuntimeEvent::ScreenStateChanged {
+                        run_id,
+                        active: false,
+                    },
+                )
+            };
+            if matches!(screen_step, RuntimeStep::Exit) {
+                let _ = tokio::time::timeout(
+                    MEDIA_STOP_TIMEOUT,
+                    tokio::task::spawn_blocking(move || {
+                        cursor_tracker.stop();
+                        audio.stop();
+                    }),
+                )
                 .await;
-            let _ = output
-                .send(UiRuntimeEvent::ScreenStateChanged {
-                    run_id,
-                    active: false,
-                })
-                .await;
+                return StartOutcome::ChannelClosed;
+            }
             (None, false)
         }
     };
@@ -1088,5 +1306,98 @@ mod tests {
         assert_eq!(recv_opt(&mut some_rx).await, Some(42));
         drop(tx);
         assert_eq!(recv_opt(&mut some_rx).await, None);
+    }
+
+    #[test]
+    fn runtime_bridge_handles_missing_config_emits_notice_stopped_and_wakes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let wake_count = Arc::new(AtomicUsize::new(0));
+        let wake_clone = Arc::clone(&wake_count);
+        let wake: WakeCallback = Arc::new(move || {
+            wake_clone.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let runtime_cfg = RuntimeConfig {
+            app_config: None,
+            avatar_config: AvatarConfig::default(),
+            voice_fx_config: VoiceFxConfig::default(),
+            startup_error: Some("missing config".to_string()),
+            tools: Arc::new(ToolRegistry::new()),
+        };
+
+        let mut bridge = RuntimeBridge::start(runtime_cfg, Some(wake)).expect("start bridge");
+        let cmd_tx = bridge.command_sender().expect("command sender");
+        cmd_tx
+            .send(ControllerCommand::Start {
+                run_id: 1,
+                mic_muted: false,
+            })
+            .expect("send start");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_notice = false;
+        let mut saw_stopped = false;
+        while Instant::now() < deadline && !(saw_notice && saw_stopped) {
+            for ev in bridge.drain_events() {
+                match ev {
+                    UiRuntimeEvent::Notice {
+                        run_id: Some(1),
+                        notice,
+                    } if notice.kind == NoticeKind::Error => {
+                        saw_notice = true;
+                    }
+                    UiRuntimeEvent::Stopped { run_id: 1 } => {
+                        saw_stopped = true;
+                    }
+                    _ => {}
+                }
+            }
+            if !(saw_notice && saw_stopped) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        assert!(saw_notice, "expected error Notice event for run_id 1");
+        assert!(saw_stopped, "expected Stopped event for run_id 1");
+        assert!(
+            wake_count.load(Ordering::Relaxed) >= 2,
+            "expected at least 2 wakeups"
+        );
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn runtime_bridge_stop_while_idle_emits_stopped() {
+        let runtime_cfg = RuntimeConfig {
+            app_config: None,
+            avatar_config: AvatarConfig::default(),
+            voice_fx_config: VoiceFxConfig::default(),
+            startup_error: None,
+            tools: Arc::new(ToolRegistry::new()),
+        };
+
+        let mut bridge = RuntimeBridge::start(runtime_cfg, None).expect("start bridge");
+        let cmd_tx = bridge.command_sender().expect("command sender");
+        cmd_tx
+            .send(ControllerCommand::Stop { run_id: 7 })
+            .expect("send stop");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_stopped = false;
+        while Instant::now() < deadline && !saw_stopped {
+            for ev in bridge.drain_events() {
+                if matches!(ev, UiRuntimeEvent::Stopped { run_id: 7 }) {
+                    saw_stopped = true;
+                }
+            }
+            if !saw_stopped {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        assert!(saw_stopped, "expected Stopped event for idle run_id 7");
+        bridge.shutdown();
     }
 }

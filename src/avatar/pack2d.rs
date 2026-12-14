@@ -1,9 +1,13 @@
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::avatar::state::{AvatarEmotion, AvatarPose};
+
+static NEXT_PACK_ID: AtomicU64 = AtomicU64::new(1);
 
 const DEFAULT_CANVAS_SIZE: f32 = 512.0;
 const MIN_VOWEL_WEIGHT: f32 = 0.05;
@@ -269,11 +273,12 @@ pub struct LoadedLayer2D {
     pub spec: Layer2DSpec,
     pub width: u32,
     pub height: u32,
-    pub handle: iced::widget::image::Handle,
+    pub rgba: Arc<[u8]>,
 }
 
 #[derive(Debug, Clone)]
 pub struct LoadedAvatarPack2D {
+    pub id: u64,
     pub name: String,
     pub canvas_width: f32,
     pub canvas_height: f32,
@@ -308,18 +313,19 @@ impl LoadedAvatarPack2D {
                     full_path.display()
                 );
             }
-            let handle = iced::widget::image::Handle::from_rgba(width, height, rgba.into_raw());
+            let rgba = Arc::<[u8]>::from(rgba.into_raw());
             layers.push(LoadedLayer2D {
                 spec,
                 width,
                 height,
-                handle,
+                rgba,
             });
         }
 
         layers.sort_by_key(|layer| layer.spec.z_index);
 
         Ok(Self {
+            id: NEXT_PACK_ID.fetch_add(1, Ordering::Relaxed),
             name: manifest.name,
             canvas_width: manifest.canvas_width,
             canvas_height: manifest.canvas_height,
@@ -487,6 +493,7 @@ mod tests {
         std::fs::write(tmp.join("avatar.json"), sample_manifest_json()).expect("write avatar.json");
 
         let loaded = LoadedAvatarPack2D::load_from_dir(&tmp).expect("load valid pack");
+        assert!(loaded.id > 0);
         assert_eq!(loaded.name, "Miku Test");
         assert_eq!(loaded.layers.len(), 2);
         // Sorted ascending by z_index: body (5) before front_hair (20)
@@ -496,6 +503,9 @@ mod tests {
         assert_eq!(loaded.layers[0].height, 4);
         assert_eq!(loaded.layers[1].spec.id, "front_hair");
         assert_eq!(loaded.layers[1].spec.z_index, 20);
+        for layer in &loaded.layers {
+            assert_eq!(layer.rgba.len(), (layer.width * layer.height * 4) as usize);
+        }
 
         // Corrupt PNG should return Err cleanly
         std::fs::write(tmp.join("body.png"), b"not a png").expect("corrupt body.png");
