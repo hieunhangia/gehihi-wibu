@@ -1,4 +1,4 @@
-# gehihi-talking-desktop
+# gehihi-talking-desktop-wibu
 
 Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết nối trực tiếp với **Gemini 4 Live** (`BidiGenerateContent`) qua giọng nói hai chiều, chia sẻ màn hình theo thời gian thực và khử tiếng vọng thuần Rust, hiển thị trong giao diện sáng gọn nhẹ, dễ dùng.
 
@@ -112,7 +112,7 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 | `GEHIHI_VOICE_PITCH_SEMITONES` | Không | `0.0` | Dịch cao độ giọng theo nửa cung (`-12.0` .. `12.0`), không làm thay đổi tốc độ nói. |
 | `GEHIHI_VOICE_FORMANT_BRIGHTNESS` | Không | `0.0` | Tăng/giảm độ sáng và độ trong trẻo của giọng (`-1.0` .. `1.0`). |
 | `GEHIHI_VOICE_CHEST_CUT_DB` | Không | `0.0` | Cắt/tăng dải trầm giọng ngực ở ~180 Hz theo dB (`-12.0` .. `6.0`). |
-| `RUST_LOG` | Không | `info,gehihi_talking_desktop=debug` | Bộ lọc mức log cho `tracing-subscriber`. |
+| `RUST_LOG` | Không | `info,gehihi_talking_desktop_wibu=debug` | Bộ lọc mức log cho `tracing-subscriber`. |
 
 ### Biến đổi giọng nói Anime thời gian thực (Voice FX)
 
@@ -186,10 +186,10 @@ cargo test
 cargo build --release --locked
 ```
 
-- File đầu ra: `target/release/gehihi-talking-desktop`
+- File đầu ra: `target/release/gehihi-talking-desktop-wibu`
 - **Cách chạy:** Đặt file `.env` cùng thư mục (hoặc tại thư mục làm việc hiện tại) rồi chạy:
   ```bash
-  ./gehihi-talking-desktop
+  ./gehihi-talking-desktop-wibu
   ```
 - **Lưu ý:** Bản binary Linux vẫn liên kết động với các thư viện hệ thống chuẩn có sẵn trên desktop Linux như `pipewire`, `alsa`, `wayland`, `glibc`.
 
@@ -206,7 +206,7 @@ Tạo ra 1 file `.exe` duy nhất liên kết tĩnh CRT (không cần cài VC++ 
    ```bash
    RUSTFLAGS="-C target-feature=+crt-static" cargo xwin build --release --locked --target x86_64-pc-windows-msvc
    ```
-3. **File đầu ra:** `target/x86_64-pc-windows-msvc/release/gehihi-talking-desktop.exe`
+3. **File đầu ra:** `target/x86_64-pc-windows-msvc/release/gehihi-talking-desktop-wibu.exe`
    - Chỉ cần copy đúng file `.exe` này kèm file `.env` đặt cùng thư mục trên máy Windows là mở chạy ngay, không hiện cửa sổ đen console.
 
 ---
@@ -216,8 +216,8 @@ Tạo ra 1 file `.exe` duy nhất liên kết tĩnh CRT (không cần cài VC++ 
 - **Cấp quyền chia sẻ màn hình 1 lần trên Wayland (`restore_token`):**
   - Khi bấm **"Bắt đầu"** lần đầu trên Wayland, hệ thống mở hộp thoại `xdg-desktop-portal` để bạn chọn màn hình/cửa sổ. Thẻ trợ lý đặt ở `Layer::Top` để hộp thoại cấp quyền luôn hiển thị rõ ràng phía trên.
   - Token khôi phục được lưu tự động (quyền `0600`) tại:
-    - `$XDG_STATE_HOME/gehihi-talking-desktop/wayland_restore_token` (nếu có `XDG_STATE_HOME`), hoặc
-    - `~/.local/state/gehihi-talking-desktop/wayland_restore_token`
+    - `$XDG_STATE_HOME/gehihi-talking-desktop-wibu/wayland_restore_token` (nếu có `XDG_STATE_HOME`), hoặc
+    - `~/.local/state/gehihi-talking-desktop-wibu/wayland_restore_token`
   - **Muốn chọn lại màn hình khác:** Chỉ cần xóa file `wayland_restore_token` trên rồi bấm **"Bắt đầu"** lại.
 - **Chế độ cửa sổ trên các môi trường desktop:**
   - Trên **KDE Plasma, Hyprland, Sway, COSMIC, River, LabWC...** hỗ trợ `zwlr_layer_shell_v1`, ứng dụng chạy dạng lớp phủ nổi kèm nút **`Góc`** và **`×`**.

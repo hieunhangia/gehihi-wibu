@@ -4,16 +4,16 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
-use gehihi_talking_desktop::audio::voice_fx::VoiceFxConfig;
-use gehihi_talking_desktop::avatar::AvatarConfig;
-use gehihi_talking_desktop::config::AppConfig;
-use gehihi_talking_desktop::tools::ToolRegistry;
-use gehihi_talking_desktop::ui::controller::RuntimeConfig;
-use gehihi_talking_desktop::ui::shell::run_adaptive_desktop;
+use gehihi_talking_desktop_wibu::audio::voice_fx::VoiceFxConfig;
+use gehihi_talking_desktop_wibu::avatar::AvatarConfig;
+use gehihi_talking_desktop_wibu::config::AppConfig;
+use gehihi_talking_desktop_wibu::tools::ToolRegistry;
+use gehihi_talking_desktop_wibu::ui::controller::RuntimeConfig;
+use gehihi_talking_desktop_wibu::ui::shell::run_adaptive_desktop;
 
 fn main() -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,gehihi_talking_desktop=debug"));
+        .unwrap_or_else(|_| EnvFilter::new("info,gehihi_talking_desktop_wibu=debug"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let avatar_config = AvatarConfig::from_env();

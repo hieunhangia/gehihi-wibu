@@ -11,7 +11,7 @@ use crate::ui::app::{AppMessage, DesktopApp};
 use crate::ui::controller::RuntimeConfig;
 use crate::ui::theme;
 
-const LAYER_NAMESPACE: &str = "gehihi-talking-desktop";
+const LAYER_NAMESPACE: &str = "gehihi-talking-desktop-wibu";
 const LAYER_MARGIN: i32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
