@@ -14,6 +14,19 @@ use crate::session::ui_state::UiStatusTone;
 
 const BUILTIN_CANVAS_W: f32 = 260.0;
 const BUILTIN_CANVAS_H: f32 = 300.0;
+const TORSO_OFFSET_Y: f32 = 48.0;
+const NECK_TOP_LOCAL_Y: f32 = -24.0;
+const HEAD_BASE_OFFSET_Y: f32 = -10.0;
+const HEAD_PITCH_OFFSET_Y: f32 = 8.0;
+const CHIN_BOTTOM_LOCAL_Y: f32 = 46.0;
+
+#[cfg(test)]
+fn builtin_neck_and_chin_global_y(body_dy: f32, head_pitch: f32) -> (f32, f32) {
+    let neck_top_y = body_dy + TORSO_OFFSET_Y + NECK_TOP_LOCAL_Y;
+    let chin_bottom_y =
+        body_dy + HEAD_BASE_OFFSET_Y - head_pitch * HEAD_PITCH_OFFSET_Y + CHIN_BOTTOM_LOCAL_Y;
+    (neck_top_y, chin_bottom_y)
+}
 
 pub struct AvatarCanvas<'a, M> {
     pub pose: AvatarPose,
@@ -244,23 +257,23 @@ fn draw_builtin_anime(
             let hair_sway = pose.body_sway * 4.5 + pose.head_yaw * 8.0;
             frame.translate(Vector::new(
                 body_dx + hair_sway * 0.5,
-                body_dy - 14.0,
+                body_dy + HEAD_BASE_OFFSET_Y - pose.head_pitch * 4.0,
             ));
             frame.rotate(pose.head_roll * 0.55 + pose.body_sway * 0.03);
 
             let back_hair = Path::new(|b| {
-                b.move_to(Point::new(-54.0, -40.0));
+                b.move_to(Point::new(-52.0, -38.0));
                 b.bezier_curve_to(
-                    Point::new(-76.0, 12.0),
-                    Point::new(-78.0, 86.0),
-                    Point::new(-58.0, 134.0),
+                    Point::new(-72.0, 10.0),
+                    Point::new(-74.0, 76.0),
+                    Point::new(-54.0, 116.0),
                 );
-                b.quadratic_curve_to(Point::new(-28.0, 146.0), Point::new(0.0, 136.0));
-                b.quadratic_curve_to(Point::new(28.0, 146.0), Point::new(58.0, 134.0));
+                b.quadratic_curve_to(Point::new(-26.0, 126.0), Point::new(0.0, 118.0));
+                b.quadratic_curve_to(Point::new(26.0, 126.0), Point::new(54.0, 116.0));
                 b.bezier_curve_to(
-                    Point::new(78.0, 86.0),
-                    Point::new(76.0, 12.0),
-                    Point::new(54.0, -40.0),
+                    Point::new(74.0, 76.0),
+                    Point::new(72.0, 10.0),
+                    Point::new(52.0, -38.0),
                 );
                 b.close();
             });
@@ -273,20 +286,20 @@ fn draw_builtin_anime(
 
         // 3. Shoulders & Sailor/Hoodie Collar
         frame.with_save(|frame| {
-            frame.translate(Vector::new(body_dx, body_dy + 68.0));
+            frame.translate(Vector::new(body_dx, body_dy + TORSO_OFFSET_Y));
 
             let torso = Path::new(|b| {
-                b.move_to(Point::new(-56.0, 68.0));
+                b.move_to(Point::new(-54.0, 62.0));
                 b.bezier_curve_to(
-                    Point::new(-52.0, 18.0),
-                    Point::new(-34.0, 4.0),
+                    Point::new(-50.0, 18.0),
+                    Point::new(-33.0, 4.0),
                     Point::new(-16.0, 0.0),
                 );
                 b.line_to(Point::new(16.0, 0.0));
                 b.bezier_curve_to(
-                    Point::new(34.0, 4.0),
-                    Point::new(52.0, 18.0),
-                    Point::new(56.0, 68.0),
+                    Point::new(33.0, 4.0),
+                    Point::new(50.0, 18.0),
+                    Point::new(54.0, 62.0),
                 );
                 b.close();
             });
@@ -298,14 +311,14 @@ fn draw_builtin_anime(
 
             // Sailor collar
             let collar = Path::new(|b| {
-                b.move_to(Point::new(-34.0, 4.0));
+                b.move_to(Point::new(-33.0, 4.0));
                 b.line_to(Point::new(-14.0, 0.0));
-                b.line_to(Point::new(0.0, 26.0));
+                b.line_to(Point::new(0.0, 24.0));
                 b.line_to(Point::new(14.0, 0.0));
-                b.line_to(Point::new(34.0, 4.0));
-                b.line_to(Point::new(26.0, 34.0));
-                b.line_to(Point::new(0.0, 40.0));
-                b.line_to(Point::new(-26.0, 34.0));
+                b.line_to(Point::new(33.0, 4.0));
+                b.line_to(Point::new(25.0, 32.0));
+                b.line_to(Point::new(0.0, 38.0));
+                b.line_to(Point::new(-25.0, 32.0));
                 b.close();
             });
             frame.fill(&collar, Color::from_rgb8(0x31, 0x3D, 0x6B));
@@ -316,11 +329,11 @@ fn draw_builtin_anime(
 
             // Collar trim stripe
             let trim = Path::new(|b| {
-                b.move_to(Point::new(-28.0, 10.0));
-                b.line_to(Point::new(-23.0, 30.0));
-                b.line_to(Point::new(0.0, 35.0));
-                b.line_to(Point::new(23.0, 30.0));
-                b.line_to(Point::new(28.0, 10.0));
+                b.move_to(Point::new(-27.0, 10.0));
+                b.line_to(Point::new(-22.0, 28.0));
+                b.line_to(Point::new(0.0, 33.0));
+                b.line_to(Point::new(22.0, 28.0));
+                b.line_to(Point::new(27.0, 10.0));
             });
             frame.stroke(
                 &trim,
@@ -332,42 +345,57 @@ fn draw_builtin_anime(
             // Lapel ribbon
             let ribbon_color = Color::from_rgb8(0xE1, 0x4D, 0x6C);
             let left_wing = Path::new(|b| {
-                b.move_to(Point::new(0.0, 28.0));
-                b.line_to(Point::new(-15.0, 22.0));
-                b.line_to(Point::new(-12.0, 38.0));
+                b.move_to(Point::new(0.0, 26.0));
+                b.line_to(Point::new(-14.0, 20.0));
+                b.line_to(Point::new(-11.0, 35.0));
                 b.close();
             });
             let right_wing = Path::new(|b| {
-                b.move_to(Point::new(0.0, 28.0));
-                b.line_to(Point::new(15.0, 22.0));
-                b.line_to(Point::new(12.0, 38.0));
+                b.move_to(Point::new(0.0, 26.0));
+                b.line_to(Point::new(14.0, 20.0));
+                b.line_to(Point::new(11.0, 35.0));
                 b.close();
             });
             frame.fill(&left_wing, ribbon_color);
             frame.fill(&right_wing, ribbon_color);
-            frame.fill(&Path::circle(Point::new(0.0, 28.0), 4.0), Color::from_rgb8(0xF4, 0x3F, 0x5E));
+            frame.fill(
+                &Path::circle(Point::new(0.0, 26.0), 3.8),
+                Color::from_rgb8(0xF4, 0x3F, 0x5E),
+            );
 
-            // Neck
+            // Neck (tucked seamlessly behind chin and anchored into collar)
             let neck = Path::new(|b| {
-                b.move_to(Point::new(-10.0, -14.0));
-                b.line_to(Point::new(10.0, -14.0));
-                b.line_to(Point::new(11.0, 6.0));
-                b.quadratic_curve_to(Point::new(0.0, 14.0), Point::new(-11.0, 6.0));
+                b.move_to(Point::new(-10.5, NECK_TOP_LOCAL_Y));
+                b.line_to(Point::new(10.5, NECK_TOP_LOCAL_Y));
+                b.line_to(Point::new(12.0, 10.0));
+                b.quadratic_curve_to(Point::new(0.0, 16.0), Point::new(-12.0, 10.0));
                 b.close();
             });
             frame.fill(&neck, skin_base);
             let neck_shadow = Path::new(|b| {
-                b.move_to(Point::new(-10.0, -14.0));
-                b.line_to(Point::new(10.0, -14.0));
-                b.quadratic_curve_to(Point::new(0.0, -2.0), Point::new(-10.0, -14.0));
+                b.move_to(Point::new(-10.5, NECK_TOP_LOCAL_Y));
+                b.line_to(Point::new(10.5, NECK_TOP_LOCAL_Y));
+                b.quadratic_curve_to(Point::new(0.0, -3.0), Point::new(-10.5, NECK_TOP_LOCAL_Y));
                 b.close();
             });
             frame.fill(&neck_shadow, skin_shadow);
+            let neck_stroke = Stroke::default()
+                .with_color(outline_ink)
+                .with_width(1.8)
+                .with_line_cap(LineCap::Round);
+            frame.stroke(
+                &Path::line(Point::new(-10.5, NECK_TOP_LOCAL_Y), Point::new(-12.0, 8.0)),
+                neck_stroke,
+            );
+            frame.stroke(
+                &Path::line(Point::new(10.5, NECK_TOP_LOCAL_Y), Point::new(12.0, 8.0)),
+                neck_stroke,
+            );
         });
 
         // 4. Head Group (2.5D parallax + roll)
         let head_tx = body_dx + pose.head_yaw * 13.0;
-        let head_ty = body_dy - 14.0 - pose.head_pitch * 10.0;
+        let head_ty = body_dy + HEAD_BASE_OFFSET_Y - pose.head_pitch * HEAD_PITCH_OFFSET_Y;
 
         frame.with_save(|frame| {
             frame.translate(Vector::new(head_tx, head_ty));
@@ -393,21 +421,21 @@ fn draw_builtin_anime(
 
             // Face base (anime chin contour)
             let face = Path::new(|b| {
-                b.move_to(Point::new(-48.0, -18.0));
+                b.move_to(Point::new(-47.0, -18.0));
                 b.bezier_curve_to(
-                    Point::new(-50.0, -58.0),
-                    Point::new(50.0, -58.0),
-                    Point::new(48.0, -18.0),
+                    Point::new(-49.0, -56.0),
+                    Point::new(49.0, -56.0),
+                    Point::new(47.0, -18.0),
                 );
                 b.bezier_curve_to(
-                    Point::new(48.0, 20.0),
-                    Point::new(26.0, 44.0),
-                    Point::new(0.0, 48.0),
+                    Point::new(47.0, 19.0),
+                    Point::new(25.0, 42.0),
+                    Point::new(0.0, CHIN_BOTTOM_LOCAL_Y),
                 );
                 b.bezier_curve_to(
-                    Point::new(-26.0, 44.0),
-                    Point::new(-48.0, 20.0),
-                    Point::new(-48.0, -18.0),
+                    Point::new(-25.0, 42.0),
+                    Point::new(-47.0, 19.0),
+                    Point::new(-47.0, -18.0),
                 );
                 b.close();
             });
@@ -984,5 +1012,19 @@ mod tests {
 
         let center_x = pivot.x + local_rect.x + local_rect.width * 0.5;
         assert!((center_x - 130.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn builtin_neck_top_overlaps_behind_chin_in_neutral_and_pitched_up_poses() {
+        for body_dy in [0.0_f32, -3.0, -11.0] {
+            for head_pitch in [0.0_f32, 0.5, 1.0] {
+                let (neck_top_y, chin_bottom_y) =
+                    builtin_neck_and_chin_global_y(body_dy, head_pitch);
+                assert!(
+                    neck_top_y < chin_bottom_y,
+                    "neck top ({neck_top_y}) must stay strictly above chin bottom ({chin_bottom_y}) for body_dy={body_dy}, head_pitch={head_pitch}"
+                );
+            }
+        }
     }
 }

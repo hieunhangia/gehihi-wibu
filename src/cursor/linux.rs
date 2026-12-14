@@ -177,6 +177,7 @@ pub(crate) fn start_native_poller(
             });
 
         if let Ok(handle) = handle {
+            tracing::info!("Global cursor tracker: using Hyprland IPC");
             return Some(handle);
         }
     }
@@ -213,11 +214,15 @@ pub(crate) fn start_native_poller(
             });
 
         if let Ok(handle) = handle {
+            tracing::info!("Global cursor tracker: using X11 query_pointer");
             return Some(handle);
         }
     }
 
     // 3. Non-Hyprland native Wayland fallback: no native poller
+    tracing::info!(
+        "Global cursor tracker: no standalone Wayland poller; will use PipeWire cursor metadata during active screen sharing and window-local cursor while idle"
+    );
     None
 }
 

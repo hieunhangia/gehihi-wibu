@@ -3,9 +3,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::font::Weight;
-use iced::widget::{
-    button, column, container, mouse_area, row, space, stack, svg, text,
-};
+use iced::widget::{button, column, container, row, space, stack, svg, text};
 use iced::{
     Alignment, Color, Element, Font, Length, Padding, Point, Size, Task, Theme, window,
 };
@@ -41,7 +39,6 @@ pub enum AppMessage {
     },
     AnimationTick(Instant),
     LocalCursorMoved(Point),
-    HoverChanged(bool),
     DragWindow,
     CloseWindow,
     Runtime(UiRuntimeEvent),
@@ -64,8 +61,7 @@ pub struct DesktopApp {
     avatar_load_seq: u64,
     avatar_loading: bool,
     last_tick: Option<Instant>,
-    is_hovered: bool,
-    has_global_cursor: bool,
+    last_global_cursor_at: Option<Instant>,
 }
 
 impl DesktopApp {
@@ -80,7 +76,12 @@ impl DesktopApp {
             message: message.clone(),
         });
 
-        let avatar_animator = AvatarAnimator::new();
+        let mut avatar_animator = AvatarAnimator::new();
+        avatar_animator.set_gaze_target(GazeTarget {
+            x: 0.0,
+            y: 0.0,
+            active: true,
+        });
         let avatar_pose = avatar_animator.pose();
         let mut avatar_catalog = AvatarCatalog::discover(
             &runtime_cfg.avatar_config.avatar_dir,
@@ -133,8 +134,7 @@ impl DesktopApp {
             avatar_load_seq: 0,
             avatar_loading: false,
             last_tick: None,
-            is_hovered: false,
-            has_global_cursor: false,
+            last_global_cursor_at: None,
         }
     }
 
@@ -203,6 +203,14 @@ impl DesktopApp {
     }
 
     fn sync_animator_activity(&mut self) {
+        if self.ui_state.connection != ConnectionPhase::Active {
+            self.last_global_cursor_at = None;
+            self.avatar_animator.set_gaze_target(GazeTarget {
+                x: 0.0,
+                y: 0.0,
+                active: true,
+            });
+        }
         let status = self.ui_state.derive_status();
         self.avatar_animator
             .set_speaking(status.kind == UiStatusKind::Speaking);
@@ -356,7 +364,11 @@ impl DesktopApp {
                 }
             }
             AppMessage::LocalCursorMoved(pt) => {
-                if !self.has_global_cursor {
+                if self.ui_state.connection == ConnectionPhase::Active
+                    && self
+                        .last_global_cursor_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))
+                {
                     let cx = theme::WINDOW_WIDTH * 0.5;
                     let cy = theme::WINDOW_HEIGHT * 0.42;
                     let x = ((pt.x - cx) / cx.max(1.0)).clamp(-1.0, 1.0);
@@ -367,9 +379,6 @@ impl DesktopApp {
                         active: true,
                     });
                 }
-            }
-            AppMessage::HoverChanged(hovered) => {
-                self.is_hovered = hovered;
             }
             AppMessage::DragWindow => {
                 return window::latest().and_then(window::drag);
@@ -471,7 +480,10 @@ impl DesktopApp {
                     self.avatar_animator.apply_command(command);
                 }
                 UiRuntimeEvent::CursorSample(sample) => {
-                    self.has_global_cursor = true;
+                    if self.ui_state.connection != ConnectionPhase::Active {
+                        return Task::none();
+                    }
+                    self.last_global_cursor_at = Some(Instant::now());
                     let gaze = cursor_to_gaze(
                         sample,
                         self.avatar_anchor,
@@ -499,6 +511,7 @@ impl DesktopApp {
                         return Task::none();
                     }
                     self.input_level = 0.0;
+                    self.last_global_cursor_at = None;
                     self.ui_state.on_stopped();
                     self.avatar_animator.set_lip_sync(LipSyncSample::silent());
                     self.sync_animator_activity();
@@ -554,10 +567,6 @@ impl DesktopApp {
             weight: Weight::Bold,
             ..Font::DEFAULT
         };
-        let semibold_font = Font {
-            weight: Weight::Semibold,
-            ..Font::DEFAULT
-        };
 
         let drag_opt = if overlay_controls.is_none() {
             Some(AppMessage::DragWindow)
@@ -588,116 +597,95 @@ impl DesktopApp {
         let mapped_avatar_layer: Element<'a, M> = avatar_layer.map(map_app);
 
         // Compact Top HUD
-        let screen_dot_color = match self.ui_state.connection {
-            ConnectionPhase::Active if self.ui_state.screen_active => theme::SCREEN_ON_DOT,
-            ConnectionPhase::Active => theme::SCREEN_OFF_DOT,
-            _ => theme::SCREEN_IDLE_DOT,
-        };
-
-        let mut top_row_content = row![
+        let top_row_content = row![
             container(space().width(7).height(7)).style(theme::dot_style(palette.dot)),
+            text(compact_status_label(status.kind))
+                .size(11)
+                .wrapping(text::Wrapping::None)
+                .color(Color::WHITE),
         ]
         .spacing(5)
         .align_y(Alignment::Center);
-
-        if self.is_hovered {
-            top_row_content = top_row_content
-                .push(
-                    text(status.status_text)
-                        .size(11)
-                        .font(semibold_font)
-                        .color(Color::WHITE),
-                )
-                .push(
-                    container(space().width(6).height(6)).style(theme::dot_style(screen_dot_color)),
-                );
-        }
 
         let top_pill = container(top_row_content)
             .padding(Padding::from([4, 8]))
             .style(theme::floating_pill_style);
 
-        let mut top_bar = row![top_pill, space::horizontal()]
-            .spacing(4)
-            .align_y(Alignment::Center)
-            .width(Length::Fill);
+        let mut action_pills = row![].spacing(3).align_y(Alignment::Center);
 
-        if self.is_hovered || self.ui_state.connection != ConnectionPhase::Active {
-            let mut action_pills = row![].spacing(3).align_y(Alignment::Center);
-
-            let mode_label = if self.avatar_loading {
-                "..."
-            } else {
-                self.avatar_catalog
-                    .get(self.active_avatar_index)
-                    .map_or("2D", AvatarEntry::mode_badge)
-            };
-            let mut model_btn = button(
-                text(mode_label)
-                    .size(10)
-                    .font(bold_font)
-                    .color(Color::WHITE),
-            )
-            .padding(Padding::from([3, 6]))
-            .style(theme::floating_icon_button_style);
-            if !self.avatar_loading {
-                model_btn = model_btn.on_press(map_app(AppMessage::CycleAvatarModel));
-            }
-            action_pills = action_pills.push(model_btn);
-
-            if let Some((on_cycle_corner, on_close)) = overlay_controls {
-                let corner_btn = button(
-                    row![
-                        svg(icons::move_corner_icon())
-                            .width(12)
-                            .height(12)
-                            .style(|_t, _s| svg::Style {
-                                color: Some(Color::WHITE),
-                            }),
-                        text("Đổi góc").size(10).color(Color::WHITE),
-                    ]
-                    .spacing(3)
-                    .align_y(Alignment::Center),
-                )
-                .padding(Padding::from([3, 6]))
-                .style(theme::floating_icon_button_style)
-                .on_press(on_cycle_corner);
-
-                let close_btn = button(
-                    svg(icons::close_icon())
-                        .width(12)
-                        .height(12)
-                        .style(|_t, _s| svg::Style {
-                            color: Some(Color::WHITE),
-                        }),
-                )
-                .padding(Padding::from([4, 6]))
-                .style(theme::floating_icon_button_style)
-                .on_press(on_close);
-
-                action_pills = action_pills.push(corner_btn).push(close_btn);
-            } else {
-                let close_btn = button(
-                    svg(icons::close_icon())
-                        .width(12)
-                        .height(12)
-                        .style(|_t, _s| svg::Style {
-                            color: Some(Color::WHITE),
-                        }),
-                )
-                .padding(Padding::from([4, 6]))
-                .style(theme::floating_icon_button_style)
-                .on_press(map_app(AppMessage::CloseWindow));
-
-                action_pills = action_pills.push(close_btn);
-            }
-
-            top_bar = top_bar.push(
-                container(action_pills)
-                    .padding(Padding::from([2, 4]))
-                    .style(theme::floating_pill_style),
-            );
+        let mode_label = if self.avatar_loading {
+            "..."
+        } else {
+            self.avatar_catalog
+                .get(self.active_avatar_index)
+                .map_or("2D", AvatarEntry::mode_badge)
+        };
+        let mut model_btn = button(
+            text(mode_label)
+                .size(10)
+                .font(bold_font)
+                .wrapping(text::Wrapping::None)
+                .color(Color::WHITE),
+        )
+        .padding(Padding::from([3, 6]))
+        .style(theme::floating_icon_button_style);
+        if !self.avatar_loading {
+            model_btn = model_btn.on_press(map_app(AppMessage::CycleAvatarModel));
         }
+        action_pills = action_pills.push(model_btn);
+
+        if let Some((on_cycle_corner, on_close)) = overlay_controls {
+            let corner_btn = button(
+                svg(icons::move_corner_icon())
+                    .width(12)
+                    .height(12)
+                    .style(|_t, _s| svg::Style {
+                        color: Some(Color::WHITE),
+                    }),
+            )
+            .padding(Padding::from([4, 6]))
+            .style(theme::floating_icon_button_style)
+            .on_press(on_cycle_corner);
+
+            let close_btn = button(
+                svg(icons::close_icon())
+                    .width(12)
+                    .height(12)
+                    .style(|_t, _s| svg::Style {
+                        color: Some(Color::WHITE),
+                    }),
+            )
+            .padding(Padding::from([4, 6]))
+            .style(theme::floating_icon_button_style)
+            .on_press(on_close);
+
+            action_pills = action_pills.push(corner_btn).push(close_btn);
+        } else {
+            let close_btn = button(
+                svg(icons::close_icon())
+                    .width(12)
+                    .height(12)
+                    .style(|_t, _s| svg::Style {
+                        color: Some(Color::WHITE),
+                    }),
+            )
+            .padding(Padding::from([4, 6]))
+            .style(theme::floating_icon_button_style)
+            .on_press(map_app(AppMessage::CloseWindow));
+
+            action_pills = action_pills.push(close_btn);
+        }
+
+        let top_bar = row![
+            top_pill,
+            space::horizontal(),
+            container(action_pills)
+                .padding(Padding::from([2, 4]))
+                .style(theme::floating_pill_style),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
 
         let mut hud_col = column![top_bar].spacing(6).height(Length::Fill);
 
@@ -730,98 +718,99 @@ impl DesktopApp {
 
         hud_col = hud_col.push(space::vertical());
 
-        // Bottom floating pill bar (Start/Stop + Mic)
-        let show_bottom_bar = self.is_hovered
-            || self.ui_state.connection != ConnectionPhase::Active
-            || self.notice.is_some();
+        // Bottom floating pill bar (always visible, centered)
+        let is_stopping = self.ui_state.connection == ConnectionPhase::Stopping;
+        let primary_icon = if self.ui_state.connection == ConnectionPhase::Idle {
+            icons::play_icon()
+        } else {
+            icons::stop_icon()
+        };
+        let primary_label = match self.ui_state.connection {
+            ConnectionPhase::Idle => "Bắt đầu",
+            ConnectionPhase::Connecting => "Hủy",
+            ConnectionPhase::Stopping => "Đang dừng",
+            ConnectionPhase::Active => "Dừng",
+        };
+        let primary_ink = if is_stopping {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.45)
+        } else {
+            Color::WHITE
+        };
 
-        if show_bottom_bar {
-            let is_stopping = self.ui_state.connection == ConnectionPhase::Stopping;
-            let primary_icon = if self.ui_state.connection == ConnectionPhase::Idle {
-                icons::play_icon()
-            } else {
-                icons::stop_icon()
-            };
-            let primary_ink = if is_stopping {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.45)
-            } else {
-                Color::WHITE
-            };
+        let mut primary_btn = button(
+            row![
+                svg(primary_icon)
+                    .width(13)
+                    .height(13)
+                    .style(move |_t, _s| svg::Style {
+                        color: Some(primary_ink),
+                    }),
+                text(primary_label)
+                    .size(12)
+                    .font(bold_font)
+                    .wrapping(text::Wrapping::None)
+                    .color(primary_ink),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([6, 10]))
+        .style(theme::floating_icon_button_style);
 
-            let mut primary_btn = button(
-                row![
-                    svg(primary_icon)
-                        .width(13)
-                        .height(13)
-                        .style(move |_t, _s| svg::Style {
-                            color: Some(primary_ink),
-                        }),
-                    text(status.primary_button_label)
-                        .size(12)
-                        .font(bold_font)
-                        .color(primary_ink),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding(Padding::from([6, 10]))
-            .style(theme::floating_icon_button_style);
+        if !is_stopping {
+            primary_btn = primary_btn.on_press(map_app(AppMessage::ToggleSession));
+        }
 
-            if !is_stopping {
-                primary_btn = primary_btn.on_press(map_app(AppMessage::ToggleSession));
-            }
+        let muted = self.ui_state.mic_muted;
+        let mic_icon = if muted {
+            icons::mic_off_icon()
+        } else {
+            icons::mic_on_icon()
+        };
+        let mic_ink = if is_stopping {
+            Color::from_rgba(1.0, 1.0, 1.0, 0.45)
+        } else if muted {
+            Color::from_rgb8(0xFC, 0xA5, 0xA5)
+        } else {
+            Color::WHITE
+        };
+        let mic_label = if muted { "Tắt mic" } else { "Mic" };
 
-            let muted = self.ui_state.mic_muted;
-            let mic_icon = if muted {
-                icons::mic_off_icon()
-            } else {
-                icons::mic_on_icon()
-            };
-            let mic_ink = if is_stopping {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.45)
-            } else if muted {
-                Color::from_rgb8(0xFC, 0xA5, 0xA5)
-            } else {
-                Color::WHITE
-            };
-            let mic_label = if muted { "Tắt" } else { "Mic" };
+        let mut mic_btn = button(
+            row![
+                svg(mic_icon)
+                    .width(13)
+                    .height(13)
+                    .style(move |_t, _s| svg::Style {
+                        color: Some(mic_ink),
+                    }),
+                text(mic_label)
+                    .size(12)
+                    .wrapping(text::Wrapping::None)
+                    .color(mic_ink),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center),
+        )
+        .padding(Padding::from([6, 9]))
+        .style(theme::floating_icon_button_style);
 
-            let mut mic_btn = button(
-                row![
-                    svg(mic_icon)
-                        .width(13)
-                        .height(13)
-                        .style(move |_t, _s| svg::Style {
-                            color: Some(mic_ink),
-                        }),
-                    text(mic_label)
-                        .size(12)
-                        .font(semibold_font)
-                        .color(mic_ink),
-                ]
+        if !is_stopping {
+            mic_btn = mic_btn.on_press(map_app(AppMessage::ToggleMic));
+        }
+
+        let bottom_pill = container(
+            row![primary_btn, mic_btn]
                 .spacing(4)
                 .align_y(Alignment::Center),
-            )
-            .padding(Padding::from([6, 9]))
-            .style(theme::floating_icon_button_style);
+        )
+        .padding(Padding::from([3, 6]))
+        .style(theme::floating_pill_style);
 
-            if !is_stopping {
-                mic_btn = mic_btn.on_press(map_app(AppMessage::ToggleMic));
-            }
+        let bottom_row = row![space::horizontal(), bottom_pill, space::horizontal()]
+            .width(Length::Fill);
 
-            let bottom_pill = container(
-                row![primary_btn, mic_btn]
-                    .spacing(4)
-                    .align_y(Alignment::Center),
-            )
-            .padding(Padding::from([3, 6]))
-            .style(theme::floating_pill_style);
-
-            let bottom_row = row![space::horizontal(), bottom_pill, space::horizontal()]
-                .width(Length::Fill);
-
-            hud_col = hud_col.push(bottom_row);
-        }
+        hud_col = hud_col.push(bottom_row);
 
         let hud_overlay = container(hud_col)
             .padding(8)
@@ -829,14 +818,24 @@ impl DesktopApp {
             .height(Length::Fill)
             .style(theme::transparent_container_style);
 
-        let root_stack = stack![mapped_avatar_layer, hud_overlay]
+        stack![mapped_avatar_layer, hud_overlay]
             .width(Length::Fill)
-            .height(Length::Fill);
-
-        mouse_area(root_stack)
-            .on_enter(map_app(AppMessage::HoverChanged(true)))
-            .on_exit(map_app(AppMessage::HoverChanged(false)))
+            .height(Length::Fill)
             .into()
+    }
+}
+
+pub(crate) fn compact_status_label(kind: UiStatusKind) -> &'static str {
+    match kind {
+        UiStatusKind::Idle => "Sẵn sàng",
+        UiStatusKind::Connecting => "Kết nối...",
+        UiStatusKind::Stopping => "Đang dừng",
+        UiStatusKind::Reconnecting => "Kết nối lại",
+        UiStatusKind::Listening => "Đang nghe",
+        UiStatusKind::Muted => "Tắt mic",
+        UiStatusKind::Speaking => "Đang nói",
+        UiStatusKind::ToolRunning => "Đang xử lý",
+        UiStatusKind::Thinking => "Suy nghĩ...",
     }
 }
 
@@ -1361,5 +1360,134 @@ mod tests {
             app.avatar_backend,
             AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime)
         ));
+    }
+
+    #[test]
+    fn compact_status_label_covers_all_variants_concisely() {
+        let variants = [
+            UiStatusKind::Idle,
+            UiStatusKind::Connecting,
+            UiStatusKind::Stopping,
+            UiStatusKind::Reconnecting,
+            UiStatusKind::Listening,
+            UiStatusKind::Muted,
+            UiStatusKind::Speaking,
+            UiStatusKind::ToolRunning,
+            UiStatusKind::Thinking,
+        ];
+
+        for kind in variants {
+            let label = compact_status_label(kind);
+            assert!(!label.is_empty(), "label for {kind:?} must not be empty");
+            assert!(
+                label.chars().count() <= 12,
+                "label '{label}' for {kind:?} exceeds 12 chars"
+            );
+        }
+    }
+
+    #[test]
+    fn local_cursor_fallback_yields_to_global_and_resumes_after_stopped() {
+        let mut app = DesktopApp::new(test_runtime_cfg(None));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::ControllerReady(cmd_tx)));
+
+        let mut now = Instant::now();
+        // While Idle: both LocalCursorMoved and CursorSample are ignored; gaze stays straight ahead
+        let _ = app.update(AppMessage::LocalCursorMoved(Point::new(260.0, 20.0)));
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::CursorSample(
+            GlobalCursorSample {
+                x: 20.0,
+                y: 900.0,
+                screen_width: 1920.0,
+                screen_height: 1080.0,
+            },
+        )));
+        for _ in 0..20 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(app.avatar_pose().eye_x.abs() < 0.01);
+        assert!(app.avatar_pose().eye_y.abs() < 0.01);
+
+        // While Connecting: both LocalCursorMoved and CursorSample are ignored
+        let _ = app.update(AppMessage::ToggleSession);
+        assert_eq!(app.ui_state.connection, ConnectionPhase::Connecting);
+        let _ = app.update(AppMessage::LocalCursorMoved(Point::new(260.0, 20.0)));
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::CursorSample(
+            GlobalCursorSample {
+                x: 20.0,
+                y: 900.0,
+                screen_width: 1920.0,
+                screen_height: 1080.0,
+            },
+        )));
+        for _ in 0..20 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(app.avatar_pose().eye_x.abs() < 0.01);
+        assert!(app.avatar_pose().eye_y.abs() < 0.01);
+
+        // After SessionReady (Active): LocalCursorMoved updates gaze
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::SessionReady {
+            run_id: 1,
+            model: "m".to_string(),
+            voice: "v".to_string(),
+            web_search_enabled: false,
+        }));
+        assert_eq!(app.ui_state.connection, ConnectionPhase::Active);
+
+        let _ = app.update(AppMessage::LocalCursorMoved(Point::new(260.0, 20.0)));
+        for _ in 0..20 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(app.avatar_pose().eye_x > 0.2);
+
+        // Fresh CursorSample overrides and suppresses LocalCursorMoved
+        app.set_avatar_anchor(AvatarAnchor::TopLeft);
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::CursorSample(
+            GlobalCursorSample {
+                x: 20.0,
+                y: 900.0,
+                screen_width: 1920.0,
+                screen_height: 1080.0,
+            },
+        )));
+        let _ = app.update(AppMessage::LocalCursorMoved(Point::new(260.0, 20.0)));
+        for _ in 0..25 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(
+            app.avatar_pose().eye_x < 0.0,
+            "recent global cursor should suppress local cursor move"
+        );
+
+        // After Stopped (Idle): last_global_cursor_at is None, further cursor events are ignored,
+        // and gaze smoothly returns straight ahead (0.0, 0.0)
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::Stopped { run_id: 1 }));
+        assert!(app.last_global_cursor_at.is_none());
+
+        let _ = app.update(AppMessage::LocalCursorMoved(Point::new(260.0, 20.0)));
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::CursorSample(
+            GlobalCursorSample {
+                x: 1700.0,
+                y: 900.0,
+                screen_width: 1920.0,
+                screen_height: 1080.0,
+            },
+        )));
+        for _ in 0..90 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(
+            app.avatar_pose().eye_x.abs() < 0.02 && app.avatar_pose().eye_y.abs() < 0.02,
+            "gaze should return straight ahead after Stopped, got ({}, {})",
+            app.avatar_pose().eye_x,
+            app.avatar_pose().eye_y
+        );
     }
 }

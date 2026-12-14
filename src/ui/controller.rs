@@ -291,9 +291,6 @@ fn build_runtime_stream(
             return;
         }
 
-        let cursor_tracker = GlobalCursorTracker::start();
-        let mut cursor_rx = cursor_tracker.subscribe();
-
         let mut active: Option<ActiveRuntime> = None;
         let mut pending_start: Option<(u64, bool)> = None;
 
@@ -302,18 +299,12 @@ fn build_runtime_stream(
                 if let Some(prev) = active.take() {
                     teardown_active(prev).await;
                 }
-                let external_cursor_sink = if !cursor_tracker.has_native_global_poller() {
-                    Some(cursor_tracker.external_sender())
-                } else {
-                    None
-                };
                 match start_runtime(
                     &runtime_cfg,
                     &mut cmd_rx,
                     &mut output,
                     run_id,
                     mic_muted,
-                    external_cursor_sink,
                 )
                 .await
                 {
@@ -328,27 +319,15 @@ fn build_runtime_stream(
             }
 
             let Some(rt) = active.as_mut() else {
-                tokio::select! {
-                    cmd = cmd_rx.recv() => match cmd {
-                        None => break,
-                        Some(ControllerCommand::Start { run_id, mic_muted }) => {
-                            pending_start = Some((run_id, mic_muted));
-                        }
-                        Some(ControllerCommand::Stop { run_id }) => {
-                            let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
-                        }
-                        Some(ControllerCommand::SetMicMuted(_)) => {}
-                    },
-                    changed = cursor_rx.changed() => {
-                        if changed.is_ok() {
-                            let sample_opt = *cursor_rx.borrow_and_update();
-                            if let Some(sample) = sample_opt
-                                && output.send(UiRuntimeEvent::CursorSample(sample)).await.is_err()
-                            {
-                                break;
-                            }
-                        }
+                match cmd_rx.recv().await {
+                    None => break,
+                    Some(ControllerCommand::Start { run_id, mic_muted }) => {
+                        pending_start = Some((run_id, mic_muted));
                     }
+                    Some(ControllerCommand::Stop { run_id }) => {
+                        let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
+                    }
+                    Some(ControllerCommand::SetMicMuted(_)) => {}
                 }
                 continue;
             };
@@ -505,7 +484,7 @@ fn build_runtime_stream(
                         if let Some(screen) = &rt.screen {
                             screen.request_immediate_frame();
                         }
-                        send_ui(
+                        let step = send_ui(
                             &mut output,
                             UiRuntimeEvent::SessionReady {
                                 run_id: rt.run_id,
@@ -514,7 +493,17 @@ fn build_runtime_stream(
                                 web_search_enabled,
                             },
                         )
-                        .await
+                        .await;
+                        if matches!(step, RuntimeStep::Exit) {
+                            step
+                        } else {
+                            let initial_sample = *rt.cursor_rx.borrow_and_update();
+                            if let Some(sample) = initial_sample {
+                                send_ui(&mut output, UiRuntimeEvent::CursorSample(sample)).await
+                            } else {
+                                RuntimeStep::Continue
+                            }
+                        }
                     }
                     Some(SessionEvent::AudioOutput { pcm_data, .. }) => {
                         rt.audio.enqueue_pcm24k(&pcm_data);
@@ -636,10 +625,12 @@ fn build_runtime_stream(
                         RuntimeStep::Continue
                     }
                 },
-                changed = cursor_rx.changed() => {
+                changed = rt.cursor_rx.changed() => {
                     if changed.is_ok() {
-                        let sample_opt = *cursor_rx.borrow_and_update();
-                        if let Some(sample) = sample_opt {
+                        let sample_opt = *rt.cursor_rx.borrow_and_update();
+                        if rt.ready
+                            && let Some(sample) = sample_opt
+                        {
                             send_ui(&mut output, UiRuntimeEvent::CursorSample(sample)).await
                         } else {
                             RuntimeStep::Continue
@@ -725,6 +716,8 @@ struct ActiveRuntime {
     audio_rx: Option<mpsc::Receiver<AudioEvent>>,
     screen: Option<ScreenCaptureEngine>,
     screen_rx: Option<mpsc::Receiver<ScreenEvent>>,
+    cursor_tracker: GlobalCursorTracker,
+    cursor_rx: watch::Receiver<Option<GlobalCursorSample>>,
     avatar_state_rx: Option<broadcast::Receiver<AvatarStateCommand>>,
     last_level: f32,
     last_level_at: Option<Instant>,
@@ -737,7 +730,6 @@ async fn start_runtime(
     output: &mut futures_mpsc::Sender<UiRuntimeEvent>,
     run_id: u64,
     mut mic_muted: bool,
-    external_cursor_sink: Option<watch::Sender<Option<GlobalCursorSample>>>,
 ) -> StartOutcome {
     tracing::debug!(run_id, "start_runtime: start");
     let Some(app_cfg) = runtime_cfg.app_config.as_ref() else {
@@ -829,6 +821,14 @@ async fn start_runtime(
     audio.set_mic_muted(mic_muted);
     tracing::debug!(run_id, "start_runtime: audio ready");
 
+    let cursor_tracker = GlobalCursorTracker::start();
+    let cursor_rx = cursor_tracker.subscribe();
+    let external_cursor_sink = if !cursor_tracker.has_native_global_poller() {
+        Some(cursor_tracker.external_sender())
+    } else {
+        None
+    };
+
     let (screen_cancel_tx, screen_cancel_rx) = tokio::sync::watch::channel(false);
     let (screen_tx, screen_rx) = mpsc::channel::<ScreenEvent>(MEDIA_CHANNEL_CAPACITY);
     let screen_cfg = ScreenCaptureConfig {
@@ -844,19 +844,19 @@ async fn start_runtime(
             res = &mut screen_join => break res,
             cmd = cmd_rx.recv() => match cmd {
                 None => {
-                    stop_pending_screen_and_audio(audio, screen_cancel_tx, screen_join).await;
+                    stop_pending_screen_and_audio(audio, cursor_tracker, screen_cancel_tx, screen_join).await;
                     return StartOutcome::ChannelClosed;
                 }
                 Some(ControllerCommand::SetMicMuted(m)) => {
                     audio.set_mic_muted(m);
                 }
                 Some(ControllerCommand::Stop { run_id: stop_id }) if stop_id == run_id => {
-                    stop_pending_screen_and_audio(audio, screen_cancel_tx, screen_join).await;
+                    stop_pending_screen_and_audio(audio, cursor_tracker, screen_cancel_tx, screen_join).await;
                     let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
                     return StartOutcome::Done;
                 }
                 Some(ControllerCommand::Start { run_id: new_id, mic_muted: new_muted }) => {
-                    stop_pending_screen_and_audio(audio, screen_cancel_tx, screen_join).await;
+                    stop_pending_screen_and_audio(audio, cursor_tracker, screen_cancel_tx, screen_join).await;
                     let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
                     return StartOutcome::Restart(new_id, new_muted);
                 }
@@ -943,6 +943,8 @@ async fn start_runtime(
         audio_rx: Some(audio_rx),
         screen,
         screen_rx: screen_rx_opt,
+        cursor_tracker,
+        cursor_rx,
         avatar_state_rx: runtime_cfg.tools.subscribe_avatar_state(),
         last_level: 0.0,
         last_level_at: None,
@@ -952,12 +954,17 @@ async fn start_runtime(
 
 async fn stop_pending_screen_and_audio(
     audio: VoiceAudioEngine,
+    cursor_tracker: GlobalCursorTracker,
     screen_cancel_tx: tokio::sync::watch::Sender<bool>,
     screen_join: JoinHandle<anyhow::Result<ScreenCaptureEngine>>,
 ) {
     let _ = screen_cancel_tx.send(true);
     let cleanup = async move {
-        let _ = tokio::task::spawn_blocking(move || audio.stop()).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            cursor_tracker.stop();
+            audio.stop();
+        })
+        .await;
         if let Ok(Ok(screen)) = screen_join.await {
             let _ = tokio::task::spawn_blocking(move || screen.stop()).await;
         }
@@ -977,7 +984,9 @@ async fn teardown_active(rt: ActiveRuntime) {
 
     let screen = rt.screen;
     let audio = rt.audio;
+    let cursor_tracker = rt.cursor_tracker;
     let media_stop = tokio::task::spawn_blocking(move || {
+        cursor_tracker.stop();
         if let Some(screen) = screen {
             screen.stop();
         }

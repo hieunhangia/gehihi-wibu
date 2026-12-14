@@ -564,6 +564,7 @@ fn run_pipewire_loop(
         last_cursor: Option<(i32, i32)>,
         last_cursor_emit: Option<Instant>,
         last_cursor_sample: Option<GlobalCursorSample>,
+        logged_cursor_meta_status: bool,
     }
 
     let user_data = StreamUserData {
@@ -572,6 +573,7 @@ fn run_pipewire_loop(
         last_cursor: None,
         last_cursor_emit: None,
         last_cursor_sample: None,
+        logged_cursor_meta_status: false,
     };
 
     let state_mainloop_weak = mainloop.downgrade();
@@ -609,7 +611,7 @@ fn run_pipewire_loop(
             }
             _ => {}
         })
-        .param_changed(|_, user_data, id, param| {
+        .param_changed(move |stream, user_data, id, param| {
             let Some(param) = param else {
                 return;
             };
@@ -642,6 +644,29 @@ fn run_pipewire_loop(
                 height: size.height,
                 pixel_format,
             });
+
+            if using_metadata_cursor {
+                let mut meta_buf = Vec::new();
+                match build_cursor_meta_pod(&mut meta_buf) {
+                    Ok(meta_pod) => match stream.update_params(&mut [meta_pod]) {
+                        Ok(()) => {
+                            tracing::info!("Negotiated PipeWire SPA_PARAM_Meta (SPA_META_Cursor)");
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Failed to negotiate PipeWire SPA_META_Cursor via update_params; continuing without cursor metadata"
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to build PipeWire SPA_META_Cursor pod; continuing without cursor metadata"
+                        );
+                    }
+                }
+            }
         })
         .process(move |stream, user_data| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -658,10 +683,43 @@ fn run_pipewire_loop(
 
             let now = Instant::now();
 
+            if using_metadata_cursor && !user_data.logged_cursor_meta_status {
+                match buffer.find_meta::<pw::spa::buffer::meta::MetaCursor>() {
+                    None => {
+                        tracing::info!(
+                            width = fmt.width,
+                            height = fmt.height,
+                            "PipeWire buffer has no SPA_META_Cursor metadata"
+                        );
+                    }
+                    Some(cursor) if !cursor.is_valid() => {
+                        tracing::info!(
+                            width = fmt.width,
+                            height = fmt.height,
+                            "PipeWire buffer has invalid SPA_META_Cursor metadata"
+                        );
+                    }
+                    Some(cursor) => {
+                        let pos = cursor.position();
+                        tracing::info!(
+                            cx = pos.x,
+                            cy = pos.y,
+                            width = fmt.width,
+                            height = fmt.height,
+                            "PipeWire buffer has valid SPA_META_Cursor metadata"
+                        );
+                    }
+                }
+                user_data.logged_cursor_meta_status = true;
+            }
+
             if using_metadata_cursor
                 && let Some(ref sink) = cursor_sink
                 && let Some((cx, cy)) = extract_pipewire_cursor_pos(&buffer)
             {
+                if user_data.last_cursor.is_none() {
+                    tracing::info!(cx, cy, "Received first PipeWire MetaCursor position");
+                }
                 user_data.last_cursor = Some((cx, cy));
                 let sample = GlobalCursorSample {
                     x: cx as f32,
@@ -822,6 +880,45 @@ fn build_enum_format_pod(buf: &mut Vec<u8>) -> Result<&Pod> {
     Pod::from_bytes(bytes).context("serialized PipeWire EnumFormat pod is invalid")
 }
 
+fn cursor_meta_size(width: usize, height: usize) -> i32 {
+    let total = std::mem::size_of::<pw::spa::sys::spa_meta_cursor>()
+        .saturating_add(std::mem::size_of::<pw::spa::sys::spa_meta_bitmap>())
+        .saturating_add(width.saturating_mul(height).saturating_mul(4));
+    i32::try_from(total).unwrap_or(i32::MAX)
+}
+
+fn build_cursor_meta_pod(buf: &mut Vec<u8>) -> Result<&Pod> {
+    let min = i32::try_from(std::mem::size_of::<pw::spa::sys::spa_meta_cursor>())
+        .context("spa_meta_cursor size exceeds i32")?;
+    let default = cursor_meta_size(64, 64);
+    let max = cursor_meta_size(384, 384);
+    let obj = pw::spa::pod::Object {
+        type_: pw::spa::utils::SpaTypes::ObjectParamMeta.as_raw(),
+        id: pw::spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            pw::spa::pod::Property::new(
+                pw::spa::sys::SPA_PARAM_META_type,
+                pw::spa::pod::Value::Id(pw::spa::utils::Id(pw::spa::sys::SPA_META_Cursor)),
+            ),
+            pw::spa::pod::Property::new(
+                pw::spa::sys::SPA_PARAM_META_size,
+                pw::spa::pod::Value::Choice(pw::spa::pod::ChoiceValue::Int(
+                    pw::spa::utils::Choice(
+                        pw::spa::utils::ChoiceFlags::empty(),
+                        pw::spa::utils::ChoiceEnum::Range { default, min, max },
+                    ),
+                )),
+            ),
+        ],
+    };
+
+    let cursor = std::io::Cursor::new(buf);
+    let (cursor, _) = PodSerializer::serialize(cursor, &pw::spa::pod::Value::Object(obj))
+        .map_err(|err| anyhow!("failed to serialize PipeWire Meta pod: {err:?}"))?;
+    let bytes = cursor.into_inner();
+    Pod::from_bytes(bytes).context("serialized PipeWire Meta pod is invalid")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -892,5 +989,17 @@ mod tests {
             event_rx.try_recv().is_err(),
             "pre-cancelled start must not emit spurious ScreenEvent"
         );
+    }
+
+    #[test]
+    fn build_cursor_meta_pod_serializes_valid_pod() {
+        assert!(
+            cursor_meta_size(64, 64) > std::mem::size_of::<pw::spa::sys::spa_meta_cursor>() as i32
+        );
+        assert!(cursor_meta_size(384, 384) > cursor_meta_size(64, 64));
+
+        let mut buf = Vec::new();
+        let pod = build_cursor_meta_pod(&mut buf).expect("cursor meta pod should serialize");
+        assert!(!pod.as_bytes().is_empty());
     }
 }
