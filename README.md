@@ -132,7 +132,7 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 
 - **Định dạng được hỗ trợ:**
   1. **3D VRM 0.0 / 1.0 (`.vrm`):** Nạp trực tiếp file `.vrm` xuất từ VRoid Studio / VRoid Hub bằng bộ giải mã glTF/VRM & shader `wgpu` MToon thuần Rust.
-  2. **Custom Layered 2D PNG Pack:** Một thư mục chứa `avatar.json` và các lớp ảnh PNG trong suốt (đầu, thân, mắt, miệng, tóc...). Ví dụ `avatar.json` tối giản:
+  2. **Custom Layered 2D PNG Pack:** Một thư mục chứa `avatar.json` và các lớp ảnh PNG trong suốt (đầu, thân, mắt, miệng, tóc...). Xem hướng dẫn chi tiết đầy đủ tại [docs/CUSTOM_2D_PACK_GUIDE.md](docs/CUSTOM_2D_PACK_GUIDE.md). Ví dụ `avatar.json` tối giản:
      ```json
      {
        "version": 1,

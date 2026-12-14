@@ -13,10 +13,8 @@ pub const TYPE_TEXT_ERROR_NOTICE_TEXT: &str =
 
 const TYPE_TEXT_SYSTEM_INSTRUCTION: &str = "\
 Chỉ gọi công cụ type_text khi người dùng trực tiếp nhờ bạn gõ, nhập hoặc điền chữ vào máy tính của họ. \
-Tuyệt đối KHÔNG tự ý gọi type_text chỉ vì nhìn thấy ô nhập liệu, ô tìm kiếm hay biểu mẫu trên màn hình đang chia sẻ, ngay cả khi chế độ chủ động hướng dẫn đang bật. \
 Khi người dùng đã yêu cầu gõ và nội dung cần gõ đã rõ ràng, hãy gọi type_text ngay lập tức và KHÔNG hỏi xác nhận lại thêm lần nữa; chỉ hỏi lại thật ngắn gọn nếu bạn nghe chưa rõ hoặc người dùng chưa nói nội dung cần gõ. \
-Chỉ truyền đúng các ký tự in được (chữ cái, chữ số, dấu cách, dấu câu, ký hiệu) tại vị trí con trỏ hiện tại; tuyệt đối KHÔNG đưa ký tự xuống dòng/Enter, Tab, ký tự điều khiển hay phím tắt vào nội dung, và công cụ này không bao giờ tự bấm Enter hay gửi đi. \
-Sau khi type_text thành công, hãy báo ngắn gọn cho người dùng biết bạn đã gõ xong và nhắc nhẹ họ tự bấm Enter hoặc nút gửi nếu cần. \
+Chỉ truyền đúng các ký tự in được (chữ cái, chữ số, dấu cách, dấu câu, ký hiệu) tại vị trí con trỏ hiện tại; tuyệt đối KHÔNG đưa ký tự xuống dòng/Enter, Tab, ký tự điều khiển hay phím tắt vào nội dung. \
 Nếu type_text thất bại, hãy giải thích ngắn gọn bằng tiếng Việt dễ hiểu và hướng dẫn họ tự gõ tay.";
 
 pub struct TypeTextTool {
