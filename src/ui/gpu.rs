@@ -180,9 +180,11 @@ fn device_tier_score(device_type: GpuDeviceKind, mode: GpuPreferenceMode) -> u8 
 
 fn backend_score(backend: GpuBackendKind, target_os: &str) -> u8 {
     match target_os {
+        // DX12 defaults to DxgiFromHwnd (Opaque only) in iced_wgpu 0.14, breaking window
+        // transparency on Windows, so Vulkan is preferred.
         "windows" => match backend {
-            GpuBackendKind::Dx12 => 4,
-            GpuBackendKind::Vulkan => 3,
+            GpuBackendKind::Vulkan => 4,
+            GpuBackendKind::Dx12 => 3,
             GpuBackendKind::Gl => 1,
             _ => 0,
         },
@@ -240,10 +242,11 @@ pub struct GpuEnvPlan {
     pub vars: Vec<(&'static str, String)>,
 }
 
-/// Build the `WGPU_*` environment plan without overwriting user-provided variables.
-pub fn build_env_plan<F>(
+/// Build the `WGPU_*` environment plan for a target OS without overwriting user-provided variables.
+pub fn build_env_plan_for_os<F>(
     selected: Option<&GpuAdapterCandidate>,
     mode: GpuPreferenceMode,
+    target_os: &str,
     lookup_env: F,
 ) -> GpuEnvPlan
 where
@@ -275,9 +278,31 @@ where
         push_adapter_hints(&mut vars, "high");
     } else if mode == GpuPreferenceMode::Integrated && !adapter.is_software_renderer() {
         push_adapter_hints(&mut vars, "low");
+    } else if target_os == "windows"
+        && !adapter.is_software_renderer()
+        && adapter.backend == GpuBackendKind::Vulkan
+    {
+        if !adapter.name.trim().is_empty() && is_unset("WGPU_ADAPTER_NAME") {
+            vars.push(("WGPU_ADAPTER_NAME", adapter.name.clone()));
+        }
+        if is_unset("WGPU_BACKEND") {
+            vars.push(("WGPU_BACKEND", "vulkan".to_string()));
+        }
     }
 
     GpuEnvPlan { vars }
+}
+
+/// Build the `WGPU_*` environment plan without overwriting user-provided variables.
+pub fn build_env_plan<F>(
+    selected: Option<&GpuAdapterCandidate>,
+    mode: GpuPreferenceMode,
+    lookup_env: F,
+) -> GpuEnvPlan
+where
+    F: Fn(&str) -> Option<String>,
+{
+    build_env_plan_for_os(selected, mode, std::env::consts::OS, lookup_env)
 }
 
 /// Result of probing system GPU adapters and configuring `wgpu` environment hints.
@@ -398,6 +423,14 @@ pub fn configure_preferred_gpu_from_env() -> GpuProbeReport {
                 "Verified fallback GPU adapter"
             );
         }
+
+        if std::env::consts::OS == "windows" && adapter.backend == GpuBackendKind::Dx12 {
+            tracing::warn!(
+                name = %adapter.name,
+                device_type = ?adapter.device_type,
+                "No usable Vulkan adapter was verified on Windows; falling back to DX12 may render an opaque black window background under iced_wgpu"
+            );
+        }
     } else if mode == GpuPreferenceMode::Discrete {
         tracing::warn!(
             "GEHIHI_GPU_MODE=discrete requested, but no GPU adapter passed verification; leaving iced defaults"
@@ -406,7 +439,12 @@ pub fn configure_preferred_gpu_from_env() -> GpuProbeReport {
         tracing::warn!("No GPU adapter passed verification; leaving iced defaults");
     }
 
-    let env_plan = build_env_plan(selected.as_ref(), mode, |k| std::env::var(k).ok());
+    let env_plan = build_env_plan_for_os(
+        selected.as_ref(),
+        mode,
+        std::env::consts::OS,
+        |k| std::env::var(k).ok(),
+    );
     for (key, value) in &env_plan.vars {
         // SAFETY: Called once on the main thread during startup after the temporary probe runtime
         // is dropped and before any background threads or UI runtimes are spawned.
@@ -547,7 +585,7 @@ mod tests {
         ];
         assert_eq!(
             rank_candidates_indices(&win_candidates, GpuPreferenceMode::Auto, "windows"),
-            vec![2, 1, 0]
+            vec![1, 2, 0]
         );
 
         let linux_candidates = vec![
@@ -724,15 +762,102 @@ mod tests {
             "Intel",
         );
 
-        let plan_auto = build_env_plan(Some(&integrated), GpuPreferenceMode::Auto, |_| None);
+        let plan_auto =
+            build_env_plan_for_os(Some(&integrated), GpuPreferenceMode::Auto, "linux", |_| None);
         assert!(plan_auto.vars.is_empty());
 
-        let plan_discrete =
-            build_env_plan(Some(&integrated), GpuPreferenceMode::Discrete, |_| None);
+        let plan_discrete = build_env_plan_for_os(
+            Some(&integrated),
+            GpuPreferenceMode::Discrete,
+            "linux",
+            |_| None,
+        );
         assert!(plan_discrete.vars.is_empty());
 
-        let plan_none = build_env_plan(None, GpuPreferenceMode::Auto, |_| None);
+        let plan_none = build_env_plan_for_os(None, GpuPreferenceMode::Auto, "linux", |_| None);
         assert!(plan_none.vars.is_empty());
+    }
+
+    #[test]
+    fn build_env_plan_for_os_windows_pins_vulkan_for_hardware_igpu_in_auto_mode() {
+        let integrated = make_candidate(
+            "Intel UHD Graphics",
+            GpuBackendKind::Vulkan,
+            GpuDeviceKind::IntegratedGpu,
+            "Intel",
+        );
+
+        let plan = build_env_plan_for_os(
+            Some(&integrated),
+            GpuPreferenceMode::Auto,
+            "windows",
+            |_| None,
+        );
+        assert_eq!(
+            plan.vars,
+            vec![
+                ("WGPU_ADAPTER_NAME", "Intel UHD Graphics".to_string()),
+                ("WGPU_BACKEND", "vulkan".to_string()),
+            ]
+        );
+        assert!(!plan.vars.iter().any(|(k, _)| *k == "WGPU_POWER_PREF"));
+    }
+
+    #[test]
+    fn build_env_plan_for_os_windows_does_not_pin_dx12_for_igpu_in_auto_mode() {
+        let integrated_dx12 = make_candidate(
+            "Intel UHD Graphics",
+            GpuBackendKind::Dx12,
+            GpuDeviceKind::IntegratedGpu,
+            "Intel",
+        );
+
+        let plan = build_env_plan_for_os(
+            Some(&integrated_dx12),
+            GpuPreferenceMode::Auto,
+            "windows",
+            |_| None,
+        );
+        assert!(plan.vars.is_empty());
+    }
+
+    #[test]
+    fn build_env_plan_for_os_windows_does_not_pin_vulkan_for_software_renderer() {
+        let software_vulkan = make_candidate(
+            "lavapipe",
+            GpuBackendKind::Vulkan,
+            GpuDeviceKind::Cpu,
+            "llvmpipe",
+        );
+
+        let plan = build_env_plan_for_os(
+            Some(&software_vulkan),
+            GpuPreferenceMode::Auto,
+            "windows",
+            |_| None,
+        );
+        assert!(plan.vars.is_empty());
+    }
+
+    #[test]
+    fn build_env_plan_for_os_windows_respects_user_overrides_for_vulkan_igpu() {
+        let integrated = make_candidate(
+            "Intel UHD Graphics",
+            GpuBackendKind::Vulkan,
+            GpuDeviceKind::IntegratedGpu,
+            "Intel",
+        );
+
+        let plan = build_env_plan_for_os(
+            Some(&integrated),
+            GpuPreferenceMode::Auto,
+            "windows",
+            map_lookup(&[
+                ("WGPU_BACKEND", "dx12"),
+                ("WGPU_ADAPTER_NAME", "CustomAdapter"),
+            ]),
+        );
+        assert!(plan.vars.is_empty());
     }
 
     #[test]
