@@ -43,6 +43,16 @@ pub enum HumanoidBone {
     RightUpperArm,
     LeftLowerArm,
     RightLowerArm,
+    LeftHand,
+    RightHand,
+    LeftUpperLeg,
+    RightUpperLeg,
+    LeftLowerLeg,
+    RightLowerLeg,
+    LeftFoot,
+    RightFoot,
+    LeftToes,
+    RightToes,
 }
 
 impl HumanoidBone {
@@ -62,6 +72,16 @@ impl HumanoidBone {
             "rightUpperArm" => Some(Self::RightUpperArm),
             "leftLowerArm" => Some(Self::LeftLowerArm),
             "rightLowerArm" => Some(Self::RightLowerArm),
+            "leftHand" => Some(Self::LeftHand),
+            "rightHand" => Some(Self::RightHand),
+            "leftUpperLeg" => Some(Self::LeftUpperLeg),
+            "rightUpperLeg" => Some(Self::RightUpperLeg),
+            "leftLowerLeg" => Some(Self::LeftLowerLeg),
+            "rightLowerLeg" => Some(Self::RightLowerLeg),
+            "leftFoot" => Some(Self::LeftFoot),
+            "rightFoot" => Some(Self::RightFoot),
+            "leftToes" => Some(Self::LeftToes),
+            "rightToes" => Some(Self::RightToes),
             _ => None,
         }
     }
@@ -82,6 +102,16 @@ impl HumanoidBone {
             "rightupperarm" => Some(Self::RightUpperArm),
             "leftlowerarm" => Some(Self::LeftLowerArm),
             "rightlowerarm" => Some(Self::RightLowerArm),
+            "lefthand" => Some(Self::LeftHand),
+            "righthand" => Some(Self::RightHand),
+            "leftupperleg" => Some(Self::LeftUpperLeg),
+            "rightupperleg" => Some(Self::RightUpperLeg),
+            "leftlowerleg" => Some(Self::LeftLowerLeg),
+            "rightlowerleg" => Some(Self::RightLowerLeg),
+            "leftfoot" => Some(Self::LeftFoot),
+            "rightfoot" => Some(Self::RightFoot),
+            "lefttoes" => Some(Self::LeftToes),
+            "righttoes" => Some(Self::RightToes),
             _ => None,
         }
     }
@@ -287,7 +317,7 @@ impl VrmCameraFraming {
         } else {
             260.0 / 320.0
         };
-        const FIT_PADDING: f32 = 1.08;
+        const FIT_PADDING: f32 = 1.06;
         let tan_half_y = (self.fov_y_rad * 0.5).tan().max(1e-4);
         let tan_half_x = (tan_half_y * aspect).max(1e-4);
         let dist_y = (self.half_extents.y * FIT_PADDING) / tan_half_y;
@@ -379,7 +409,15 @@ impl VrmModel {
         let primitives = parse_primitives(&gltf, &buffers, materials.len(), skins.len())?;
         let spring_joints = parse_spring_joints(extensions, version, &nodes);
 
-        let framing = compute_framing(version, &nodes, &topo_order, &humanoid, &skins, &primitives);
+        let framing = compute_framing(
+            version,
+            &nodes,
+            &topo_order,
+            &humanoid,
+            &skins,
+            &materials,
+            &primitives,
+        );
 
         Ok(Self {
             id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed),
@@ -1190,115 +1228,141 @@ fn root_facing_rotation(version: VrmVersion) -> Quat {
     }
 }
 
-fn compute_posed_local_transforms(
-    version: VrmVersion,
-    nodes: &[VrmNode],
-    humanoid: &HashMap<HumanoidBone, usize>,
-    pose: &AvatarPose,
-) -> (Vec<Vec3>, Vec<Quat>) {
-    let is_vrm1 = version == VrmVersion::Vrm1;
-    let pitch_sign = if is_vrm1 { -1.0 } else { 1.0 };
-    let roll_sign = if is_vrm1 { -1.0 } else { 1.0 };
-
-    let mut local_trans: Vec<Vec3> = nodes.iter().map(|n| n.translation).collect();
-    let mut local_rots: Vec<Quat> = nodes.iter().map(|n| n.rotation).collect();
-
-    // Procedural Humanoid Bone Posing
-    if let Some(&hips) = humanoid.get(&HumanoidBone::Hips) {
-        local_trans[hips] += Vec3::new(0.0, pose.breath * 0.008, 0.0);
-        local_rots[hips] *= Quat::from_rotation_z(roll_sign * pose.body_sway * 0.02);
-    }
-
-    if let Some(&spine) = humanoid.get(&HumanoidBone::Spine) {
-        local_rots[spine] *= Quat::from_euler(
-            glam::EulerRot::YXZ,
-            pose.body_sway * 0.025,
-            pitch_sign * (pose.breath - 0.5) * 0.025,
-            roll_sign * pose.body_sway * 0.02,
-        );
-    }
-
-    if let Some(&chest) = humanoid.get(&HumanoidBone::Chest) {
-        local_rots[chest] *= Quat::from_rotation_x(pitch_sign * (pose.breath - 0.5) * 0.03);
-    }
-
-    if let Some(&neck) = humanoid.get(&HumanoidBone::Neck) {
-        local_rots[neck] *= Quat::from_euler(
-            glam::EulerRot::YXZ,
-            pose.head_yaw * 0.35,
-            pitch_sign * pose.head_pitch * 0.35,
-            roll_sign * pose.head_roll * 0.35,
-        );
-    }
-
-    if let Some(&head) = humanoid.get(&HumanoidBone::Head) {
-        local_rots[head] *= Quat::from_euler(
-            glam::EulerRot::YXZ,
-            pose.head_yaw * 0.65,
-            pitch_sign * pose.head_pitch * 0.65,
-            roll_sign * pose.head_roll * 0.65,
-        );
-    }
-
-    for bone in [HumanoidBone::LeftEye, HumanoidBone::RightEye] {
-        if let Some(&eye_idx) = humanoid.get(&bone) {
-            local_rots[eye_idx] *= Quat::from_euler(
-                glam::EulerRot::YXZ,
-                pose.eye_x * 0.24,
-                pitch_sign * pose.eye_y * 0.16,
-                0.0,
-            );
-        }
-    }
-
-    // Relaxed idle arms (break out of T-pose) + gesture_wave / gesture_shrug
-    let arm_z_sign = if is_vrm1 { -1.0 } else { 1.0 };
-    let shrug = pose.gesture_shrug.clamp(0.0, 1.0);
-    if let Some(&ls) = humanoid.get(&HumanoidBone::LeftShoulder) {
-        local_rots[ls] *= Quat::from_rotation_z(-arm_z_sign * shrug * 0.18);
-    }
-    if let Some(&rs) = humanoid.get(&HumanoidBone::RightShoulder) {
-        local_rots[rs] *= Quat::from_rotation_z(arm_z_sign * shrug * 0.18);
-    }
-
-    if let Some(&lua) = humanoid.get(&HumanoidBone::LeftUpperArm) {
-        local_rots[lua] *= Quat::from_euler(glam::EulerRot::YXZ, -0.14, 0.0, arm_z_sign * 1.18);
-    }
-    if let Some(&lla) = humanoid.get(&HumanoidBone::LeftLowerArm) {
-        local_rots[lla] *= Quat::from_rotation_y(-0.21);
-    }
-
-    let wave = pose.gesture_wave.clamp(0.0, 1.0);
-    if let Some(&rua) = humanoid.get(&HumanoidBone::RightUpperArm) {
-        let down_z = -arm_z_sign * 1.18 * (1.0 - wave * 0.85);
-        let fwd_y = 0.14 + wave * 0.35;
-        local_rots[rua] *= Quat::from_euler(glam::EulerRot::YXZ, fwd_y, 0.0, down_z);
-    }
-    if let Some(&rla) = humanoid.get(&HumanoidBone::RightLowerArm) {
-        let wave_osc = (wave * 4.0 * PI).sin() * 0.35 * wave;
-        local_rots[rla] *= Quat::from_euler(
-            glam::EulerRot::YXZ,
-            0.21 + wave * 0.75,
-            0.0,
-            arm_z_sign * wave_osc,
-        );
-    }
-
-    (local_trans, local_rots)
+struct PoseRig<'a> {
+    nodes: &'a [VrmNode],
+    root_mat: Mat4,
+    root_rot: Quat,
+    local_trans: Vec<Vec3>,
+    local_rots: Vec<Quat>,
+    world: Vec<Mat4>,
 }
 
-fn compute_framing(
+fn safe_rotation_arc(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
+    if from.length_squared() < 1e-8 || to.length_squared() < 1e-8 {
+        return Quat::IDENTITY;
+    }
+    let a = from.normalize();
+    let b = to.normalize();
+    let dot = a.dot(b).clamp(-1.0, 1.0);
+    if dot > 0.99995 {
+        return Quat::IDENTITY;
+    }
+    if dot < -0.99995 {
+        let mut ortho = fallback_axis - a * fallback_axis.dot(a);
+        if ortho.length_squared() < 1e-6 {
+            ortho = Vec3::Z - a * Vec3::Z.dot(a);
+        }
+        if ortho.length_squared() < 1e-6 {
+            ortho = Vec3::Y - a * Vec3::Y.dot(a);
+        }
+        if ortho.length_squared() < 1e-6 {
+            ortho = Vec3::X - a * Vec3::X.dot(a);
+        }
+        let axis = ortho.normalize_or_zero();
+        return if axis.length_squared() > 1e-8 {
+            Quat::from_axis_angle(axis, PI)
+        } else {
+            Quat::IDENTITY
+        };
+    }
+    Quat::from_rotation_arc(a, b).normalize()
+}
+
+fn slerp_direction(from: Vec3, to: Vec3, t: f32, fallback_axis: Vec3) -> Vec3 {
+    let t = t.clamp(0.0, 1.0);
+    let q = Quat::IDENTITY.slerp(safe_rotation_arc(from, to, fallback_axis), t);
+    (q * from.normalize_or_zero()).normalize_or_zero()
+}
+
+fn update_subtree_world_matrices(
+    nodes: &[VrmNode],
+    root_mat: Mat4,
+    local_trans: &[Vec3],
+    local_rots: &[Quat],
+    world: &mut [Mat4],
+    start_idx: usize,
+) {
+    let mut stack = vec![start_idx];
+    while let Some(idx) = stack.pop() {
+        let node = &nodes[idx];
+        let local_mat =
+            Mat4::from_scale_rotation_translation(node.scale, local_rots[idx], local_trans[idx]);
+        world[idx] = match node.parent {
+            Some(p) => world[p] * local_mat,
+            None => root_mat * local_mat,
+        };
+        for &child in &node.children {
+            stack.push(child);
+        }
+    }
+}
+
+fn parent_world_rotation(nodes: &[VrmNode], root_rot: Quat, world: &[Mat4], idx: usize) -> Quat {
+    match nodes[idx].parent {
+        Some(p) => {
+            let (_, r, _) = world[p].to_scale_rotation_translation();
+            if r.is_finite() && r.length_squared() > 1e-8 {
+                r.normalize()
+            } else {
+                root_rot
+            }
+        }
+        None => root_rot,
+    }
+}
+
+fn apply_world_rotation_delta(rig: &mut PoseRig<'_>, bone_idx: usize, delta_world: Quat) {
+    let parent_rot = parent_world_rotation(rig.nodes, rig.root_rot, &rig.world, bone_idx);
+    let current_world_rot = (parent_rot * rig.local_rots[bone_idx]).normalize();
+    let target_world_rot = (delta_world * current_world_rot).normalize();
+    rig.local_rots[bone_idx] = (parent_rot.inverse() * target_world_rot).normalize();
+    update_subtree_world_matrices(
+        rig.nodes,
+        rig.root_mat,
+        &rig.local_trans,
+        &rig.local_rots,
+        &mut rig.world,
+        bone_idx,
+    );
+}
+
+fn aim_bone_toward_world_dir(
+    rig: &mut PoseRig<'_>,
+    bone_idx: usize,
+    child_hint: Option<usize>,
+    fallback_world_dir: Vec3,
+    target_world_dir: Vec3,
+    fallback_axis: Vec3,
+) {
+    let bone_pos = rig.world[bone_idx].w_axis.truncate();
+    let child_dir = child_hint
+        .and_then(|c| {
+            let v = rig.world.get(c)?.w_axis.truncate() - bone_pos;
+            (v.is_finite() && v.length_squared() > 1e-6).then(|| v.normalize())
+        })
+        .or_else(|| {
+            rig.nodes[bone_idx].children.first().and_then(|&c| {
+                let v = rig.world.get(c)?.w_axis.truncate() - bone_pos;
+                (v.is_finite() && v.length_squared() > 1e-6).then(|| v.normalize())
+            })
+        });
+
+    let current_dir = child_dir.unwrap_or_else(|| fallback_world_dir.normalize_or_zero());
+    let delta_world = safe_rotation_arc(current_dir, target_world_dir, fallback_axis);
+    apply_world_rotation_delta(rig, bone_idx, delta_world);
+}
+
+fn compute_posed_transforms_and_world(
     version: VrmVersion,
     nodes: &[VrmNode],
     topo_order: &[usize],
     humanoid: &HashMap<HumanoidBone, usize>,
-    skins: &[VrmSkin],
-    primitives: &[VrmPrimitive],
-) -> VrmCameraFraming {
-    let fov_y_rad = 32.0_f32.to_radians();
-    let root_mat = Mat4::from_quat(root_facing_rotation(version));
-    let (local_trans, local_rots) =
-        compute_posed_local_transforms(version, nodes, humanoid, &AvatarPose::default());
+    pose: &AvatarPose,
+) -> (Vec<Vec3>, Vec<Quat>, Vec<Mat4>) {
+    let root_rot = root_facing_rotation(version);
+    let root_mat = Mat4::from_quat(root_rot);
+    let local_trans: Vec<Vec3> = nodes.iter().map(|n| n.translation).collect();
+    let local_rots: Vec<Quat> = nodes.iter().map(|n| n.rotation).collect();
     let mut world = vec![Mat4::IDENTITY; nodes.len()];
     evaluate_world_matrices(
         nodes,
@@ -1309,11 +1373,301 @@ fn compute_framing(
         &mut world,
     );
 
-    let mut min_v = Vec3::splat(f32::INFINITY);
-    let mut max_v = Vec3::splat(f32::NEG_INFINITY);
-    let mut has_finite_vertex = false;
+    let mut rig = PoseRig {
+        nodes,
+        root_mat,
+        root_rot,
+        local_trans,
+        local_rots,
+        world,
+    };
+
+    // Apply procedural posing strictly top-down in Canonical World Space.
+    if let Some(&hips) = humanoid.get(&HumanoidBone::Hips) {
+        rig.local_trans[hips] += Vec3::new(0.0, pose.breath * 0.006, 0.0);
+        update_subtree_world_matrices(
+            rig.nodes,
+            rig.root_mat,
+            &rig.local_trans,
+            &rig.local_rots,
+            &mut rig.world,
+            hips,
+        );
+        apply_world_rotation_delta(
+            &mut rig,
+            hips,
+            Quat::from_rotation_z(-pose.body_sway * 0.015),
+        );
+    }
+
+    if let Some(&spine) = humanoid.get(&HumanoidBone::Spine) {
+        let delta = Quat::from_rotation_y(pose.body_sway * 0.025)
+            * Quat::from_rotation_x(-(pose.breath - 0.5) * 0.025)
+            * Quat::from_rotation_z(-pose.body_sway * 0.018);
+        apply_world_rotation_delta(&mut rig, spine, delta);
+    }
+
+    let chest_opt = humanoid.get(&HumanoidBone::Chest).copied();
+    let upper_chest_opt = humanoid.get(&HumanoidBone::UpperChest).copied();
+    let breath_rot = -(pose.breath - 0.5) * 0.03;
+    match (chest_opt, upper_chest_opt) {
+        (Some(chest), Some(upper_chest)) => {
+            let half_delta = Quat::from_rotation_x(breath_rot * 0.5);
+            apply_world_rotation_delta(&mut rig, chest, half_delta);
+            apply_world_rotation_delta(&mut rig, upper_chest, half_delta);
+        }
+        (Some(chest), None) => {
+            apply_world_rotation_delta(&mut rig, chest, Quat::from_rotation_x(breath_rot));
+        }
+        (None, Some(upper_chest)) => {
+            apply_world_rotation_delta(&mut rig, upper_chest, Quat::from_rotation_x(breath_rot));
+        }
+        (None, None) => {}
+    }
+
+    if let Some(&neck) = humanoid.get(&HumanoidBone::Neck) {
+        let delta = Quat::from_rotation_y(pose.head_yaw * 0.35)
+            * Quat::from_rotation_x(-pose.head_pitch * 0.35)
+            * Quat::from_rotation_z(-pose.head_roll * 0.35);
+        apply_world_rotation_delta(&mut rig, neck, delta);
+    }
+
+    if let Some(&head) = humanoid.get(&HumanoidBone::Head) {
+        let delta = Quat::from_rotation_y(pose.head_yaw * 0.65)
+            * Quat::from_rotation_x(-pose.head_pitch * 0.65)
+            * Quat::from_rotation_z(-pose.head_roll * 0.65);
+        apply_world_rotation_delta(&mut rig, head, delta);
+    }
+
+    let eye_delta =
+        Quat::from_rotation_y(pose.eye_x * 0.24) * Quat::from_rotation_x(-pose.eye_y * 0.16);
+    for bone in [HumanoidBone::LeftEye, HumanoidBone::RightEye] {
+        if let Some(&eye_idx) = humanoid.get(&bone) {
+            apply_world_rotation_delta(&mut rig, eye_idx, eye_delta);
+        }
+    }
+
+    let shrug = pose.gesture_shrug.clamp(0.0, 1.0);
+    let lift = shrug * 0.16 + (pose.breath - 0.5) * 0.015;
+    if let Some(&ls) = humanoid.get(&HumanoidBone::LeftShoulder) {
+        apply_world_rotation_delta(&mut rig, ls, Quat::from_rotation_z(lift));
+    }
+    if let Some(&rs) = humanoid.get(&HumanoidBone::RightShoulder) {
+        apply_world_rotation_delta(&mut rig, rs, Quat::from_rotation_z(-lift));
+    }
+
+    if let Some(&lua) = humanoid.get(&HumanoidBone::LeftUpperArm) {
+        let idle_l_upper = Vec3::new(
+            0.24 + shrug * 0.14 + pose.body_sway * 0.02,
+            -0.97 + shrug * 0.06,
+            0.04,
+        )
+        .normalize();
+        aim_bone_toward_world_dir(
+            &mut rig,
+            lua,
+            humanoid.get(&HumanoidBone::LeftLowerArm).copied(),
+            Vec3::X,
+            idle_l_upper,
+            Vec3::Z,
+        );
+    }
+    if let Some(&lla) = humanoid.get(&HumanoidBone::LeftLowerArm) {
+        let idle_l_lower = Vec3::new(0.16 + pose.body_sway * 0.02, -0.96, 0.22).normalize();
+        let shrug_l_lower = Vec3::new(0.42, -0.35, 0.84).normalize();
+        let target_l_lower = slerp_direction(idle_l_lower, shrug_l_lower, shrug, Vec3::Z);
+        aim_bone_toward_world_dir(
+            &mut rig,
+            lla,
+            humanoid.get(&HumanoidBone::LeftHand).copied(),
+            Vec3::X,
+            target_l_lower,
+            Vec3::Z,
+        );
+    }
+
+    let wave = pose.gesture_wave.clamp(0.0, 1.0);
+    let phase = if pose.gesture_wave_phase.is_finite() {
+        pose.gesture_wave_phase
+    } else {
+        0.0
+    };
+    if let Some(&rua) = humanoid.get(&HumanoidBone::RightUpperArm) {
+        let idle_r_upper = Vec3::new(
+            -0.24 - shrug * 0.14 + pose.body_sway * 0.02,
+            -0.97 + shrug * 0.06,
+            0.04,
+        )
+        .normalize();
+        let wave_r_upper = Vec3::new(-0.82, 0.44, 0.36).normalize();
+        let target_r_upper = slerp_direction(idle_r_upper, wave_r_upper, wave, Vec3::Z);
+        aim_bone_toward_world_dir(
+            &mut rig,
+            rua,
+            humanoid.get(&HumanoidBone::RightLowerArm).copied(),
+            Vec3::NEG_X,
+            target_r_upper,
+            Vec3::Z,
+        );
+    }
+    let wave_osc = phase.sin() * 0.32 * wave;
+    if let Some(&rla) = humanoid.get(&HumanoidBone::RightLowerArm) {
+        let idle_r_lower = Vec3::new(-0.16 + pose.body_sway * 0.02, -0.96, 0.22).normalize();
+        let shrug_r_lower = Vec3::new(-0.42, -0.35, 0.84).normalize();
+        let base_r_lower = slerp_direction(idle_r_lower, shrug_r_lower, shrug, Vec3::Z);
+        let wave_r_lower_center = Vec3::new(-0.18, 0.94, 0.28).normalize();
+        let wave_r_lower = (Quat::from_rotation_z(wave_osc) * wave_r_lower_center).normalize();
+        let target_r_lower = slerp_direction(base_r_lower, wave_r_lower, wave, Vec3::Z);
+        aim_bone_toward_world_dir(
+            &mut rig,
+            rla,
+            humanoid.get(&HumanoidBone::RightHand).copied(),
+            Vec3::NEG_X,
+            target_r_lower,
+            Vec3::Z,
+        );
+    }
+    if wave > 0.001
+        && let Some(&rh) = humanoid.get(&HumanoidBone::RightHand)
+    {
+        apply_world_rotation_delta(&mut rig, rh, Quat::from_rotation_z(wave_osc * 0.45));
+    }
+
+    (rig.local_trans, rig.local_rots, rig.world)
+}
+
+fn estimate_plausible_humanoid_bounds(
+    humanoid: &HashMap<HumanoidBone, usize>,
+    world: &[Mat4],
+) -> Option<(Vec3, Vec3, f32)> {
+    let &head_idx = humanoid.get(&HumanoidBone::Head)?;
+    let head_pos = world.get(head_idx)?.w_axis.truncate();
+    if !head_pos.is_finite() {
+        return None;
+    }
+
+    let foot_ys: Vec<f32> = [
+        HumanoidBone::LeftToes,
+        HumanoidBone::RightToes,
+        HumanoidBone::LeftFoot,
+        HumanoidBone::RightFoot,
+    ]
+    .iter()
+    .filter_map(|b| humanoid.get(b))
+    .filter_map(|&idx| world.get(idx).map(|m| m.w_axis.y))
+    .filter(|y| y.is_finite())
+    .collect();
+
+    let foot_y = if !foot_ys.is_empty() {
+        foot_ys.into_iter().fold(f32::INFINITY, f32::min)
+    } else {
+        let knee_ys: Vec<f32> = [HumanoidBone::LeftLowerLeg, HumanoidBone::RightLowerLeg]
+            .iter()
+            .filter_map(|b| humanoid.get(b))
+            .filter_map(|&idx| world.get(idx).map(|m| m.w_axis.y))
+            .filter(|y| y.is_finite())
+            .collect();
+        if !knee_ys.is_empty() {
+            let min_knee_y = knee_ys.into_iter().fold(f32::INFINITY, f32::min);
+            let hips_y = humanoid
+                .get(&HumanoidBone::Hips)
+                .and_then(|&i| world.get(i).map(|m| m.w_axis.y))
+                .filter(|y| y.is_finite())
+                .unwrap_or((head_pos.y + min_knee_y) * 0.5);
+            min_knee_y - (hips_y - min_knee_y).max(0.0) * 1.05
+        } else if let Some(hips_y) = humanoid
+            .get(&HumanoidBone::Hips)
+            .and_then(|&i| world.get(i).map(|m| m.w_axis.y))
+            .filter(|y| y.is_finite())
+        {
+            (hips_y - (head_pos.y - hips_y).abs() * 1.15).max(0.0)
+        } else {
+            (head_pos.y - 1.45).max(0.0)
+        }
+    };
+
+    let body_h = (head_pos.y - foot_y).clamp(0.40, 3.0);
+    let anchor_x = humanoid
+        .get(&HumanoidBone::Hips)
+        .and_then(|&i| world.get(i).map(|m| (m.w_axis.x + head_pos.x) * 0.5))
+        .filter(|x| x.is_finite())
+        .unwrap_or(head_pos.x);
+    let anchor_z = humanoid
+        .get(&HumanoidBone::Hips)
+        .and_then(|&i| world.get(i).map(|m| (m.w_axis.z + head_pos.z) * 0.5))
+        .filter(|z| z.is_finite())
+        .unwrap_or(head_pos.z);
+
+    let plausible_min = Vec3::new(
+        anchor_x - 0.65 * body_h,
+        foot_y - 0.10 * body_h,
+        anchor_z - 0.55 * body_h,
+    );
+    let plausible_max = Vec3::new(
+        anchor_x + 0.65 * body_h,
+        head_pos.y + 0.35 * body_h,
+        anchor_z + 0.55 * body_h,
+    );
+    Some((plausible_min, plausible_max, body_h))
+}
+
+fn compute_framing(
+    version: VrmVersion,
+    nodes: &[VrmNode],
+    topo_order: &[usize],
+    humanoid: &HashMap<HumanoidBone, usize>,
+    skins: &[VrmSkin],
+    materials: &[VrmMaterial],
+    primitives: &[VrmPrimitive],
+) -> VrmCameraFraming {
+    let fov_y_rad = 32.0_f32.to_radians();
+    let (_, _, world) = compute_posed_transforms_and_world(
+        version,
+        nodes,
+        topo_order,
+        humanoid,
+        &AvatarPose::default(),
+    );
+
+    let plausible = estimate_plausible_humanoid_bounds(humanoid, &world);
+
+    let mut all_min = Vec3::splat(f32::INFINITY);
+    let mut all_max = Vec3::splat(f32::NEG_INFINITY);
+    let mut has_all = false;
+
+    let mut filtered_min = Vec3::splat(f32::INFINITY);
+    let mut filtered_max = Vec3::splat(f32::NEG_INFINITY);
+    let mut has_filtered = false;
+
+    let mut record_point = |wp: Vec3| {
+        if !wp.is_finite() {
+            return;
+        }
+        all_min = all_min.min(wp);
+        all_max = all_max.max(wp);
+        has_all = true;
+
+        if let Some((p_min, p_max, _)) = plausible
+            && wp.x >= p_min.x
+            && wp.x <= p_max.x
+            && wp.y >= p_min.y
+            && wp.y <= p_max.y
+            && wp.z >= p_min.z
+            && wp.z <= p_max.z
+        {
+            filtered_min = filtered_min.min(wp);
+            filtered_max = filtered_max.max(wp);
+            has_filtered = true;
+        }
+    };
 
     for prim in primitives {
+        if let Some(mat) = materials.get(prim.material_index)
+            && mat.base_color_factor[3] <= 0.01
+        {
+            continue;
+        }
+
         let vert_count = prim.positions.len();
         if let Some(skin_idx) = prim.skin_index
             && let Some(skin) = skins.get(skin_idx)
@@ -1353,11 +1707,7 @@ fn compute_framing(
                     m.transform_point3(p)
                 };
 
-                if wp.is_finite() {
-                    min_v = min_v.min(wp);
-                    max_v = max_v.max(wp);
-                    has_finite_vertex = true;
-                }
+                record_point(wp);
             }
         } else {
             let m = world
@@ -1365,40 +1715,52 @@ fn compute_framing(
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
             for pos in &prim.positions {
-                let wp = m.transform_point3(Vec3::from_array(*pos));
-                if wp.is_finite() {
-                    min_v = min_v.min(wp);
-                    max_v = max_v.max(wp);
-                    has_finite_vertex = true;
-                }
+                record_point(m.transform_point3(Vec3::from_array(*pos)));
             }
         }
     }
 
-    if !has_finite_vertex || !min_v.is_finite() || !max_v.is_finite() {
-        min_v = Vec3::splat(f32::INFINITY);
-        max_v = Vec3::splat(f32::NEG_INFINITY);
+    let use_filtered = has_filtered
+        && filtered_min.is_finite()
+        && filtered_max.is_finite()
+        && plausible
+            .is_some_and(|(_, _, body_h)| (filtered_max.y - filtered_min.y) > 0.15 * body_h);
+
+    let (min_v, max_v) = if use_filtered {
+        (filtered_min, filtered_max)
+    } else if has_all && all_min.is_finite() && all_max.is_finite() {
+        (all_min, all_max)
+    } else {
+        let mut bone_min = Vec3::splat(f32::INFINITY);
+        let mut bone_max = Vec3::splat(f32::NEG_INFINITY);
         let mut has_finite_bone = false;
         for &node_idx in humanoid.values() {
             if let Some(mat) = world.get(node_idx) {
                 let bp = mat.w_axis.truncate();
                 if bp.is_finite() {
-                    min_v = min_v.min(bp);
-                    max_v = max_v.max(bp);
+                    bone_min = bone_min.min(bp);
+                    bone_max = bone_max.max(bp);
                     has_finite_bone = true;
                 }
             }
         }
-        if has_finite_bone && min_v.is_finite() && max_v.is_finite() {
-            min_v -= Vec3::splat(0.15);
-            max_v += Vec3::splat(0.15);
+        if has_finite_bone && bone_min.is_finite() && bone_max.is_finite() {
+            (bone_min - Vec3::splat(0.15), bone_max + Vec3::splat(0.15))
         } else {
-            min_v = Vec3::new(-0.35, 0.0, -0.20);
-            max_v = Vec3::new(0.35, 1.65, 0.20);
+            (Vec3::new(-0.35, 0.0, -0.20), Vec3::new(0.35, 1.65, 0.20))
         }
-    }
+    };
 
-    VrmCameraFraming::from_bounds(min_v, max_v, fov_y_rad)
+    let framing = VrmCameraFraming::from_bounds(min_v, max_v, fov_y_rad);
+    tracing::debug!(
+        bounds_min = ?framing.bounds_min,
+        bounds_max = ?framing.bounds_max,
+        center = ?framing.center,
+        half_extents = ?framing.half_extents,
+        eye = ?framing.eye,
+        "computed VRM camera framing"
+    );
+    framing
 }
 
 #[repr(C)]
@@ -1528,18 +1890,12 @@ impl VrmRigState {
         };
 
         let root_mat = Mat4::from_quat(root_facing_rotation(model.version));
-        let (local_trans, mut local_rots) =
-            compute_posed_local_transforms(model.version, &model.nodes, &model.humanoid, pose);
-
-        // 2. Forward Kinematics
-        let mut world = vec![Mat4::IDENTITY; model.nodes.len()];
-        evaluate_world_matrices(
+        let (local_trans, mut local_rots, mut world) = compute_posed_transforms_and_world(
+            model.version,
             &model.nodes,
             &model.topo_order,
-            root_mat,
-            &local_trans,
-            &local_rots,
-            &mut world,
+            &model.humanoid,
+            pose,
         );
 
         // 3. SpringBone Verlet Step
@@ -2369,5 +2725,368 @@ mod tests {
                 "expected eye.z > target.z for aspect {bad_aspect:?}"
             );
         }
+    }
+
+    fn pack_test_glb(json_doc: &Value, bin: &[u8]) -> Vec<u8> {
+        let mut json_bytes = serde_json::to_vec(json_doc).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let mut padded_bin = bin.to_vec();
+        while !padded_bin.len().is_multiple_of(4) {
+            padded_bin.push(0);
+        }
+
+        let total_len = 12 + 8 + json_bytes.len() + 8 + padded_bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(padded_bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&padded_bin);
+        glb
+    }
+
+    fn build_arm_chain_vrm_glb(version: VrmVersion) -> Vec<u8> {
+        let mut bin = Vec::<u8>::new();
+        let positions: [[f32; 3]; 3] = [[-0.2, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 1.65, 0.0]];
+        let pos_offset = bin.len();
+        for p in positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let indices: [u16; 3] = [0, 1, 2];
+        let idx_offset = bin.len();
+        for i in indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let q_l_upper = Quat::from_euler(glam::EulerRot::YXZ, 0.95, -0.80, 1.45).to_array();
+        let q_l_lower = Quat::from_euler(glam::EulerRot::XYZ, 0.70, 0.50, -0.90).to_array();
+        let q_r_upper = Quat::from_euler(glam::EulerRot::ZXY, -1.35, 0.85, -1.10).to_array();
+        let q_r_lower = Quat::from_euler(glam::EulerRot::XYZ, -0.60, 0.80, 1.00).to_array();
+
+        let sign = if version == VrmVersion::Vrm0 {
+            -1.0
+        } else {
+            1.0
+        };
+
+        let vrm_ext = match version {
+            VrmVersion::Vrm0 => serde_json::json!({
+                "VRM": {
+                    "meta": { "title": "ArmChainVrm0" },
+                    "humanoid": {
+                        "humanBones": [
+                            { "bone": "hips", "node": 0 },
+                            { "bone": "spine", "node": 1 },
+                            { "bone": "chest", "node": 2 },
+                            { "bone": "head", "node": 3 },
+                            { "bone": "leftShoulder", "node": 4 },
+                            { "bone": "leftUpperArm", "node": 5 },
+                            { "bone": "leftLowerArm", "node": 6 },
+                            { "bone": "leftHand", "node": 7 },
+                            { "bone": "rightShoulder", "node": 8 },
+                            { "bone": "rightUpperArm", "node": 9 },
+                            { "bone": "rightLowerArm", "node": 10 },
+                            { "bone": "rightHand", "node": 11 }
+                        ]
+                    }
+                }
+            }),
+            VrmVersion::Vrm1 => serde_json::json!({
+                "VRMC_vrm": {
+                    "specVersion": "1.0",
+                    "meta": { "name": "ArmChainVrm1" },
+                    "humanoid": {
+                        "humanBones": {
+                            "hips": { "node": 0 },
+                            "spine": { "node": 1 },
+                            "chest": { "node": 2 },
+                            "head": { "node": 3 },
+                            "leftShoulder": { "node": 4 },
+                            "leftUpperArm": { "node": 5 },
+                            "leftLowerArm": { "node": 6 },
+                            "leftHand": { "node": 7 },
+                            "rightShoulder": { "node": 8 },
+                            "rightUpperArm": { "node": 9 },
+                            "rightLowerArm": { "node": 10 },
+                            "rightHand": { "node": 11 }
+                        }
+                    }
+                }
+            }),
+        };
+
+        let json_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": if version == VrmVersion::Vrm0 { vec!["VRM"] } else { vec!["VRMC_vrm"] },
+            "extensions": vrm_ext,
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 12] }],
+            "nodes": [
+                { "translation": [0.0, 0.85, 0.0], "children": [1] },
+                { "translation": [0.0, 0.15, 0.0], "children": [2] },
+                { "translation": [0.0, 0.25, 0.0], "children": [3, 4, 8] },
+                { "translation": [0.0, 0.25, 0.0] },
+                { "translation": [0.05 * sign, 0.0, 0.0], "children": [5] },
+                { "translation": [0.12 * sign, 0.0, 0.0], "rotation": q_l_upper, "children": [6] },
+                { "translation": [0.20, -0.18, 0.05], "rotation": q_l_lower, "children": [7] },
+                { "translation": [0.18, -0.14, 0.08] },
+                { "translation": [-0.05 * sign, 0.0, 0.0], "children": [9] },
+                { "translation": [-0.12 * sign, 0.0, 0.0], "rotation": q_r_upper, "children": [10] },
+                { "translation": [-0.20, -0.16, -0.06], "rotation": q_r_lower, "children": [11] },
+                { "translation": [-0.16, -0.15, -0.05] },
+                { "mesh": 0 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_offset, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.2, 0.0, 0.0], "max": [0.2, 1.65, 0.0] },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1
+                }]
+            }]
+        });
+
+        pack_test_glb(&json_doc, &bin)
+    }
+
+    #[test]
+    fn non_identity_and_apose_arm_chains_stand_naturally_for_both_vrm_versions() {
+        for version in [VrmVersion::Vrm0, VrmVersion::Vrm1] {
+            let model = VrmModel::load_from_bytes(&build_arm_chain_vrm_glb(version))
+                .expect("arm-chain VRM should load");
+            let mut rig = VrmRigState::new(&model);
+            let world = rig.evaluate_pose_worlds(&model, &AvatarPose::default(), 1.0 / 60.0);
+
+            let lua = model.humanoid[&HumanoidBone::LeftUpperArm];
+            let lla = model.humanoid[&HumanoidBone::LeftLowerArm];
+            let lh = model.humanoid[&HumanoidBone::LeftHand];
+            let rua = model.humanoid[&HumanoidBone::RightUpperArm];
+            let rla = model.humanoid[&HumanoidBone::RightLowerArm];
+            let rh = model.humanoid[&HumanoidBone::RightHand];
+
+            let l_upper = (world[lla].w_axis.truncate() - world[lua].w_axis.truncate()).normalize();
+            let r_upper = (world[rla].w_axis.truncate() - world[rua].w_axis.truncate()).normalize();
+            assert!(
+                l_upper.y < -0.85 && l_upper.x > 0.05,
+                "{version:?} left upper arm should point down and +X, got {l_upper:?}"
+            );
+            assert!(
+                r_upper.y < -0.85 && r_upper.x < -0.05,
+                "{version:?} right upper arm should point down and -X, got {r_upper:?}"
+            );
+
+            let l_lower = (world[lh].w_axis.truncate() - world[lla].w_axis.truncate()).normalize();
+            let r_lower = (world[rh].w_axis.truncate() - world[rla].w_axis.truncate()).normalize();
+            assert!(
+                l_lower.y < -0.80 && l_lower.z > 0.05,
+                "{version:?} left lower arm should point down with forward bend, got {l_lower:?}"
+            );
+            assert!(
+                r_lower.y < -0.80 && r_lower.z > 0.05,
+                "{version:?} right lower arm should point down with forward bend, got {r_lower:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn anatomical_wave_raises_arm_and_oscillates_symmetrically() {
+        for version in [VrmVersion::Vrm0, VrmVersion::Vrm1] {
+            let model = VrmModel::load_from_bytes(&build_arm_chain_vrm_glb(version))
+                .expect("arm-chain VRM should load");
+            let mut rig = VrmRigState::new(&model);
+
+            let rua = model.humanoid[&HumanoidBone::RightUpperArm];
+            let rla = model.humanoid[&HumanoidBone::RightLowerArm];
+            let rh = model.humanoid[&HumanoidBone::RightHand];
+
+            let eval_phase = |rig: &mut VrmRigState, phase: f32| -> (Vec3, Vec3) {
+                let pose = AvatarPose {
+                    gesture_wave: 1.0,
+                    gesture_wave_phase: phase,
+                    ..Default::default()
+                };
+                let world = rig.evaluate_pose_worlds(&model, &pose, 1.0 / 60.0);
+                let upper =
+                    (world[rla].w_axis.truncate() - world[rua].w_axis.truncate()).normalize();
+                let lower =
+                    (world[rh].w_axis.truncate() - world[rla].w_axis.truncate()).normalize();
+                (upper, lower)
+            };
+
+            let (upper_0, lower_0) = eval_phase(&mut rig, 0.0);
+            let (upper_pos, lower_pos) = eval_phase(&mut rig, PI * 0.5);
+            let (upper_neg, lower_neg) = eval_phase(&mut rig, PI * 1.5);
+
+            for (label, upper, lower) in [
+                ("0", upper_0, lower_0),
+                ("pi/2", upper_pos, lower_pos),
+                ("3pi/2", upper_neg, lower_neg),
+            ] {
+                assert!(
+                    upper.y > 0.20 && upper.x < -0.40 && upper.z > 0.10,
+                    "{version:?} phase {label}: right upper arm should be raised, got {upper:?}"
+                );
+                assert!(
+                    lower.y > 0.75,
+                    "{version:?} phase {label}: right lower arm should point upward, got {lower:?}"
+                );
+            }
+
+            let offset_pos = lower_pos.x - lower_0.x;
+            let offset_neg = lower_neg.x - lower_0.x;
+            assert!(
+                (lower_pos.x - lower_neg.x).abs() > 0.25 && offset_pos * offset_neg < 0.0,
+                "{version:?} waving forearm should oscillate symmetrically around center: x0={}, x_pos={}, x_neg={}",
+                lower_0.x,
+                lower_pos.x,
+                lower_neg.x
+            );
+        }
+    }
+
+    fn build_floor_outlier_vrm_glb() -> Vec<u8> {
+        let mut bin = Vec::<u8>::new();
+        // Mesh 0: body spanning y in [0.0, 1.65] plus a floor-outlier vertex at y = -1.2
+        let mesh0_positions: [[f32; 3]; 4] = [
+            [-0.25, 0.0, -0.1],
+            [0.25, 0.0, 0.1],
+            [0.0, 1.65, 0.0],
+            [0.0, -1.2, 0.0],
+        ];
+        let pos0_offset = bin.len();
+        for p in mesh0_positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mesh0_indices: [u16; 6] = [0, 1, 2, 0, 1, 3];
+        let idx0_offset = bin.len();
+        for i in mesh0_indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        // Mesh 1: hidden transparent helper mesh at y = -2.0
+        let mesh1_positions: [[f32; 3]; 3] =
+            [[-0.4, -2.0, -0.4], [0.4, -2.0, 0.4], [0.0, -1.8, 0.0]];
+        let pos1_offset = bin.len();
+        for p in mesh1_positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mesh1_indices: [u16; 3] = [0, 1, 2];
+        let idx1_offset = bin.len();
+        for i in mesh1_indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let json_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["VRMC_vrm"],
+            "extensions": {
+                "VRMC_vrm": {
+                    "specVersion": "1.0",
+                    "meta": { "name": "FloorOutlierVrm" },
+                    "humanoid": {
+                        "humanBones": {
+                            "hips": { "node": 0 },
+                            "head": { "node": 1 },
+                            "leftFoot": { "node": 2 },
+                            "rightFoot": { "node": 3 }
+                        }
+                    }
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 4, 5] }],
+            "nodes": [
+                { "translation": [0.0, 0.85, 0.0], "children": [1, 2, 3] },
+                { "translation": [0.0, 0.75, 0.0] },
+                { "translation": [-0.12, -0.85, 0.0] },
+                { "translation": [0.12, -0.85, 0.0] },
+                { "mesh": 0 },
+                { "mesh": 1 }
+            ],
+            "materials": [
+                {
+                    "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 1.0] }
+                },
+                {
+                    "alphaMode": "BLEND",
+                    "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 0.0] }
+                }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos0_offset, "byteLength": 48 },
+                { "buffer": 0, "byteOffset": idx0_offset, "byteLength": 12 },
+                { "buffer": 0, "byteOffset": pos1_offset, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": idx1_offset, "byteLength": 6 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [-0.25, -1.2, -0.1], "max": [0.25, 1.65, 0.1] },
+                { "bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.4, -2.0, -0.4], "max": [0.4, -1.8, 0.4] },
+                { "bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "meshes": [
+                {
+                    "primitives": [{
+                        "attributes": { "POSITION": 0 },
+                        "indices": 1,
+                        "material": 0
+                    }]
+                },
+                {
+                    "primitives": [{
+                        "attributes": { "POSITION": 2 },
+                        "indices": 3,
+                        "material": 1
+                    }]
+                }
+            ]
+        });
+
+        pack_test_glb(&json_doc, &bin)
+    }
+
+    #[test]
+    fn framing_filters_floor_outliers_and_transparent_meshes() {
+        let model = VrmModel::load_from_bytes(&build_floor_outlier_vrm_glb())
+            .expect("floor-outlier VRM should load");
+        assert!(
+            model.framing.bounds_min.y >= -0.05,
+            "expected floor outliers/transparent meshes to be filtered, got bounds_min.y = {}",
+            model.framing.bounds_min.y
+        );
+        assert!(
+            (0.70..=0.95).contains(&model.framing.target.y),
+            "expected framing target.y in 0.70..=0.95, got {}",
+            model.framing.target.y
+        );
     }
 }

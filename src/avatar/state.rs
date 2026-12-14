@@ -267,6 +267,7 @@ pub struct AvatarPose {
     pub breath: f32,
     pub body_sway: f32,
     pub gesture_wave: f32,
+    pub gesture_wave_phase: f32,
     pub gesture_shrug: f32,
     pub is_speaking: bool,
     pub is_listening: bool,
@@ -500,8 +501,14 @@ impl AvatarAnimator {
             .step(eye_target_y, 18.0, dt)
             .clamp(-1.0, 1.0);
 
-        let (gesture_yaw, gesture_pitch, gesture_roll, gesture_wave, gesture_shrug) =
-            self.step_gesture(dt);
+        let (
+            gesture_yaw,
+            gesture_pitch,
+            gesture_roll,
+            gesture_wave,
+            gesture_wave_phase,
+            gesture_shrug,
+        ) = self.step_gesture(dt);
 
         let target_yaw = eye_target_x * 0.28 + body_sway * 0.035 + gesture_yaw;
         let target_pitch = eye_target_y * 0.18 + (breath - 0.5) * 0.03 + gesture_pitch;
@@ -528,6 +535,7 @@ impl AvatarAnimator {
             breath,
             body_sway,
             gesture_wave,
+            gesture_wave_phase,
             gesture_shrug,
             is_speaking: self.is_speaking,
             is_listening: self.is_listening,
@@ -595,27 +603,35 @@ impl AvatarAnimator {
         (self.idle_eye_x, self.idle_eye_y)
     }
 
-    fn step_gesture(&mut self, dt: f32) -> (f32, f32, f32, f32, f32) {
+    fn step_gesture(&mut self, dt: f32) -> (f32, f32, f32, f32, f32, f32) {
         if self.active_gesture == AvatarGesture::None {
-            return (0.0, 0.0, 0.0, 0.0, 0.0);
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         }
         let duration = self.active_gesture.duration_sec();
         self.gesture_elapsed += dt;
         if self.gesture_elapsed >= duration || duration <= 0.0 {
             self.active_gesture = AvatarGesture::None;
             self.gesture_elapsed = 0.0;
-            return (0.0, 0.0, 0.0, 0.0, 0.0);
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         }
 
         let p = (self.gesture_elapsed / duration).clamp(0.0, 1.0);
         let env = (p * PI).sin();
         match self.active_gesture {
-            AvatarGesture::None => (0.0, 0.0, 0.0, 0.0, 0.0),
-            AvatarGesture::Nod => (0.0, -0.22 * (p * 2.0 * PI).sin() * env, 0.0, 0.0, 0.0),
-            AvatarGesture::ShakeHead => (0.26 * (p * 2.5 * PI).sin() * env, 0.0, 0.0, 0.0, 0.0),
-            AvatarGesture::TiltHead => (0.0, 0.0, 0.22 * env, 0.0, 0.0),
-            AvatarGesture::Wave => (0.0, 0.0, 0.08 * env, env.clamp(0.0, 1.0), 0.0),
-            AvatarGesture::Shrug => (0.0, 0.06 * env, -0.10 * env, 0.0, env.clamp(0.0, 1.0)),
+            AvatarGesture::None => (0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+            AvatarGesture::Nod => (0.0, -0.22 * (p * 2.0 * PI).sin() * env, 0.0, 0.0, 0.0, 0.0),
+            AvatarGesture::ShakeHead => {
+                (0.26 * (p * 2.5 * PI).sin() * env, 0.0, 0.0, 0.0, 0.0, 0.0)
+            }
+            AvatarGesture::TiltHead => (0.0, 0.0, 0.22 * env, 0.0, 0.0, 0.0),
+            AvatarGesture::Wave => {
+                let rise = smoothstep(0.0, 0.22, p);
+                let fall = 1.0 - smoothstep(0.75, 1.0, p);
+                let wave_env = (rise * fall).clamp(0.0, 1.0);
+                let wave_phase = p * 4.0 * PI;
+                (0.0, 0.0, 0.06 * wave_env, wave_env, wave_phase, 0.0)
+            }
+            AvatarGesture::Shrug => (0.0, 0.06 * env, -0.10 * env, 0.0, 0.0, env.clamp(0.0, 1.0)),
         }
     }
 
@@ -674,6 +690,12 @@ impl AvatarAnimator {
 }
 
 #[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
 fn sanitize_unit(v: f32) -> f32 {
     if v.is_finite() {
         v.clamp(0.0, 1.0)
@@ -716,6 +738,7 @@ mod tests {
         assert!(pose.breath.is_finite() && (0.0..=1.0).contains(&pose.breath));
         assert!(pose.body_sway.is_finite() && (-1.0..=1.0).contains(&pose.body_sway));
         assert!(pose.gesture_wave.is_finite() && (0.0..=1.0).contains(&pose.gesture_wave));
+        assert!(pose.gesture_wave_phase.is_finite() && pose.gesture_wave_phase >= 0.0);
         assert!(pose.gesture_shrug.is_finite() && (0.0..=1.0).contains(&pose.gesture_shrug));
         for emotion in AvatarEmotion::ALL {
             let w = pose.emotion_weights.get(emotion);
@@ -906,6 +929,47 @@ mod tests {
         }
         assert!(peak_wave > 0.8, "expected wave to peak, got {peak_wave}");
         assert_eq!(anim.pose().gesture_wave, 0.0);
+        assert_eq!(anim.pose().gesture_wave_phase, 0.0);
+    }
+
+    #[test]
+    fn wave_phase_is_monotonic_during_wave_and_resets_at_end() {
+        let mut anim = AvatarAnimator::with_seed(17);
+        let dt = 1.0 / 60.0;
+
+        anim.apply_command(AvatarStateCommand {
+            emotion: AvatarEmotion::Neutral,
+            intensity: 0.5,
+            gesture: AvatarGesture::Wave,
+            duration_sec: 1.0,
+        });
+
+        let mut prev_phase = 0.0f32;
+        let mut max_phase = 0.0f32;
+        let mut saw_active_wave = false;
+
+        for _ in 0..80 {
+            let pose = anim.step(dt);
+            assert_pose_finite_and_bounded(&pose);
+            if pose.gesture_wave > 0.0 {
+                saw_active_wave = true;
+                assert!(
+                    pose.gesture_wave_phase > prev_phase,
+                    "expected wave phase to increase monotonically, prev={prev_phase}, cur={}",
+                    pose.gesture_wave_phase
+                );
+                prev_phase = pose.gesture_wave_phase;
+                max_phase = max_phase.max(pose.gesture_wave_phase);
+            }
+        }
+
+        assert!(saw_active_wave, "expected active wave frames");
+        assert!(
+            max_phase >= 2.0 * PI,
+            "expected wave phase to reach >= 2*PI, got {max_phase}"
+        );
+        assert_eq!(anim.pose().gesture_wave, 0.0);
+        assert_eq!(anim.pose().gesture_wave_phase, 0.0);
     }
 
     #[test]

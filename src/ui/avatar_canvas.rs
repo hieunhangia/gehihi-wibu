@@ -1,5 +1,3 @@
-use std::f32::consts::PI;
-
 use iced::mouse;
 use iced::widget::canvas::{self, Action, Frame, Geometry, Program};
 use iced::{Event, Point, Rectangle, Renderer, Size, Theme, Vector};
@@ -266,7 +264,7 @@ fn draw_custom_pack(frame: &mut Frame, bounds: Size, pack: &LoadedAvatarPack2D, 
                 }
                 Layer2DRole::HandWave => {
                     frame.translate(Vector::new(0.0, (1.0 - pose.gesture_wave) * 30.0 * scale));
-                    frame.rotate((pose.gesture_wave * 4.0 * PI).sin() * 0.35);
+                    frame.rotate(pose.gesture_wave_phase.sin() * 0.35 * pose.gesture_wave);
                 }
             }
 
