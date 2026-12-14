@@ -336,6 +336,7 @@ fn build_runtime_stream(
                             RuntimeStep::Continue
                         }
                     }
+                    Some(AudioEvent::OutputLipSync(_)) => RuntimeStep::Continue,
                     Some(AudioEvent::PlaybackStateChanged(playing)) => {
                         send_ui(
                             &mut output,

@@ -1,6 +1,7 @@
 //! Core library for `gehihi-talking-desktop`.
 
 pub mod audio;
+pub mod avatar;
 pub mod config;
 pub mod gemini;
 pub mod screen;

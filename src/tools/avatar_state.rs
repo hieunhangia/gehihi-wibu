@@ -1,0 +1,313 @@
+use serde_json::{Value, json};
+use tokio::sync::broadcast;
+
+use crate::avatar::state::{
+    AvatarEmotion, AvatarGesture, AvatarStateCommand, DEFAULT_EMOTION_DURATION_SEC,
+    DEFAULT_EMOTION_INTENSITY, MAX_EMOTION_DURATION_SEC, MIN_EMOTION_DURATION_SEC,
+};
+use crate::gemini::protocol::{
+    FunctionBehavior, FunctionDeclaration, FunctionResponseScheduling,
+};
+use crate::tools::{BoxFuture, Tool, ToolOutcome};
+
+pub const SET_AVATAR_STATE_TOOL_NAME: &str = "set_avatar_state";
+
+pub const AVATAR_STATE_SYSTEM_INSTRUCTION: &str = "\
+Em có một avatar 2D/3D sống động hiển thị trực tiếp trên màn hình máy tính của senpai. \
+Hãy gọi công cụ set_avatar_state một cách tự nhiên khi cảm xúc, tâm trạng hoặc trạng thái hoạt động của em thực sự thay đổi \
+(ví dụ: happy, excited, thinking, focused, playful, surprised, concerned, confused, sad, neutral) \
+hoặc khi một cử chỉ ngắn (nod, shake_head, tilt_head, wave, shrug) phù hợp với câu nói. \
+Không gọi dồn dập ở mọi câu ngắn; hãy chọn mức intensity tự nhiên (0.3-0.6 cho trò chuyện thường ngày, 0.7-1.0 khi phản ứng mạnh). \
+Tuyệt đối không đọc tên công cụ, tên cảm xúc tiếng Anh, hay nói thành lời rằng em đang đổi biểu cảm.";
+
+/// Parses and validates JSON arguments for `set_avatar_state`.
+pub fn parse_avatar_state_args(args: &Value) -> Result<AvatarStateCommand, String> {
+    let Some(obj) = args.as_object() else {
+        return Err("Invalid arguments: expected a JSON object.".to_string());
+    };
+
+    let Some(emotion_raw) = obj.get("emotion").and_then(Value::as_str) else {
+        return Err("Missing or invalid 'emotion' argument: expected a string.".to_string());
+    };
+    let Some(emotion) = AvatarEmotion::from_str_loose(emotion_raw) else {
+        return Err(format!(
+            "Unknown 'emotion' value '{emotion_raw}'. Expected one of: neutral, happy, excited, thinking, confused, surprised, concerned, sad, playful, focused."
+        ));
+    };
+
+    let intensity = match obj.get("intensity") {
+        None | Some(Value::Null) => DEFAULT_EMOTION_INTENSITY,
+        Some(v) => {
+            let Some(num) = v.as_f64() else {
+                return Err("Invalid 'intensity' argument: expected a finite number.".to_string());
+            };
+            if !num.is_finite() {
+                return Err("Invalid 'intensity' argument: expected a finite number.".to_string());
+            }
+            (num as f32).clamp(0.0, 1.0)
+        }
+    };
+
+    let gesture = match obj.get("gesture") {
+        None | Some(Value::Null) => AvatarGesture::None,
+        Some(v) => {
+            let Some(gesture_raw) = v.as_str() else {
+                return Err("Invalid 'gesture' argument: expected a string.".to_string());
+            };
+            let Some(parsed) = AvatarGesture::from_str_loose(gesture_raw) else {
+                return Err(format!(
+                    "Unknown 'gesture' value '{gesture_raw}'. Expected one of: none, nod, shake_head, tilt_head, wave, shrug."
+                ));
+            };
+            parsed
+        }
+    };
+
+    let duration_sec = match obj.get("duration_sec") {
+        None | Some(Value::Null) => DEFAULT_EMOTION_DURATION_SEC,
+        Some(v) => {
+            let Some(num) = v.as_f64() else {
+                return Err(
+                    "Invalid 'duration_sec' argument: expected a finite number.".to_string()
+                );
+            };
+            if !num.is_finite() {
+                return Err(
+                    "Invalid 'duration_sec' argument: expected a finite number.".to_string()
+                );
+            }
+            (num as f32).clamp(MIN_EMOTION_DURATION_SEC, MAX_EMOTION_DURATION_SEC)
+        }
+    };
+
+    Ok(AvatarStateCommand {
+        emotion,
+        intensity,
+        gesture,
+        duration_sec,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub struct SetAvatarStateTool {
+    tx: broadcast::Sender<AvatarStateCommand>,
+}
+
+impl SetAvatarStateTool {
+    /// Creates a `SetAvatarStateTool` publishing commands to an existing broadcast sender.
+    pub fn new(tx: broadcast::Sender<AvatarStateCommand>) -> Self {
+        Self { tx }
+    }
+
+    /// Creates a `SetAvatarStateTool` along with an initial broadcast receiver.
+    pub fn with_channel(capacity: usize) -> (Self, broadcast::Receiver<AvatarStateCommand>) {
+        let (tx, rx) = broadcast::channel(capacity.max(1));
+        (Self { tx }, rx)
+    }
+
+    /// Subscribes a new receiver to avatar state commands emitted by this tool.
+    pub fn subscribe(&self) -> broadcast::Receiver<AvatarStateCommand> {
+        self.tx.subscribe()
+    }
+}
+
+impl Tool for SetAvatarStateTool {
+    fn name(&self) -> &'static str {
+        SET_AVATAR_STATE_TOOL_NAME
+    }
+
+    fn declaration(&self) -> FunctionDeclaration {
+        let emotion_values: Vec<&'static str> =
+            AvatarEmotion::ALL.iter().map(|e| e.as_str()).collect();
+        let gesture_values: Vec<&'static str> =
+            AvatarGesture::ALL.iter().map(|g| g.as_str()).collect();
+
+        FunctionDeclaration {
+            name: SET_AVATAR_STATE_TOOL_NAME.to_string(),
+            description: "Update the companion avatar's facial expression and optional one-shot gesture silently without interrupting speech.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "emotion": {
+                        "type": "string",
+                        "enum": emotion_values,
+                        "description": "Target facial emotion."
+                    },
+                    "intensity": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0,
+                        "description": "Expression intensity in [0.0, 1.0] (default 0.6)."
+                    },
+                    "gesture": {
+                        "type": "string",
+                        "enum": gesture_values,
+                        "description": "Optional one-shot body/head gesture (default 'none')."
+                    },
+                    "duration_sec": {
+                        "type": "number",
+                        "minimum": 1.0,
+                        "maximum": 15.0,
+                        "description": "Hold duration in seconds in [1.0, 15.0] before relaxing toward neutral (default 5.0)."
+                    }
+                },
+                "required": ["emotion"]
+            }),
+            behavior: Some(FunctionBehavior::NonBlocking),
+        }
+    }
+
+    fn system_instruction(&self) -> Option<&str> {
+        Some(AVATAR_STATE_SYSTEM_INSTRUCTION)
+    }
+
+    fn busy_status_text(&self) -> &str {
+        ""
+    }
+
+    fn non_blocking_scheduling(&self) -> FunctionResponseScheduling {
+        FunctionResponseScheduling::Silent
+    }
+
+    fn execute<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+        Box::pin(async move {
+            let cmd = match parse_avatar_state_args(args) {
+                Ok(cmd) => cmd,
+                Err(msg) => return ToolOutcome::err(msg),
+            };
+
+            let _ = self.tx.send(cmd);
+            ToolOutcome::ok(json!({
+                "ok": true,
+                "emotion": cmd.emotion.as_str(),
+                "intensity": cmd.intensity,
+                "gesture": cmd.gesture.as_str(),
+                "duration_sec": cmd.duration_sec,
+            }))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declaration_and_scheduling_match_spec() {
+        let (tool, _rx) = SetAvatarStateTool::with_channel(8);
+        assert_eq!(tool.name(), SET_AVATAR_STATE_TOOL_NAME);
+
+        let decl = tool.declaration();
+        assert_eq!(decl.name, SET_AVATAR_STATE_TOOL_NAME);
+        assert_eq!(decl.behavior, Some(FunctionBehavior::NonBlocking));
+        assert_eq!(
+            tool.non_blocking_scheduling(),
+            FunctionResponseScheduling::Silent
+        );
+        assert_eq!(tool.busy_status_text(), "");
+        assert!(tool.system_instruction().is_some());
+
+        let props = decl.parameters["properties"].as_object().unwrap();
+        assert_eq!(props["emotion"]["enum"].as_array().unwrap().len(), 10);
+        assert_eq!(props["gesture"]["enum"].as_array().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn valid_call_broadcasts_command_and_returns_ok() {
+        let (tool, mut rx) = SetAvatarStateTool::with_channel(4);
+        let outcome = tool
+            .execute(&json!({
+                "emotion": "Happy",
+                "intensity": 0.85,
+                "gesture": "wave",
+                "duration_sec": 7.5
+            }))
+            .await;
+
+        assert!(!outcome.failed);
+        assert_eq!(outcome.response["ok"], true);
+        assert_eq!(outcome.response["emotion"], "happy");
+        assert_eq!(outcome.response["gesture"], "wave");
+        assert!((outcome.response["intensity"].as_f64().unwrap() - 0.85).abs() < 1e-6);
+        assert!((outcome.response["duration_sec"].as_f64().unwrap() - 7.5).abs() < 1e-6);
+
+        let cmd = rx.try_recv().unwrap();
+        assert_eq!(cmd.emotion, AvatarEmotion::Happy);
+        assert!((cmd.intensity - 0.85).abs() < 1e-6);
+        assert_eq!(cmd.gesture, AvatarGesture::Wave);
+        assert!((cmd.duration_sec - 7.5).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn defaults_and_clamping_work_as_specified() {
+        let (tool, mut rx) = SetAvatarStateTool::with_channel(4);
+
+        let outcome_defaults = tool.execute(&json!({ "emotion": "thinking" })).await;
+        assert!(!outcome_defaults.failed);
+        let cmd_defaults = rx.try_recv().unwrap();
+        assert_eq!(cmd_defaults.emotion, AvatarEmotion::Thinking);
+        assert_eq!(cmd_defaults.intensity, DEFAULT_EMOTION_INTENSITY);
+        assert_eq!(cmd_defaults.gesture, AvatarGesture::None);
+        assert_eq!(cmd_defaults.duration_sec, DEFAULT_EMOTION_DURATION_SEC);
+
+        let outcome_clamped = tool
+            .execute(&json!({
+                "emotion": "excited",
+                "intensity": 5.0,
+                "duration_sec": 0.1
+            }))
+            .await;
+        assert!(!outcome_clamped.failed);
+        let cmd_clamped = rx.try_recv().unwrap();
+        assert_eq!(cmd_clamped.intensity, 1.0);
+        assert_eq!(cmd_clamped.duration_sec, MIN_EMOTION_DURATION_SEC);
+
+        let outcome_clamped_high = tool
+            .execute(&json!({
+                "emotion": "sad",
+                "intensity": -2.0,
+                "duration_sec": 99.0
+            }))
+            .await;
+        assert!(!outcome_clamped_high.failed);
+        let cmd_clamped_high = rx.try_recv().unwrap();
+        assert_eq!(cmd_clamped_high.intensity, 0.0);
+        assert_eq!(cmd_clamped_high.duration_sec, MAX_EMOTION_DURATION_SEC);
+    }
+
+    #[tokio::test]
+    async fn invalid_arguments_fail_cleanly() {
+        let (tool, mut rx) = SetAvatarStateTool::with_channel(4);
+
+        let invalid_cases = vec![
+            json!("happy"),
+            json!({}),
+            json!({ "emotion": true }),
+            json!({ "emotion": "angry" }),
+            json!({ "emotion": "happy", "gesture": "flip" }),
+            json!({ "emotion": "happy", "gesture": 123 }),
+            json!({ "emotion": "happy", "intensity": "high" }),
+            json!({ "emotion": "happy", "duration_sec": "5" }),
+        ];
+
+        for args in invalid_cases {
+            let outcome = tool.execute(&args).await;
+            assert!(outcome.failed, "expected failure for {args}");
+            assert!(outcome.response.get("error").is_some());
+        }
+
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn execute_succeeds_with_zero_subscribers() {
+        let (tool, rx) = SetAvatarStateTool::with_channel(4);
+        drop(rx);
+
+        let outcome = tool
+            .execute(&json!({ "emotion": "playful", "gesture": "nod" }))
+            .await;
+        assert!(!outcome.failed);
+        assert_eq!(outcome.response["ok"], true);
+    }
+}

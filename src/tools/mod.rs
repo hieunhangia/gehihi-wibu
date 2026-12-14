@@ -1,3 +1,4 @@
+pub mod avatar_state;
 pub mod type_text;
 pub mod web_search;
 
