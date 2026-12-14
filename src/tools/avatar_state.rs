@@ -169,6 +169,10 @@ impl Tool for SetAvatarStateTool {
         FunctionResponseScheduling::Silent
     }
 
+    fn reports_busy_activity(&self) -> bool {
+        false
+    }
+
     fn execute<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
         Box::pin(async move {
             let cmd = match parse_avatar_state_args(args) {
@@ -205,6 +209,7 @@ mod tests {
             FunctionResponseScheduling::Silent
         );
         assert_eq!(tool.busy_status_text(), "");
+        assert!(!tool.reports_busy_activity());
         assert!(tool.system_instruction().is_some());
 
         let props = decl.parameters["properties"].as_object().unwrap();

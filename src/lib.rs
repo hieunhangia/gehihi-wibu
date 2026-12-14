@@ -3,6 +3,7 @@
 pub mod audio;
 pub mod avatar;
 pub mod config;
+pub mod cursor;
 pub mod gemini;
 pub mod screen;
 pub mod session;

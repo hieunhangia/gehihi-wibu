@@ -202,6 +202,9 @@ impl DesktopApp {
                     }
                     self.notice = Some(notice);
                 }
+                UiRuntimeEvent::OutputLipSync { .. }
+                | UiRuntimeEvent::AvatarCommand { .. }
+                | UiRuntimeEvent::CursorSample(_) => {}
                 UiRuntimeEvent::Stopped { run_id } => {
                     if run_id != self.current_run_id {
                         return Task::none();

@@ -6,11 +6,13 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use futures_util::{SinkExt, Stream};
 use iced::futures::channel::mpsc as futures_mpsc;
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::audio::engine::{AudioEngineConfig, AudioEvent, VoiceAudioEngine};
+use crate::avatar::{AvatarStateCommand, LipSyncSample};
 use crate::config::AppConfig;
+use crate::cursor::{GlobalCursorSample, GlobalCursorTracker};
 use crate::screen::frame::create_screen_off_sentinel_jpeg;
 use crate::screen::{ScreenCaptureConfig, ScreenCaptureEngine, ScreenEvent};
 use crate::session::runner::{SessionEvent, SessionHandle, StartSessionOptions, spawn_session};
@@ -82,6 +84,15 @@ pub enum UiRuntimeEvent {
         run_id: u64,
         level: f32,
     },
+    OutputLipSync {
+        run_id: u64,
+        sample: LipSyncSample,
+    },
+    AvatarCommand {
+        run_id: u64,
+        command: AvatarStateCommand,
+    },
+    CursorSample(GlobalCursorSample),
     ScreenStateChanged {
         run_id: u64,
         active: bool,
@@ -176,6 +187,27 @@ impl PartialEq for UiRuntimeEvent {
                 },
             ) => r1 == r2 && l1 == l2,
             (
+                Self::OutputLipSync {
+                    run_id: r1,
+                    sample: s1,
+                },
+                Self::OutputLipSync {
+                    run_id: r2,
+                    sample: s2,
+                },
+            ) => r1 == r2 && s1 == s2,
+            (
+                Self::AvatarCommand {
+                    run_id: r1,
+                    command: c1,
+                },
+                Self::AvatarCommand {
+                    run_id: r2,
+                    command: c2,
+                },
+            ) => r1 == r2 && c1 == c2,
+            (Self::CursorSample(a), Self::CursorSample(b)) => a == b,
+            (
                 Self::ScreenStateChanged {
                     run_id: r1,
                     active: a1,
@@ -258,6 +290,9 @@ fn build_runtime_stream(
             return;
         }
 
+        let cursor_tracker = GlobalCursorTracker::start();
+        let mut cursor_rx = cursor_tracker.subscribe();
+
         let mut active: Option<ActiveRuntime> = None;
         let mut pending_start: Option<(u64, bool)> = None;
 
@@ -266,7 +301,21 @@ fn build_runtime_stream(
                 if let Some(prev) = active.take() {
                     teardown_active(prev).await;
                 }
-                match start_runtime(&runtime_cfg, &mut cmd_rx, &mut output, run_id, mic_muted).await {
+                let external_cursor_sink = if !cursor_tracker.has_native_global_poller() {
+                    Some(cursor_tracker.external_sender())
+                } else {
+                    None
+                };
+                match start_runtime(
+                    &runtime_cfg,
+                    &mut cmd_rx,
+                    &mut output,
+                    run_id,
+                    mic_muted,
+                    external_cursor_sink,
+                )
+                .await
+                {
                     StartOutcome::Started(rt) => active = Some(*rt),
                     StartOutcome::Restart(next_id, next_muted) => {
                         pending_start = Some((next_id, next_muted));
@@ -278,15 +327,27 @@ fn build_runtime_stream(
             }
 
             let Some(rt) = active.as_mut() else {
-                match cmd_rx.recv().await {
-                    None => break,
-                    Some(ControllerCommand::Start { run_id, mic_muted }) => {
-                        pending_start = Some((run_id, mic_muted));
+                tokio::select! {
+                    cmd = cmd_rx.recv() => match cmd {
+                        None => break,
+                        Some(ControllerCommand::Start { run_id, mic_muted }) => {
+                            pending_start = Some((run_id, mic_muted));
+                        }
+                        Some(ControllerCommand::Stop { run_id }) => {
+                            let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
+                        }
+                        Some(ControllerCommand::SetMicMuted(_)) => {}
+                    },
+                    changed = cursor_rx.changed() => {
+                        if changed.is_ok() {
+                            let sample_opt = *cursor_rx.borrow_and_update();
+                            if let Some(sample) = sample_opt
+                                && output.send(UiRuntimeEvent::CursorSample(sample)).await.is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
-                    Some(ControllerCommand::Stop { run_id }) => {
-                        let _ = output.send(UiRuntimeEvent::Stopped { run_id }).await;
-                    }
-                    Some(ControllerCommand::SetMicMuted(_)) => {}
                 }
                 continue;
             };
@@ -336,7 +397,16 @@ fn build_runtime_stream(
                             RuntimeStep::Continue
                         }
                     }
-                    Some(AudioEvent::OutputLipSync(_)) => RuntimeStep::Continue,
+                    Some(AudioEvent::OutputLipSync(sample)) => {
+                        send_ui(
+                            &mut output,
+                            UiRuntimeEvent::OutputLipSync {
+                                run_id: rt.run_id,
+                                sample,
+                            },
+                        )
+                        .await
+                    }
                     Some(AudioEvent::PlaybackStateChanged(playing)) => {
                         send_ui(
                             &mut output,
@@ -544,6 +614,38 @@ fn build_runtime_stream(
                     }
                     Some(SessionEvent::Stopped) | None => RuntimeStep::StopCurrent,
                     Some(SessionEvent::InputTranscript { .. }) => RuntimeStep::Continue,
+                },
+                avatar_cmd = recv_broadcast_opt(&mut rt.avatar_state_rx) => match avatar_cmd {
+                    Ok(command) => {
+                        send_ui(
+                            &mut output,
+                            UiRuntimeEvent::AvatarCommand {
+                                run_id: rt.run_id,
+                                command,
+                            },
+                        )
+                        .await
+                    }
+                    Err(broadcast::error::RecvError::Lagged(lagged)) => {
+                        tracing::debug!(lagged, "avatar_state broadcast receiver lagged");
+                        RuntimeStep::Continue
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        rt.avatar_state_rx = None;
+                        RuntimeStep::Continue
+                    }
+                },
+                changed = cursor_rx.changed() => {
+                    if changed.is_ok() {
+                        let sample_opt = *cursor_rx.borrow_and_update();
+                        if let Some(sample) = sample_opt {
+                            send_ui(&mut output, UiRuntimeEvent::CursorSample(sample)).await
+                        } else {
+                            RuntimeStep::Continue
+                        }
+                    } else {
+                        RuntimeStep::Continue
+                    }
                 }
             };
 
@@ -571,6 +673,15 @@ fn build_runtime_stream(
 }
 
 async fn recv_opt<T>(rx: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match rx {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_broadcast_opt<T: Clone>(
+    rx: &mut Option<broadcast::Receiver<T>>,
+) -> Result<T, broadcast::error::RecvError> {
     match rx {
         Some(receiver) => receiver.recv().await,
         None => std::future::pending().await,
@@ -613,6 +724,7 @@ struct ActiveRuntime {
     audio_rx: Option<mpsc::Receiver<AudioEvent>>,
     screen: Option<ScreenCaptureEngine>,
     screen_rx: Option<mpsc::Receiver<ScreenEvent>>,
+    avatar_state_rx: Option<broadcast::Receiver<AvatarStateCommand>>,
     last_level: f32,
     last_level_at: Option<Instant>,
     screen_off_sentinel: Option<Bytes>,
@@ -624,6 +736,7 @@ async fn start_runtime(
     output: &mut futures_mpsc::Sender<UiRuntimeEvent>,
     run_id: u64,
     mut mic_muted: bool,
+    external_cursor_sink: Option<watch::Sender<Option<GlobalCursorSample>>>,
 ) -> StartOutcome {
     tracing::debug!(run_id, "start_runtime: start");
     let Some(app_cfg) = runtime_cfg.app_config.as_ref() else {
@@ -717,12 +830,12 @@ async fn start_runtime(
 
     let (screen_cancel_tx, screen_cancel_rx) = tokio::sync::watch::channel(false);
     let (screen_tx, screen_rx) = mpsc::channel::<ScreenEvent>(MEDIA_CHANNEL_CAPACITY);
+    let screen_cfg = ScreenCaptureConfig {
+        cursor_sink: external_cursor_sink,
+        ..Default::default()
+    };
     let mut screen_join = tokio::task::spawn_blocking(move || {
-        ScreenCaptureEngine::start_cancellable(
-            ScreenCaptureConfig::default(),
-            screen_tx,
-            Some(screen_cancel_rx),
-        )
+        ScreenCaptureEngine::start_cancellable(screen_cfg, screen_tx, Some(screen_cancel_rx))
     });
 
     let screen_result = loop {
@@ -829,6 +942,7 @@ async fn start_runtime(
         audio_rx: Some(audio_rx),
         screen,
         screen_rx: screen_rx_opt,
+        avatar_state_rx: runtime_cfg.tools.subscribe_avatar_state(),
         last_level: 0.0,
         last_level_at: None,
         screen_off_sentinel: None,

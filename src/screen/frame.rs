@@ -260,6 +260,83 @@ impl FrameDeduplicator {
     }
 }
 
+/// Draws a high-contrast cursor marker centered at `(cx, cy)` directly into `frame.data`.
+///
+/// Safely no-ops if `(cx, cy)` is out of bounds or `frame` dimensions/buffer are invalid.
+pub fn draw_cursor_marker(frame: &mut RawFrame, cx: i32, cy: i32) {
+    if frame.width == 0 || frame.height == 0 {
+        return;
+    }
+    let row_bytes = (frame.width as usize).saturating_mul(4);
+    if frame.stride < row_bytes {
+        return;
+    }
+
+    const OUTER_R: i32 = 7;
+    const INNER_R: i32 = 5;
+
+    let w = frame.width as i32;
+    let h = frame.height as i32;
+    if cx.saturating_add(OUTER_R) < 0
+        || cx.saturating_sub(OUTER_R) >= w
+        || cy.saturating_add(OUTER_R) < 0
+        || cy.saturating_sub(OUTER_R) >= h
+    {
+        return;
+    }
+
+    let swap_rb = matches!(frame.format, PixelFormat::Bgra | PixelFormat::Bgrx);
+    for dy in -OUTER_R..=OUTER_R {
+        let py = cy + dy;
+        if py < 0 || py >= h {
+            continue;
+        }
+        let Some(row_start) = (py as usize).checked_mul(frame.stride) else {
+            continue;
+        };
+
+        for dx in -OUTER_R..=OUTER_R {
+            let px = cx + dx;
+            if px < 0 || px >= w {
+                continue;
+            }
+            let dist2 = dx * dx + dy * dy;
+            if dist2 > OUTER_R * OUTER_R {
+                continue;
+            }
+
+            let Some(offset) = row_start.checked_add((px as usize) * 4) else {
+                continue;
+            };
+            let Some(end) = offset.checked_add(4) else {
+                continue;
+            };
+            if end > frame.data.len() {
+                continue;
+            }
+
+            let is_inner = dist2 <= INNER_R * INNER_R;
+            let (r, g, b) = if is_inner {
+                (255u8, 255u8, 255u8)
+            } else {
+                (18u8, 20u8, 24u8)
+            };
+
+            if swap_rb {
+                frame.data[offset] = b;
+                frame.data[offset + 1] = g;
+                frame.data[offset + 2] = r;
+                frame.data[offset + 3] = 255;
+            } else {
+                frame.data[offset] = r;
+                frame.data[offset + 1] = g;
+                frame.data[offset + 2] = b;
+                frame.data[offset + 3] = 255;
+            }
+        }
+    }
+}
+
 /// Builds a compact dark sentinel JPEG for signaling paused/stopped screen sharing.
 pub fn create_screen_off_sentinel_jpeg() -> Result<Bytes> {
     const WIDTH: u32 = 320;
@@ -405,5 +482,48 @@ mod tests {
         let bytes = create_screen_off_sentinel_jpeg().expect("sentinel JPEG should encode");
         assert!(!bytes.is_empty());
         assert!(bytes.starts_with(&[0xFF, 0xD8]));
+    }
+
+    #[test]
+    fn draw_cursor_marker_draws_for_bgrx_and_rgba_and_handles_oob() {
+        for format in [PixelFormat::Bgrx, PixelFormat::Rgba] {
+            let mut frame = make_solid_frame(32, 32, format, [40, 80, 120, 255]);
+            draw_cursor_marker(&mut frame, 16, 16);
+
+            // Center pixel (16, 16) should be white [255, 255, 255, 255]
+            let center_off = (16 * 32 + 16) * 4;
+            assert_eq!(&frame.data[center_off..center_off + 4], &[255, 255, 255, 255]);
+
+            // Outline pixel at (16 + 6, 16) -> dist2 = 36 (between 25 and 49)
+            let outline_off = (16 * 32 + 22) * 4;
+            let expected_outline = match format {
+                PixelFormat::Bgrx | PixelFormat::Bgra => [24, 20, 18, 255],
+                PixelFormat::Rgba | PixelFormat::Rgbx => [18, 20, 24, 255],
+            };
+            assert_eq!(
+                &frame.data[outline_off..outline_off + 4],
+                &expected_outline
+            );
+
+            // Corner pixel (0, 0) remains untouched
+            assert_eq!(&frame.data[0..4], &[40, 80, 120, 255]);
+
+            // Edge & out-of-bounds coordinates must not panic
+            draw_cursor_marker(&mut frame, 0, 0);
+            draw_cursor_marker(&mut frame, 31, 31);
+            draw_cursor_marker(&mut frame, -5, -5);
+            draw_cursor_marker(&mut frame, -100, -100);
+            draw_cursor_marker(&mut frame, 100, 100);
+        }
+
+        // Truncated data buffer must not panic
+        let mut truncated = RawFrame {
+            width: 16,
+            height: 16,
+            stride: 64,
+            format: PixelFormat::Rgba,
+            data: vec![0; 10],
+        };
+        draw_cursor_marker(&mut truncated, 8, 8);
     }
 }

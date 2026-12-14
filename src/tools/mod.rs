@@ -11,11 +11,13 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
+use crate::avatar::state::AvatarStateCommand;
 use crate::config::AppConfig;
 use crate::gemini::protocol::{
     FunctionBehavior, FunctionCall, FunctionDeclaration, FunctionResponseScheduling, ThinkingLevel,
 };
 use crate::tavily::TavilyClient;
+use crate::tools::avatar_state::SetAvatarStateTool;
 use crate::tools::type_text::TypeTextTool;
 use crate::tools::web_search::WebSearchTool;
 
@@ -69,6 +71,10 @@ pub trait Tool: Send + Sync {
         FunctionResponseScheduling::WhenIdle
     }
 
+    fn reports_busy_activity(&self) -> bool {
+        true
+    }
+
     fn execute<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, ToolOutcome>;
 }
 
@@ -76,6 +82,7 @@ pub trait Tool: Send + Sync {
 pub struct ToolRegistry {
     ordered: Vec<Arc<dyn Tool>>,
     by_name: HashMap<&'static str, Arc<dyn Tool>>,
+    avatar_state_tx: Option<tokio::sync::broadcast::Sender<AvatarStateCommand>>,
 }
 
 impl fmt::Debug for ToolRegistry {
@@ -100,6 +107,9 @@ impl ToolRegistry {
             registry.register(WebSearchTool::new(client))?;
         }
         registry.register(TypeTextTool::platform_default())?;
+        let (avatar_tx, _avatar_rx) = tokio::sync::broadcast::channel(32);
+        registry.avatar_state_tx = Some(avatar_tx.clone());
+        registry.register(SetAvatarStateTool::new(avatar_tx))?;
         Ok(registry)
     }
 
@@ -161,6 +171,18 @@ impl ToolRegistry {
             .map_or(DEFAULT_TOOL_ERROR_NOTICE_TEXT, |t| t.error_notice_text())
     }
 
+    pub fn reports_busy_activity(&self, name: &str) -> bool {
+        self.by_name
+            .get(name)
+            .is_none_or(|t| t.reports_busy_activity())
+    }
+
+    pub fn subscribe_avatar_state(
+        &self,
+    ) -> Option<tokio::sync::broadcast::Receiver<AvatarStateCommand>> {
+        self.avatar_state_tx.as_ref().map(|tx| tx.subscribe())
+    }
+
     /// Determine response scheduling for a tool call based on thinking level and behavior.
     pub fn resolve_scheduling(
         &self,
@@ -194,6 +216,7 @@ impl ToolRegistry {
 mod tests {
     use super::*;
     use crate::config::DEFAULT_TAVILY_API_URL;
+    use crate::tools::avatar_state::SET_AVATAR_STATE_TOOL_NAME;
     use crate::tools::type_text::TYPE_TEXT_TOOL_NAME;
     use crate::tools::web_search::WEB_SEARCH_TOOL_NAME;
 
@@ -261,19 +284,32 @@ mod tests {
     fn from_config_with_and_without_tavily_key() {
         let without_search = ToolRegistry::from_config(&base_config(None)).unwrap();
         assert!(!without_search.is_empty());
-        assert_eq!(without_search.len(), 1);
+        assert_eq!(without_search.len(), 2);
         assert!(without_search.contains(TYPE_TEXT_TOOL_NAME));
+        assert!(without_search.contains(SET_AVATAR_STATE_TOOL_NAME));
         assert!(!without_search.contains(WEB_SEARCH_TOOL_NAME));
-        assert_eq!(without_search.names(), vec![TYPE_TEXT_TOOL_NAME]);
+        assert!(without_search.subscribe_avatar_state().is_some());
+        assert!(!without_search.reports_busy_activity(SET_AVATAR_STATE_TOOL_NAME));
+        assert!(without_search.reports_busy_activity(TYPE_TEXT_TOOL_NAME));
+        assert_eq!(
+            without_search.names(),
+            vec![TYPE_TEXT_TOOL_NAME, SET_AVATAR_STATE_TOOL_NAME]
+        );
 
         let with_search = ToolRegistry::from_config(&base_config(Some("tvly-123"))).unwrap();
         assert!(!with_search.is_empty());
-        assert_eq!(with_search.len(), 2);
+        assert_eq!(with_search.len(), 3);
         assert!(with_search.contains(WEB_SEARCH_TOOL_NAME));
         assert!(with_search.contains(TYPE_TEXT_TOOL_NAME));
+        assert!(with_search.contains(SET_AVATAR_STATE_TOOL_NAME));
+        assert!(with_search.subscribe_avatar_state().is_some());
         assert_eq!(
             with_search.names(),
-            vec![WEB_SEARCH_TOOL_NAME, TYPE_TEXT_TOOL_NAME]
+            vec![
+                WEB_SEARCH_TOOL_NAME,
+                TYPE_TEXT_TOOL_NAME,
+                SET_AVATAR_STATE_TOOL_NAME
+            ]
         );
     }
 

@@ -207,7 +207,7 @@ pub fn spawn_session(
 
 struct ToolFinishedMsg {
     session_gen: u64,
-    run_id: ToolRunId,
+    run_id: Option<ToolRunId>,
     payload: FunctionResponsePayload,
     error_notice: Option<String>,
 }
@@ -241,8 +241,14 @@ async fn flush_activity(
     }
 }
 
-fn abort_all_tools(tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>) {
+fn abort_all_tools(
+    tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<JoinHandle<()>>,
+) {
     for (_, handle) in tool_handles.drain() {
+        handle.abort();
+    }
+    for handle in silent_tool_handles.drain(..) {
         handle.abort();
     }
 }
@@ -270,6 +276,7 @@ async fn run_session(
 ) {
     let mut active_tx: Option<GeminiSender> = None;
     let mut tool_handles: HashMap<ToolRunId, JoinHandle<()>> = HashMap::new();
+    let mut silent_tool_handles: Vec<JoinHandle<()>> = Vec::new();
 
     run_session_inner(
         &config,
@@ -280,10 +287,11 @@ async fn run_session(
         &mut shutdown_rx,
         &mut active_tx,
         &mut tool_handles,
+        &mut silent_tool_handles,
     )
     .await;
 
-    abort_all_tools(&mut tool_handles);
+    abort_all_tools(&mut tool_handles, &mut silent_tool_handles);
     if let Some(mut tx) = active_tx.take() {
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, tx.close()).await;
     }
@@ -300,6 +308,7 @@ async fn run_session_inner(
     shutdown_rx: &mut watch::Receiver<bool>,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<JoinHandle<()>>,
 ) {
     let mut session_cfg = GeminiSessionConfig::from(config);
     if let Some(voice) = opts
@@ -423,11 +432,54 @@ async fn run_session_inner(
             tool_msg = tool_done_rx.recv() => {
                 match tool_msg {
                     Some(msg) => {
-                        tool_handles.remove(&msg.run_id);
-                        if !session_state.finish_tool(msg.session_gen, msg.run_id) {
+                        if let Some(run_id) = msg.run_id {
+                            tool_handles.remove(&run_id);
+                            if !session_state.finish_tool(msg.session_gen, run_id) {
+                                LoopStep::Continue
+                            } else {
+                                let tool_name = msg.payload.name.clone();
+                                let write_res = if let Some(tx) = active_tx.as_mut() {
+                                    send_with_timeout(tx.send_tool_response(&[msg.payload])).await
+                                } else {
+                                    Ok(())
+                                };
+
+                                match write_res {
+                                    Ok(()) => {
+                                        if let Some(message) = msg.error_notice
+                                            && !emit_event(
+                                                event_tx,
+                                                SessionEvent::ToolError {
+                                                    tool: tool_name,
+                                                    message,
+                                                },
+                                            )
+                                            .await
+                                        {
+                                            LoopStep::Break
+                                        } else if !flush_activity(&mut session_state, event_tx).await {
+                                            LoopStep::Break
+                                        } else if session_state.should_reconnect_for_go_away() {
+                                            LoopStep::Reconnect {
+                                                immediate_first_attempt: true,
+                                                emit_error_if_unresumable: true,
+                                            }
+                                        } else {
+                                            LoopStep::Continue
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(error = %err, "Failed to send toolResponse to Gemini");
+                                        LoopStep::Reconnect {
+                                            immediate_first_attempt: false,
+                                            emit_error_if_unresumable: true,
+                                        }
+                                    }
+                                }
+                            }
+                        } else if msg.session_gen != session_state.session_gen() {
                             LoopStep::Continue
                         } else {
-                            let tool_name = msg.payload.name.clone();
                             let write_res = if let Some(tx) = active_tx.as_mut() {
                                 send_with_timeout(tx.send_tool_response(&[msg.payload])).await
                             } else {
@@ -436,20 +488,7 @@ async fn run_session_inner(
 
                             match write_res {
                                 Ok(()) => {
-                                    if let Some(message) = msg.error_notice
-                                        && !emit_event(
-                                            event_tx,
-                                            SessionEvent::ToolError {
-                                                tool: tool_name,
-                                                message,
-                                            },
-                                        )
-                                        .await
-                                    {
-                                        LoopStep::Break
-                                    } else if !flush_activity(&mut session_state, event_tx).await {
-                                        LoopStep::Break
-                                    } else if session_state.should_reconnect_for_go_away() {
+                                    if session_state.should_reconnect_for_go_away() {
                                         LoopStep::Reconnect {
                                             immediate_first_attempt: true,
                                             emit_error_if_unresumable: true,
@@ -459,7 +498,7 @@ async fn run_session_inner(
                                     }
                                 }
                                 Err(err) => {
-                                    tracing::warn!(error = %err, "Failed to send toolResponse to Gemini");
+                                    tracing::warn!(error = %err, "Failed to send silent toolResponse to Gemini");
                                     LoopStep::Reconnect {
                                         immediate_first_attempt: false,
                                         emit_error_if_unresumable: true,
@@ -490,6 +529,7 @@ async fn run_session_inner(
                             &session_cfg,
                             &mut session_state,
                             tool_handles,
+                            silent_tool_handles,
                             &tool_done_tx,
                             event_tx,
                         )
@@ -536,6 +576,7 @@ async fn run_session_inner(
                     &mut session_state,
                     active_tx,
                     tool_handles,
+                    silent_tool_handles,
                     cmd_rx,
                     event_tx,
                     shutdown_rx,
@@ -630,6 +671,7 @@ async fn handle_gemini_events(
     session_cfg: &GeminiSessionConfig,
     session_state: &mut SessionState,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<JoinHandle<()>>,
     tool_done_tx: &mpsc::Sender<ToolFinishedMsg>,
     event_tx: &mpsc::Sender<SessionEvent>,
 ) -> LoopStep {
@@ -699,47 +741,76 @@ async fn handle_gemini_events(
             }
             GeminiEvent::ToolCall { function_calls } => {
                 tool_handles.retain(|_, handle| !handle.is_finished());
+                silent_tool_handles.retain(|handle| !handle.is_finished());
 
                 for call in function_calls {
-                    let label = tools.busy_status_text(&call.name).to_string();
-                    let start_res =
-                        session_state.start_tool(call.id.clone(), call.name.clone(), label);
-                    if let Some(replaced_id) = start_res.replaced_run_id
-                        && let Some(old_handle) = tool_handles.remove(&replaced_id)
-                    {
-                        old_handle.abort();
-                    }
-
                     let tools_clone = Arc::clone(tools);
                     let tool_done_tx = tool_done_tx.clone();
                     let session_gen = session_state.session_gen();
-                    let run_id = start_res.run_id;
                     let scheduling =
                         tools.resolve_scheduling(&call.name, session_cfg.thinking_level);
 
-                    let handle = tokio::spawn(async move {
-                        let outcome = tools_clone.execute(&call).await;
-                        let error_notice = if outcome.failed {
-                            Some(tools_clone.error_notice_text(&call.name).to_string())
-                        } else {
-                            None
-                        };
-                        let payload = FunctionResponsePayload {
-                            id: call.id,
-                            name: call.name,
-                            response: outcome.response,
-                            scheduling,
-                        };
-                        let _ = tool_done_tx
-                            .send(ToolFinishedMsg {
-                                session_gen,
-                                run_id,
-                                payload,
-                                error_notice,
-                            })
-                            .await;
-                    });
-                    tool_handles.insert(run_id, handle);
+                    if tools.reports_busy_activity(&call.name) {
+                        let label = tools.busy_status_text(&call.name).to_string();
+                        let start_res =
+                            session_state.start_tool(call.id.clone(), call.name.clone(), label);
+                        if let Some(replaced_id) = start_res.replaced_run_id
+                            && let Some(old_handle) = tool_handles.remove(&replaced_id)
+                        {
+                            old_handle.abort();
+                        }
+
+                        let run_id = start_res.run_id;
+                        let handle = tokio::spawn(async move {
+                            let outcome = tools_clone.execute(&call).await;
+                            let error_notice = if outcome.failed {
+                                Some(tools_clone.error_notice_text(&call.name).to_string())
+                            } else {
+                                None
+                            };
+                            let payload = FunctionResponsePayload {
+                                id: call.id,
+                                name: call.name,
+                                response: outcome.response,
+                                scheduling,
+                            };
+                            let _ = tool_done_tx
+                                .send(ToolFinishedMsg {
+                                    session_gen,
+                                    run_id: Some(run_id),
+                                    payload,
+                                    error_notice,
+                                })
+                                .await;
+                        });
+                        tool_handles.insert(run_id, handle);
+                    } else {
+                        let handle = tokio::spawn(async move {
+                            let outcome = tools_clone.execute(&call).await;
+                            if outcome.failed {
+                                tracing::debug!(
+                                    tool = %call.name,
+                                    response = %outcome.response,
+                                    "Silent background tool execution failed"
+                                );
+                            }
+                            let payload = FunctionResponsePayload {
+                                id: call.id,
+                                name: call.name,
+                                response: outcome.response,
+                                scheduling,
+                            };
+                            let _ = tool_done_tx
+                                .send(ToolFinishedMsg {
+                                    session_gen,
+                                    run_id: None,
+                                    payload,
+                                    error_notice: None,
+                                })
+                                .await;
+                        });
+                        silent_tool_handles.push(handle);
+                    }
                 }
             }
             GeminiEvent::ToolCallCancellation { ids } => {
@@ -774,6 +845,7 @@ async fn attempt_upstream_reconnect(
     session_state: &mut SessionState,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<JoinHandle<()>>,
     cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     event_tx: &mpsc::Sender<SessionEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -783,7 +855,7 @@ async fn attempt_upstream_reconnect(
         return ReconnectOutcome::Aborted;
     };
 
-    abort_all_tools(tool_handles);
+    abort_all_tools(tool_handles, silent_tool_handles);
     if let Some(mut old_tx) = active_tx.take() {
         let _ = tokio::time::timeout(RECONNECT_CLOSE_TIMEOUT, old_tx.close()).await;
     }
@@ -1887,6 +1959,137 @@ mod tests {
         done.notified().await;
         handle.request_stop();
         assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_tool_executes_without_busy_activity_or_tool_error() {
+        use crate::gemini::protocol::FunctionResponseScheduling;
+        use crate::tools::avatar_state::{SET_AVATAR_STATE_TOOL_NAME, SetAvatarStateTool};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            // 1. Valid silent tool call
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{
+                                "id": "s-ok",
+                                "name": SET_AVATAR_STATE_TOOL_NAME,
+                                "args": { "emotion": "happy", "gesture": "nod" }
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            let resp_ok: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(resp_ok["toolResponse"]["functionResponses"][0]["id"], "s-ok");
+            assert_eq!(
+                resp_ok["toolResponse"]["functionResponses"][0]["scheduling"],
+                "SILENT"
+            );
+            assert_eq!(
+                resp_ok["toolResponse"]["functionResponses"][0]["response"]["ok"],
+                true
+            );
+
+            // 2. Failing silent tool call (invalid emotion)
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{
+                                "id": "s-fail",
+                                "name": SET_AVATAR_STATE_TOOL_NAME,
+                                "args": { "emotion": "unknown_mood" }
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            let resp_fail: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(
+                resp_fail["toolResponse"]["functionResponses"][0]["id"],
+                "s-fail"
+            );
+            assert_eq!(
+                resp_fail["toolResponse"]["functionResponses"][0]["scheduling"],
+                "SILENT"
+            );
+            assert!(
+                resp_fail["toolResponse"]["functionResponses"][0]["response"]
+                    .get("error")
+                    .is_some()
+            );
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let cfg = test_app_config(format!("ws://{addr}"));
+        let (avatar_tool, mut avatar_rx) = SetAvatarStateTool::with_channel(8);
+        let mut reg = ToolRegistry::new();
+        reg.register(avatar_tool).unwrap();
+
+        assert_eq!(
+            reg.resolve_scheduling(SET_AVATAR_STATE_TOOL_NAME, None),
+            Some(FunctionResponseScheduling::Silent)
+        );
+
+        let (handle, mut rx, join) = spawn_session(
+            cfg,
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+        // Wait until avatar_rx receives the valid command, then give failure response time to flush.
+        let cmd = tokio::time::timeout(Duration::from_secs(2), avatar_rx.recv())
+            .await
+            .expect("timed out waiting for avatar state command")
+            .expect("avatar_rx closed");
+        assert_eq!(cmd.emotion, crate::avatar::AvatarEmotion::Happy);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        handle.request_stop();
+        // Next event must be Stopped: zero Activity(ToolRunning) and zero ToolError emitted.
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Stopped,
+            "silent tool must not emit Activity or ToolError"
+        );
+
         join.await.unwrap();
         server.await.unwrap();
     }

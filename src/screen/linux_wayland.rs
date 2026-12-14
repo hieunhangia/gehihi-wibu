@@ -19,7 +19,8 @@ use pw::spa::pod::Pod;
 use pw::spa::pod::serialize::PodSerializer;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::screen::frame::{FrameDeduplicator, PixelFormat, RawFrame};
+use crate::cursor::{GlobalCursorSample, cursor_sample_changed};
+use crate::screen::frame::{FrameDeduplicator, PixelFormat, RawFrame, draw_cursor_marker};
 use crate::screen::token_store::{
     clear_restore_token, default_restore_token_path, load_restore_token, save_restore_token,
 };
@@ -155,6 +156,9 @@ async fn run_wayland_session(
         return Ok(());
     }
 
+    let cursor_sink = config.cursor_sink.clone();
+    let has_cursor_sink = cursor_sink.is_some();
+
     let portal = tokio::select! {
         biased;
         _ = wait_for_cancel(&mut cancel_rx) => {
@@ -162,7 +166,7 @@ async fn run_wayland_session(
             let _ = ready_tx.send(Err(anyhow!("Wayland screen capture startup cancelled")));
             return Ok(());
         }
-        res = negotiate_portal() => match res {
+        res = negotiate_portal(has_cursor_sink) => match res {
             Ok(res) => res,
             Err(err) => {
                 let _ = ready_tx.send(Err(anyhow!("{err:#}")));
@@ -207,6 +211,7 @@ async fn run_wayland_session(
     let pw_interval = config.capture_interval;
     let pw_node_id = portal.node_id;
     let pw_fd = portal.fd;
+    let pw_using_metadata_cursor = portal.using_metadata_cursor;
     let pw_event_tx = event_tx.clone();
     let (pw_ready_tx, pw_ready_rx) = oneshot::channel::<Result<()>>();
     let (pw_exited_tx, pw_exited_rx) = oneshot::channel::<()>();
@@ -221,6 +226,8 @@ async fn run_wayland_session(
                 pw_interval,
                 pw_running,
                 pw_immediate,
+                pw_using_metadata_cursor,
+                cursor_sink,
                 frame_tx,
                 pw_quit_rx,
                 pw_event_tx.clone(),
@@ -294,9 +301,10 @@ struct PortalNegotiation {
     session: Session<Screencast>,
     node_id: u32,
     fd: OwnedFd,
+    using_metadata_cursor: bool,
 }
 
-async fn negotiate_portal() -> Result<PortalNegotiation> {
+async fn negotiate_portal(want_metadata_cursor: bool) -> Result<PortalNegotiation> {
     tracing::debug!("negotiate_portal: start");
     let token_path = default_restore_token_path();
     let saved_token = token_path.as_deref().and_then(load_restore_token);
@@ -317,18 +325,40 @@ async fn negotiate_portal() -> Result<PortalNegotiation> {
     .context("timed out creating Screencast portal proxy")?
     .context("failed to connect to xdg-desktop-portal Screencast")?;
 
-    match try_portal_handshake(&proxy, saved_token.as_deref()).await {
+    let cursor_mode = if want_metadata_cursor {
+        match tokio::time::timeout(PORTAL_RPC_TIMEOUT, proxy.available_cursor_modes()).await {
+            Ok(Ok(modes)) if modes.contains(CursorMode::METADATA) => CursorMode::METADATA,
+            Ok(Ok(_)) => {
+                tracing::debug!("Screencast portal does not support CursorMode::METADATA; falling back to EMBEDDED");
+                CursorMode::EMBEDDED
+            }
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "Failed to query available_cursor_modes; falling back to EMBEDDED");
+                CursorMode::EMBEDDED
+            }
+            Err(_) => {
+                tracing::debug!("Timed out querying available_cursor_modes; falling back to EMBEDDED");
+                CursorMode::EMBEDDED
+            }
+        }
+    } else {
+        CursorMode::EMBEDDED
+    };
+    let using_metadata_cursor = cursor_mode == CursorMode::METADATA;
+
+    match try_portal_handshake(&proxy, saved_token.as_deref(), cursor_mode).await {
         Ok((session, node_id, fd, new_token)) => {
             if let (Some(path), Some(token)) = (token_path.as_deref(), new_token.as_deref())
                 && let Err(err) = save_restore_token(path, token)
             {
                 tracing::warn!(error = %err, "failed to persist Wayland restore token");
             }
-            tracing::debug!(node_id, "negotiate_portal: done");
+            tracing::debug!(node_id, using_metadata_cursor, "negotiate_portal: done");
             Ok(PortalNegotiation {
                 session,
                 node_id,
                 fd,
+                using_metadata_cursor,
             })
         }
         Err(err) => {
@@ -346,17 +376,18 @@ async fn negotiate_portal() -> Result<PortalNegotiation> {
                 }
 
                 let (session, node_id, fd, new_token) =
-                    try_portal_handshake(&proxy, None).await?;
+                    try_portal_handshake(&proxy, None, cursor_mode).await?;
                 if let (Some(path), Some(token)) = (token_path.as_deref(), new_token.as_deref())
                     && let Err(save_err) = save_restore_token(path, token)
                 {
                     tracing::warn!(error = %save_err, "failed to persist new Wayland restore token");
                 }
-                tracing::debug!(node_id, "negotiate_portal: done after retry");
+                tracing::debug!(node_id, using_metadata_cursor, "negotiate_portal: done after retry");
                 Ok(PortalNegotiation {
                     session,
                     node_id,
                     fd,
+                    using_metadata_cursor,
                 })
             } else {
                 Err(err)
@@ -377,6 +408,7 @@ fn is_portal_cancelled(err: &anyhow::Error) -> bool {
 async fn try_portal_handshake(
     proxy: &Screencast,
     restore_token: Option<&str>,
+    cursor_mode: CursorMode,
 ) -> Result<(Session<Screencast>, u32, OwnedFd, Option<String>)> {
     let session = tokio::time::timeout(
         PORTAL_RPC_TIMEOUT,
@@ -392,7 +424,7 @@ async fn try_portal_handshake(
             &session,
             SelectSourcesOptions::default()
                 .set_sources(SourceType::MONITOR)
-                .set_cursor_mode(CursorMode::EMBEDDED)
+                .set_cursor_mode(cursor_mode)
                 .set_multiple(false)
                 .set_persist_mode(PersistMode::ExplicitlyRevoked)
                 .set_restore_token(restore_token),
@@ -474,6 +506,16 @@ struct StreamVideoFormat {
     pixel_format: PixelFormat,
 }
 
+fn extract_pipewire_cursor_pos(buffer: &pw::buffer::Buffer) -> Option<(i32, i32)> {
+    let cursor = buffer.find_meta::<pw::spa::buffer::meta::MetaCursor>()?;
+    if cursor.is_valid() {
+        let pos = cursor.position();
+        Some((pos.x, pos.y))
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_pipewire_loop(
     fd: OwnedFd,
@@ -481,6 +523,8 @@ fn run_pipewire_loop(
     capture_interval: std::time::Duration,
     running: Arc<AtomicBool>,
     immediate_flag: Arc<AtomicBool>,
+    using_metadata_cursor: bool,
+    cursor_sink: Option<watch::Sender<Option<GlobalCursorSample>>>,
     frame_tx: std_mpsc::SyncSender<RawFrame>,
     quit_rx: pw::channel::Receiver<()>,
     event_tx: mpsc::Sender<ScreenEvent>,
@@ -517,11 +561,17 @@ fn run_pipewire_loop(
     struct StreamUserData {
         video_format: Option<StreamVideoFormat>,
         last_capture: Option<Instant>,
+        last_cursor: Option<(i32, i32)>,
+        last_cursor_emit: Option<Instant>,
+        last_cursor_sample: Option<GlobalCursorSample>,
     }
 
     let user_data = StreamUserData {
         video_format: None,
         last_capture: None,
+        last_cursor: None,
+        last_cursor_emit: None,
+        last_cursor_sample: None,
     };
 
     let state_mainloop_weak = mainloop.downgrade();
@@ -607,6 +657,28 @@ fn run_pipewire_loop(
             };
 
             let now = Instant::now();
+
+            if using_metadata_cursor
+                && let Some(ref sink) = cursor_sink
+                && let Some((cx, cy)) = extract_pipewire_cursor_pos(&buffer)
+            {
+                user_data.last_cursor = Some((cx, cy));
+                let sample = GlobalCursorSample {
+                    x: cx as f32,
+                    y: cy as f32,
+                    screen_width: fmt.width as f32,
+                    screen_height: fmt.height as f32,
+                };
+                let emit_due = user_data
+                    .last_cursor_emit
+                    .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(33));
+                if emit_due && cursor_sample_changed(user_data.last_cursor_sample, sample) {
+                    user_data.last_cursor_emit = Some(now);
+                    user_data.last_cursor_sample = Some(sample);
+                    sink.send_replace(Some(sample));
+                }
+            }
+
             let force = immediate_flag.load(Ordering::Acquire);
             let due = force
                 || match user_data.last_capture {
@@ -643,13 +715,17 @@ fn run_pipewire_loop(
                 fmt.width as usize * 4
             };
 
-            let frame = RawFrame {
+            let mut frame = RawFrame {
                 width: fmt.width,
                 height: fmt.height,
                 stride,
                 format: fmt.pixel_format,
                 data: raw_bytes[offset..end].to_vec(),
             };
+
+            if using_metadata_cursor && let Some((cx, cy)) = user_data.last_cursor {
+                draw_cursor_marker(&mut frame, cx, cy);
+            }
 
             match frame_tx.try_send(frame) {
                 Ok(()) => {

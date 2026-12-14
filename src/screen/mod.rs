@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use tokio::sync::{mpsc, watch};
 
+use crate::cursor::GlobalCursorSample;
 use crate::screen::frame::{
     DEFAULT_CAPTURE_INTERVAL, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_DIMENSION,
     DEFAULT_STATIC_HEARTBEAT, EncodedFrame, FrameDeduplicator, RawFrame, encode_frame_jpeg,
@@ -75,6 +76,7 @@ pub struct ScreenCaptureConfig {
     pub jpeg_quality: u8,
     pub capture_interval: Duration,
     pub static_heartbeat: Duration,
+    pub cursor_sink: Option<watch::Sender<Option<GlobalCursorSample>>>,
 }
 
 impl Default for ScreenCaptureConfig {
@@ -84,6 +86,7 @@ impl Default for ScreenCaptureConfig {
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             capture_interval: DEFAULT_CAPTURE_INTERVAL,
             static_heartbeat: DEFAULT_STATIC_HEARTBEAT,
+            cursor_sink: None,
         }
     }
 }
