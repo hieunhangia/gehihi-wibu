@@ -10,6 +10,10 @@ use crate::avatar::vrm::{AlphaMode, VrmFrameSnapshot, VrmModel};
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const MSAA_SAMPLE_COUNT: u32 = 4;
+const SSAA_SCALE: u32 = 2;
+const MAX_OFFSCREEN_DIM: u32 = 2048;
+const TEXTURE_ANISOTROPY: u16 = 8;
 
 const MTOON_WGSL: &str = r#"
 struct FrameUniforms {
@@ -116,7 +120,13 @@ fn vs_blit(@builtin(vertex_index) idx: u32) -> BlitOut {
 
 @fragment
 fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
-    return textureSample(offscreen_tex, offscreen_sampler, in.uv);
+    let dims = vec2<f32>(textureDimensions(offscreen_tex));
+    let half_texel = vec2<f32>(0.5, 0.5) / max(dims, vec2<f32>(1.0, 1.0));
+    let c0 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>(-half_texel.x, -half_texel.y));
+    let c1 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>( half_texel.x, -half_texel.y));
+    let c2 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>(-half_texel.x,  half_texel.y));
+    let c3 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>( half_texel.x,  half_texel.y));
+    return (c0 + c1 + c2 + c3) * 0.25;
 }
 "#;
 
@@ -235,9 +245,11 @@ pub struct VrmWgpuPipeline {
     material_bgl: wgpu::BindGroupLayout,
     blit_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    blit_sampler: wgpu::Sampler,
     fallback_white_view: wgpu::TextureView,
 
     offscreen_size: (u32, u32),
+    offscreen_msaa_color_view: wgpu::TextureView,
     offscreen_color_view: wgpu::TextureView,
     offscreen_depth_view: wgpu::TextureView,
     blit_bind_group: wgpu::BindGroup,
@@ -395,7 +407,11 @@ impl Pipeline for VrmWgpuPipeline {
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
-                multisample: wgpu::MultisampleState::default(),
+                multisample: wgpu::MultisampleState {
+                    count: MSAA_SAMPLE_COUNT,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
                 multiview: None,
                 cache: None,
             })
@@ -481,14 +497,30 @@ impl Pipeline for VrmWgpuPipeline {
             mipmap_filter: wgpu::FilterMode::Linear,
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
+            anisotropy_clamp: TEXTURE_ANISOTROPY,
+            ..Default::default()
+        });
+
+        let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("vrm_blit_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            anisotropy_clamp: 1,
             ..Default::default()
         });
 
         let fallback_tex = upload_rgba_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
         let fallback_white_view = fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let (offscreen_color_view, offscreen_depth_view, blit_bind_group) =
-            create_offscreen_targets(device, &blit_bgl, &sampler, 1, 1);
+        let (
+            offscreen_msaa_color_view,
+            offscreen_color_view,
+            offscreen_depth_view,
+            blit_bind_group,
+        ) = create_offscreen_targets(device, &blit_bgl, &blit_sampler, 1, 1);
 
         Self {
             opaque_cull_back,
@@ -500,8 +532,10 @@ impl Pipeline for VrmWgpuPipeline {
             material_bgl,
             blit_bgl,
             sampler,
+            blit_sampler,
             fallback_white_view,
             offscreen_size: (1, 1),
+            offscreen_msaa_color_view,
             offscreen_color_view,
             offscreen_depth_view,
             blit_bind_group,
@@ -528,11 +562,18 @@ impl Primitive for VrmRenderPrimitive {
         viewport: &Viewport,
     ) {
         let scale = viewport.scale_factor();
-        let w = ((bounds.width * scale).round() as u32).max(1);
-        let h = ((bounds.height * scale).round() as u32).max(1);
+        let base_w = ((bounds.width * scale).round() as u32).max(1);
+        let base_h = ((bounds.height * scale).round() as u32).max(1);
+        let max_dim = device
+            .limits()
+            .max_texture_dimension_2d
+            .clamp(1, MAX_OFFSCREEN_DIM);
+        let w = base_w.saturating_mul(SSAA_SCALE).min(max_dim).max(1);
+        let h = base_h.saturating_mul(SSAA_SCALE).min(max_dim).max(1);
         if pipeline.offscreen_size != (w, h) {
-            let (cv, dv, bg) =
-                create_offscreen_targets(device, &pipeline.blit_bgl, &pipeline.sampler, w, h);
+            let (mcv, cv, dv, bg) =
+                create_offscreen_targets(device, &pipeline.blit_bgl, &pipeline.blit_sampler, w, h);
+            pipeline.offscreen_msaa_color_view = mcv;
             pipeline.offscreen_color_view = cv;
             pipeline.offscreen_depth_view = dv;
             pipeline.blit_bind_group = bg;
@@ -612,11 +653,11 @@ impl Primitive for VrmRenderPrimitive {
             let mut offscreen_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("vrm_offscreen_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &pipeline.offscreen_color_view,
-                    resolve_target: None,
+                    view: &pipeline.offscreen_msaa_color_view,
+                    resolve_target: Some(&pipeline.offscreen_color_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     },
                     depth_slice: None,
                 })],
@@ -782,6 +823,110 @@ impl VrmWgpuPipeline {
     }
 }
 
+fn mip_level_count_for(width: u32, height: u32) -> u32 {
+    let max_dim = width.max(height).max(1);
+    u32::BITS - max_dim.leading_zeros()
+}
+
+fn srgb_u8_to_linear(c: u8) -> f32 {
+    let s = c as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn downsample_rgba_srgb_mip(src_w: u32, src_h: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
+    let src_w = src_w.max(1);
+    let src_h = src_h.max(1);
+    let dst_w = (src_w / 2).max(1);
+    let dst_h = (src_h / 2).max(1);
+    let mut dst = Vec::with_capacity((dst_w * dst_h * 4) as usize);
+
+    for dy in 0..dst_h {
+        let sy0 = (dy * 2).min(src_h - 1);
+        let sy1 = (sy0 + 1).min(src_h - 1);
+        for dx in 0..dst_w {
+            let sx0 = (dx * 2).min(src_w - 1);
+            let sx1 = (sx0 + 1).min(src_w - 1);
+
+            let coords = [(sx0, sy0), (sx1, sy0), (sx0, sy1), (sx1, sy1)];
+            let mut sum_r = 0.0_f32;
+            let mut sum_g = 0.0_f32;
+            let mut sum_b = 0.0_f32;
+            let mut sum_a = 0.0_f32;
+            let mut raw_r = 0.0_f32;
+            let mut raw_g = 0.0_f32;
+            let mut raw_b = 0.0_f32;
+
+            for (sx, sy) in coords {
+                let idx = ((sy * src_w + sx) * 4) as usize;
+                let r = srgb_u8_to_linear(src[idx]);
+                let g = srgb_u8_to_linear(src[idx + 1]);
+                let b = srgb_u8_to_linear(src[idx + 2]);
+                let a = src[idx + 3] as f32 / 255.0;
+                sum_r += r * a;
+                sum_g += g * a;
+                sum_b += b * a;
+                sum_a += a;
+                raw_r += r;
+                raw_g += g;
+                raw_b += b;
+            }
+
+            let out_a = (sum_a * 0.25).clamp(0.0, 1.0);
+            let (out_r, out_g, out_b) = if sum_a > 1e-5 {
+                (sum_r / sum_a, sum_g / sum_a, sum_b / sum_a)
+            } else {
+                (raw_r * 0.25, raw_g * 0.25, raw_b * 0.25)
+            };
+
+            dst.push(linear_to_srgb_u8(out_r));
+            dst.push(linear_to_srgb_u8(out_g));
+            dst.push(linear_to_srgb_u8(out_b));
+            dst.push((out_a * 255.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+
+    (dst_w, dst_h, dst)
+}
+
+fn generate_rgba_srgb_mip_chain(
+    width: u32,
+    height: u32,
+    base_rgba: &[u8],
+) -> Vec<(u32, u32, Vec<u8>)> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let expected_len = (w * h * 4) as usize;
+    let mip_count = mip_level_count_for(w, h) as usize;
+    let mut chain = Vec::with_capacity(mip_count);
+    chain.push((w, h, base_rgba[..expected_len].to_vec()));
+
+    while let Some(&(cur_w, cur_h, _)) = chain.last()
+        && (cur_w > 1 || cur_h > 1)
+    {
+        let next = {
+            let (_, _, cur_data) = chain.last().unwrap();
+            downsample_rgba_srgb_mip(cur_w, cur_h, cur_data)
+        };
+        chain.push(next);
+    }
+
+    chain
+}
+
 fn upload_rgba_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -791,6 +936,12 @@ fn upload_rgba_texture(
 ) -> wgpu::Texture {
     let w = width.max(1);
     let h = height.max(1);
+    let has_valid_data = rgba.len() >= (w * h * 4) as usize;
+    let mip_level_count = if has_valid_data {
+        mip_level_count_for(w, h)
+    } else {
+        1
+    };
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("vrm_texture"),
         size: wgpu::Extent3d {
@@ -798,33 +949,36 @@ fn upload_rgba_texture(
             height: h,
             depth_or_array_layers: 1,
         },
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8UnormSrgb,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    if rgba.len() >= (w * h * 4) as usize {
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * w),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
+    if has_valid_data {
+        let chain = generate_rgba_srgb_mip_chain(w, h, rgba);
+        for (level, (mip_w, mip_h, mip_data)) in chain.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                mip_data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * *mip_w),
+                    rows_per_image: Some(*mip_h),
+                },
+                wgpu::Extent3d {
+                    width: *mip_w,
+                    height: *mip_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
     }
     tex
 }
@@ -832,12 +986,33 @@ fn upload_rgba_texture(
 fn create_offscreen_targets(
     device: &wgpu::Device,
     blit_bgl: &wgpu::BindGroupLayout,
-    sampler: &wgpu::Sampler,
+    blit_sampler: &wgpu::Sampler,
     width: u32,
     height: u32,
-) -> (wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup) {
+) -> (
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::TextureView,
+    wgpu::BindGroup,
+) {
     let w = width.max(1);
     let h = height.max(1);
+    let msaa_color_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vrm_offscreen_msaa_color"),
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: MSAA_SAMPLE_COUNT,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let msaa_color_view = msaa_color_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
     let color_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("vrm_offscreen_color"),
         size: wgpu::Extent3d {
@@ -862,7 +1037,7 @@ fn create_offscreen_targets(
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count: MSAA_SAMPLE_COUNT,
         dimension: wgpu::TextureDimension::D2,
         format: DEPTH_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -880,10 +1055,58 @@ fn create_offscreen_targets(
             },
             wgpu::BindGroupEntry {
                 binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
+                resource: wgpu::BindingResource::Sampler(blit_sampler),
             },
         ],
     });
 
-    (color_view, depth_view, blit_bind_group)
+    (msaa_color_view, color_view, depth_view, blit_bind_group)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mip_level_count_matches_dimensions() {
+        assert_eq!(mip_level_count_for(1, 1), 1);
+        assert_eq!(mip_level_count_for(2, 2), 2);
+        assert_eq!(mip_level_count_for(4, 4), 3);
+        assert_eq!(mip_level_count_for(512, 512), 10);
+        assert_eq!(mip_level_count_for(300, 500), 9);
+    }
+
+    #[test]
+    fn mip_chain_handles_npot_dimensions() {
+        let base = vec![128_u8; 5 * 3 * 4];
+        let chain = generate_rgba_srgb_mip_chain(5, 3, &base);
+        let dims: Vec<(u32, u32, usize)> = chain
+            .iter()
+            .map(|(w, h, data)| (*w, *h, data.len()))
+            .collect();
+        assert_eq!(dims, vec![(5, 3, 60), (2, 1, 8), (1, 1, 4)]);
+    }
+
+    #[test]
+    fn alpha_weighted_mipmap_prevents_dark_halos() {
+        let base = [
+            255, 160, 200, 255, // opaque bright pink
+            0, 0, 0, 0, // transparent black
+            0, 0, 0, 0, // transparent black
+            0, 0, 0, 0, // transparent black
+        ];
+        let (w, h, down) = downsample_rgba_srgb_mip(2, 2, &base);
+        assert_eq!((w, h), (1, 1));
+        assert!((63..=64).contains(&down[3]), "alpha was {}", down[3]);
+        assert!(down[0] >= 250, "r was {}", down[0]);
+        assert!(down[1] >= 155, "g was {}", down[1]);
+        assert!(down[2] >= 195, "b was {}", down[2]);
+    }
+
+    #[test]
+    fn srgb_u8_linear_round_trip_is_exact() {
+        for b in 0..=255_u8 {
+            assert_eq!(linear_to_srgb_u8(srgb_u8_to_linear(b)), b);
+        }
+    }
 }
