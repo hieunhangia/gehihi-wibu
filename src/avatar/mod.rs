@@ -1,10 +1,16 @@
 use std::sync::Arc;
 
+pub mod catalog;
 pub mod lipsync;
 pub mod pack2d;
 pub mod state;
 pub mod vrm;
 
+pub use catalog::{
+    AvatarCatalog, AvatarConfig, AvatarEntry, AvatarEntryKind, DEFAULT_AVATAR_DIR,
+    LoadedAvatarAsset, classify_avatar_path, format_avatar_load_error_vietnamese,
+    load_avatar_entry,
+};
 pub use lipsync::{LipSyncAnalyzer, LipSyncSample, VowelWeights};
 pub use pack2d::{
     Avatar2DModel, AvatarPack2DManifest, BlinkState2D, Layer2DRole, Layer2DSpec,

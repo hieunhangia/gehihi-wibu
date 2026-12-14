@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -11,8 +12,9 @@ use iced::{
 use tokio::sync::mpsc;
 
 use crate::avatar::{
-    Avatar2DModel, AvatarAnimator, AvatarBackend, AvatarPose, GazeTarget, LipSyncSample, VrmModel,
-    VrmRigState,
+    Avatar2DModel, AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarEntry, AvatarEntryKind,
+    AvatarPose, GazeTarget, LipSyncSample, LoadedAvatarAsset, VrmModel, VrmRigState,
+    classify_avatar_path, format_avatar_load_error_vietnamese, load_avatar_entry,
 };
 use crate::cursor::{AvatarAnchor, cursor_to_gaze};
 use crate::session::ui_state::{ConnectionPhase, DesktopUiState, UiStatusKind};
@@ -30,6 +32,13 @@ pub enum AppMessage {
     ToggleSession,
     ToggleMic,
     DismissNotice,
+    CycleAvatarModel,
+    FileDropped(PathBuf),
+    AvatarLoaded {
+        load_seq: u64,
+        entry: AvatarEntry,
+        result: Result<LoadedAvatarAsset, String>,
+    },
     AnimationTick(Instant),
     LocalCursorMoved(Point),
     HoverChanged(bool),
@@ -50,6 +59,10 @@ pub struct DesktopApp {
     avatar_pose: AvatarPose,
     avatar_anchor: AvatarAnchor,
     avatar_backend: AvatarBackend,
+    avatar_catalog: AvatarCatalog,
+    active_avatar_index: usize,
+    avatar_load_seq: u64,
+    avatar_loading: bool,
     last_tick: Option<Instant>,
     is_hovered: bool,
     has_global_cursor: bool,
@@ -62,13 +75,46 @@ impl DesktopApp {
         } else {
             NoticeKind::Warning
         };
-        let notice = runtime_cfg.startup_error.as_ref().map(|message| NoticeBanner {
+        let mut notice = runtime_cfg.startup_error.as_ref().map(|message| NoticeBanner {
             kind: notice_kind,
             message: message.clone(),
         });
 
         let avatar_animator = AvatarAnimator::new();
         let avatar_pose = avatar_animator.pose();
+        let mut avatar_catalog = AvatarCatalog::discover(
+            &runtime_cfg.avatar_config.avatar_dir,
+            runtime_cfg.avatar_config.avatar_path.as_deref(),
+        );
+        let mut avatar_backend = AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime);
+        let mut active_avatar_index = 0;
+
+        if let Some(ref path) = runtime_cfg.avatar_config.avatar_path {
+            match classify_avatar_path(path)
+                .and_then(|entry| load_avatar_entry(&entry).map(|asset| (entry, asset)))
+            {
+                Ok((entry, asset)) => {
+                    avatar_backend = build_avatar_backend_from_asset(asset, &avatar_pose);
+                    active_avatar_index = avatar_catalog.upsert(entry);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        path = %path.display(),
+                        "Failed to load configured avatar at startup"
+                    );
+                    if notice.is_none() {
+                        notice = Some(NoticeBanner {
+                            kind: NoticeKind::Warning,
+                            message: format_avatar_load_error_vietnamese(
+                                &path.display().to_string(),
+                                &err,
+                            ),
+                        });
+                    }
+                }
+            }
+        }
 
         Self {
             runtime_cfg,
@@ -81,7 +127,11 @@ impl DesktopApp {
             avatar_animator,
             avatar_pose,
             avatar_anchor: AvatarAnchor::TopRight,
-            avatar_backend: AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime),
+            avatar_backend,
+            avatar_catalog,
+            active_avatar_index,
+            avatar_load_seq: 0,
+            avatar_loading: false,
             last_tick: None,
             is_hovered: false,
             has_global_cursor: false,
@@ -110,6 +160,46 @@ impl DesktopApp {
 
     pub fn avatar_pose(&self) -> AvatarPose {
         self.avatar_pose
+    }
+
+    fn apply_loaded_avatar_asset(&mut self, asset: LoadedAvatarAsset) {
+        self.avatar_backend = build_avatar_backend_from_asset(asset, &self.avatar_pose);
+    }
+
+    fn begin_async_avatar_load(&mut self, entry: AvatarEntry) -> Task<AppMessage> {
+        self.avatar_load_seq = self.avatar_load_seq.wrapping_add(1);
+        let load_seq = self.avatar_load_seq;
+
+        if entry.kind == AvatarEntryKind::Builtin2D {
+            self.avatar_loading = false;
+            self.apply_loaded_avatar_asset(LoadedAvatarAsset::Builtin2D);
+            self.active_avatar_index = self.avatar_catalog.upsert(entry);
+            if self.notice.as_ref().is_some_and(|n| n.kind != NoticeKind::Error) {
+                self.notice = None;
+            }
+            return Task::none();
+        }
+
+        self.avatar_loading = true;
+        let entry_for_task = entry.clone();
+        Task::perform(
+            async move {
+                let label = entry_for_task.label.clone();
+                match tokio::task::spawn_blocking(move || load_avatar_entry(&entry_for_task)).await {
+                    Ok(Ok(asset)) => Ok(asset),
+                    Ok(Err(err)) => Err(format_avatar_load_error_vietnamese(&label, &err)),
+                    Err(join_err) => Err(format_avatar_load_error_vietnamese(
+                        &label,
+                        &anyhow::anyhow!("Avatar loader task failed: {join_err}"),
+                    )),
+                }
+            },
+            move |result| AppMessage::AvatarLoaded {
+                load_seq,
+                entry,
+                result,
+            },
+        )
     }
 
     fn sync_animator_activity(&mut self) {
@@ -188,6 +278,67 @@ impl DesktopApp {
             }
             AppMessage::DismissNotice => {
                 self.notice = None;
+            }
+            AppMessage::CycleAvatarModel => {
+                let current_entry = self.avatar_catalog.get(self.active_avatar_index).cloned();
+                self.avatar_catalog.refresh_from_dir(
+                    &self.runtime_cfg.avatar_config.avatar_dir,
+                    self.runtime_cfg.avatar_config.avatar_path.as_deref(),
+                );
+                self.active_avatar_index = current_entry
+                    .and_then(|e| self.avatar_catalog.find_index(&e))
+                    .unwrap_or(0);
+
+                if self.avatar_catalog.len() <= 1 {
+                    self.notice = Some(NoticeBanner {
+                        kind: NoticeKind::Info,
+                        message: "Chưa thấy model khác. Kéo thả file .vrm hoặc thư mục pack 2D vào nhân vật (hoặc thư mục avatars/) nhé.".to_string(),
+                    });
+                    return Task::none();
+                }
+
+                let next_idx = (self.active_avatar_index + 1) % self.avatar_catalog.len();
+                if let Some(next_entry) = self.avatar_catalog.get(next_idx).cloned() {
+                    return self.begin_async_avatar_load(next_entry);
+                }
+            }
+            AppMessage::FileDropped(path) => match classify_avatar_path(&path) {
+                Ok(entry) => return self.begin_async_avatar_load(entry),
+                Err(err) => {
+                    self.notice = Some(NoticeBanner {
+                        kind: NoticeKind::Warning,
+                        message: format_avatar_load_error_vietnamese(
+                            &path.display().to_string(),
+                            &err,
+                        ),
+                    });
+                    return Task::none();
+                }
+            },
+            AppMessage::AvatarLoaded {
+                load_seq,
+                entry,
+                result,
+            } => {
+                if load_seq != self.avatar_load_seq {
+                    return Task::none();
+                }
+                self.avatar_loading = false;
+                match result {
+                    Ok(asset) => {
+                        self.apply_loaded_avatar_asset(asset);
+                        self.active_avatar_index = self.avatar_catalog.upsert(entry);
+                        if self.notice.as_ref().is_some_and(|n| n.kind != NoticeKind::Error) {
+                            self.notice = None;
+                        }
+                    }
+                    Err(message) => {
+                        self.notice = Some(NoticeBanner {
+                            kind: NoticeKind::Warning,
+                            message,
+                        });
+                    }
+                }
             }
             AppMessage::AnimationTick(now) => {
                 let dt = self.last_tick.map_or(1.0 / 60.0, |prev| {
@@ -361,6 +512,12 @@ impl DesktopApp {
         iced::Subscription::batch([
             runtime_subscription(self.runtime_cfg.clone()).map(AppMessage::Runtime),
             iced::time::every(Duration::from_millis(16)).map(AppMessage::AnimationTick),
+            iced::event::listen_with(|event, _status, _id| match event {
+                iced::Event::Window(window::Event::FileDropped(path)) => {
+                    Some(AppMessage::FileDropped(path))
+                }
+                _ => None,
+            }),
         ])
     }
 
@@ -467,6 +624,27 @@ impl DesktopApp {
 
         if self.is_hovered || self.ui_state.connection != ConnectionPhase::Active {
             let mut action_pills = row![].spacing(3).align_y(Alignment::Center);
+
+            let mode_label = if self.avatar_loading {
+                "..."
+            } else {
+                self.avatar_catalog
+                    .get(self.active_avatar_index)
+                    .map_or("2D", AvatarEntry::mode_badge)
+            };
+            let mut model_btn = button(
+                text(mode_label)
+                    .size(10)
+                    .font(bold_font)
+                    .color(Color::WHITE),
+            )
+            .padding(Padding::from([3, 6]))
+            .style(theme::floating_icon_button_style);
+            if !self.avatar_loading {
+                model_btn = model_btn.on_press(map_app(AppMessage::CycleAvatarModel));
+            }
+            action_pills = action_pills.push(model_btn);
+
             if let Some((on_cycle_corner, on_close)) = overlay_controls {
                 let corner_btn = button(
                     row![
@@ -662,6 +840,29 @@ impl DesktopApp {
     }
 }
 
+fn build_avatar_backend_from_asset(
+    asset: LoadedAvatarAsset,
+    pose: &AvatarPose,
+) -> AvatarBackend {
+    match asset {
+        LoadedAvatarAsset::Builtin2D => AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime),
+        LoadedAvatarAsset::Pack2D(pack) => AvatarBackend::TwoD(Avatar2DModel::CustomPack(pack)),
+        LoadedAvatarAsset::Vrm3D(model) => {
+            let mut rig = VrmRigState::new(&model);
+            let _ = rig.evaluate(
+                &model,
+                pose,
+                1.0 / 60.0,
+                theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT,
+            );
+            AvatarBackend::ThreeDVrm {
+                model,
+                rig: Box::new(rig),
+            }
+        }
+    }
+}
+
 /// Launch the desktop application in a standard always-on-top transparent `iced` window.
 pub fn run_standard_window(runtime_cfg: RuntimeConfig) -> iced::Result {
     iced::application(
@@ -693,7 +894,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::avatar::{AvatarEmotion, AvatarGesture, AvatarStateCommand, VowelWeights};
+    use crate::avatar::{
+        AvatarConfig, AvatarEmotion, AvatarGesture, AvatarStateCommand, VowelWeights,
+    };
     use crate::cursor::GlobalCursorSample;
     use crate::session::state::ServerActivity;
     use crate::tools::ToolRegistry;
@@ -701,6 +904,7 @@ mod tests {
     fn test_runtime_cfg(startup_error: Option<&str>) -> RuntimeConfig {
         RuntimeConfig {
             app_config: None,
+            avatar_config: AvatarConfig::default(),
             startup_error: startup_error.map(ToString::to_string),
             tools: Arc::new(ToolRegistry::new()),
         }
@@ -732,6 +936,7 @@ mod tests {
         };
         let app = DesktopApp::new(RuntimeConfig {
             app_config: Some(cfg),
+            avatar_config: AvatarConfig::default(),
             startup_error: Some("Không thể khởi tạo công cụ tra cứu web.".to_string()),
             tools: Arc::new(ToolRegistry::new()),
         });
@@ -1009,5 +1214,152 @@ mod tests {
             }
             AvatarBackend::TwoD(_) => panic!("expected ThreeDVrm backend"),
         }
+    }
+
+    fn build_test_vrm_model() -> Arc<VrmModel> {
+        let mut json_bytes = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["VRMC_vrm"],
+            "extensions": {
+                "VRMC_vrm": {
+                    "specVersion": "1.0",
+                    "meta": { "name": "UiCatalogVrm" },
+                    "humanoid": { "humanBones": { "head": { "node": 0 } } }
+                }
+            },
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "translation": [0.0, 1.5, 0.0], "mesh": 0 }],
+            "buffers": [{ "byteLength": 36 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [0.1, 0.1, 0.0] }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        }))
+        .unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let bin: Vec<u8> = [0.0f32, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.1, 0.0]
+            .into_iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        Arc::new(VrmModel::load_from_bytes(&glb).expect("minimal VRM should load"))
+    }
+
+    #[test]
+    fn invalid_startup_avatar_path_falls_back_to_builtin_with_warning_notice() {
+        let cfg = RuntimeConfig {
+            app_config: None,
+            avatar_config: AvatarConfig {
+                avatar_dir: PathBuf::from("/nonexistent_gehihi_avatars_dir"),
+                avatar_path: Some(PathBuf::from("/nonexistent_gehihi_model.vrm")),
+            },
+            startup_error: None,
+            tools: Arc::new(ToolRegistry::new()),
+        };
+
+        let app = DesktopApp::new(cfg);
+        assert!(matches!(
+            app.avatar_backend,
+            AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime)
+        ));
+        let notice = app.notice.expect("warning notice expected");
+        assert_eq!(notice.kind, NoticeKind::Warning);
+        assert!(notice.message.contains("Không tìm thấy model"));
+    }
+
+    #[test]
+    fn cycle_avatar_model_when_only_builtin_exists_shows_info_notice() {
+        let mut cfg = test_runtime_cfg(None);
+        cfg.avatar_config.avatar_dir = PathBuf::from("/nonexistent_gehihi_avatars_dir");
+        let mut app = DesktopApp::new(cfg);
+
+        let _ = app.update(AppMessage::CycleAvatarModel);
+        let notice = app.notice.expect("info notice expected");
+        assert_eq!(notice.kind, NoticeKind::Info);
+        assert!(notice.message.contains("Chưa thấy model khác"));
+    }
+
+    #[test]
+    fn avatar_loaded_ignores_stale_seq_preserves_backend_on_err_and_switches_on_ok() {
+        let mut app = DesktopApp::new(test_runtime_cfg(None));
+        app.avatar_load_seq = 5;
+        app.avatar_loading = true;
+
+        let vrm_model = build_test_vrm_model();
+        let model_id = vrm_model.id;
+        let entry = AvatarEntry {
+            label: "UiCatalogVrm".to_string(),
+            kind: AvatarEntryKind::Vrm3D(PathBuf::from("mini.vrm")),
+        };
+
+        // Stale load_seq must be ignored
+        let _ = app.update(AppMessage::AvatarLoaded {
+            load_seq: 4,
+            entry: entry.clone(),
+            result: Ok(LoadedAvatarAsset::Vrm3D(Arc::clone(&vrm_model))),
+        });
+        assert!(app.avatar_loading);
+        assert!(matches!(
+            app.avatar_backend,
+            AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime)
+        ));
+
+        // Matching Err keeps previous backend and sets Warning notice
+        let _ = app.update(AppMessage::AvatarLoaded {
+            load_seq: 5,
+            entry: entry.clone(),
+            result: Err("Không thể tải model 3D VRM".to_string()),
+        });
+        assert!(!app.avatar_loading);
+        assert!(matches!(
+            app.avatar_backend,
+            AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime)
+        ));
+        let notice = app.notice.as_ref().expect("warning notice expected");
+        assert_eq!(notice.kind, NoticeKind::Warning);
+
+        // Matching Ok switches backend and clears warning notice
+        app.avatar_load_seq = 6;
+        app.avatar_loading = true;
+        let _ = app.update(AppMessage::AvatarLoaded {
+            load_seq: 6,
+            entry: entry.clone(),
+            result: Ok(LoadedAvatarAsset::Vrm3D(vrm_model)),
+        });
+        assert!(!app.avatar_loading);
+        assert!(app.notice.is_none());
+        match &app.avatar_backend {
+            AvatarBackend::ThreeDVrm { model, .. } => assert_eq!(model.id, model_id),
+            AvatarBackend::TwoD(_) => panic!("expected ThreeDVrm backend"),
+        }
+        assert_eq!(
+            app.avatar_catalog.get(app.active_avatar_index),
+            Some(&entry)
+        );
+    }
+
+    #[test]
+    fn file_dropped_unsupported_path_sets_warning_notice() {
+        let mut app = DesktopApp::new(test_runtime_cfg(None));
+        let _ = app.update(AppMessage::FileDropped(PathBuf::from(
+            "/nonexistent_gehihi_dropped_file.txt",
+        )));
+        let notice = app.notice.expect("warning notice expected");
+        assert_eq!(notice.kind, NoticeKind::Warning);
+        assert!(matches!(
+            app.avatar_backend,
+            AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime)
+        ));
     }
 }

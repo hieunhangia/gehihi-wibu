@@ -10,7 +10,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::audio::engine::{AudioEngineConfig, AudioEvent, VoiceAudioEngine};
-use crate::avatar::{AvatarStateCommand, LipSyncSample};
+use crate::avatar::{AvatarConfig, AvatarStateCommand, LipSyncSample};
 use crate::config::AppConfig;
 use crate::cursor::{GlobalCursorSample, GlobalCursorTracker};
 use crate::screen::frame::create_screen_off_sentinel_jpeg;
@@ -236,6 +236,7 @@ impl PartialEq for UiRuntimeEvent {
 #[derive(Clone)]
 pub struct RuntimeConfig {
     pub app_config: Option<AppConfig>,
+    pub avatar_config: AvatarConfig,
     pub startup_error: Option<String>,
     pub tools: Arc<ToolRegistry>,
 }

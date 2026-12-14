@@ -106,11 +106,46 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 | `TAVILY_API_KEY` | Không | *(trống)* | API key Tavily; khi cấu hình sẽ tự động kích hoạt tool `web_search`. |
 | `TAVILY_API_URL` | Không | `https://api.tavily.com/search` | Endpoint của Tavily Search API. |
 | `GEHIHI_WINDOW_MODE` | Không | `auto` | Chế độ cửa sổ: `auto` (tự động), `standard` (cửa sổ chuẩn `AlwaysOnTop`), hoặc `layershell` (ưu tiên `wlr-layer-shell` trên Wayland). |
+| `GEHIHI_AVATAR_DIR` | Không | `avatars` | Thư mục tự quét các model `.vrm` (3D) và thư mục pack 2D (chứa `avatar.json`). |
+| `GEHIHI_AVATAR_PATH` | Không | *(trống)* | Đường dẫn trực tiếp tới 1 file `.vrm` hoặc 1 thư mục pack 2D để nạp mặc định khi mở app. |
 | `RUST_LOG` | Không | `info,gehihi_talking_desktop=debug` | Bộ lọc mức log cho `tracing-subscriber`. |
 
 ---
 
-## 5. Chạy phát triển & Kiểm thử
+## 5. Nhân vật 2D / 3D (Avatar Overlay)
+
+Ứng dụng hiển thị trợ lý dưới dạng nhân vật nổi trong suốt kích thước `260×320`, hỗ trợ chuyển đổi nóng (live switching) giữa chế độ **2D** và **3D** mà không ngắt phiên thoại:
+
+- **Định dạng được hỗ trợ:**
+  1. **2D Anime tích hợp sẵn (Mặc định):** Vẽ vector thuần Rust (`iced` Canvas) với biểu cảm, nháy mắt, cử chỉ và lip-sync 5 nguyên âm (`aa`, `ih`, `ou`, `ee`, `oh`).
+  2. **3D VRM 0.0 / 1.0 (`.vrm`):** Nạp trực tiếp file `.vrm` xuất từ VRoid Studio / VRoid Hub bằng bộ giải mã glTF/VRM & shader `wgpu` MToon thuần Rust.
+  3. **Custom Layered 2D PNG Pack:** Một thư mục chứa `avatar.json` và các lớp ảnh PNG trong suốt (đầu, thân, mắt, miệng, tóc...). Ví dụ `avatar.json` tối giản:
+     ```json
+     {
+       "version": 1,
+       "name": "Mika 2D",
+       "canvas_width": 512,
+       "canvas_height": 512,
+       "layers": [
+         { "id": "body", "file": "body.png", "role": "body", "z_index": 1 },
+         { "id": "head", "file": "head.png", "role": "head", "z_index": 2 },
+         { "id": "mouth_closed", "file": "mouth_closed.png", "role": "mouth", "mouth_shape": "closed", "z_index": 3 },
+         { "id": "mouth_aa", "file": "mouth_aa.png", "role": "mouth", "mouth_shape": "aa", "z_index": 3 }
+       ]
+     }
+     ```
+
+- **Cách nạp và chuyển đổi model:**
+  - **Đặt vào thư mục `avatars/`:** Bỏ các file `.vrm` hoặc thư mục pack 2D (chứa `avatar.json`) vào `./avatars/` (hoặc thư mục đặt trong `GEHIHI_AVATAR_DIR`), sau đó di chuột lên nhân vật và bấm nút **`2D` / `3D`** ở góc trên để xoay vòng qua các model.
+  - **Kéo thả trực tiếp (Drag & Drop):** Kéo thả một file `.vrm`, thư mục pack 2D, hoặc file `avatar.json` trực tiếp vào cửa sổ nhân vật để nạp bất đồng bộ ngay lập tức.
+  - **Cấu hình mặc định khi khởi động:** Đặt `GEHIHI_AVATAR_PATH=/duong/dan/toi/model.vrm` (hoặc thư mục pack 2D) trong `.env`.
+
+- **Theo dõi ánh mắt toàn màn hình (Global Cursor Eye-Tracking):**
+  - Nhân vật tự động liếc mắt và xoay nhẹ đầu theo vị trí con trỏ chuột toàn hệ thống trên **Windows** (`GetCursorPos`), **Linux Hyprland / X11**, và **Wayland** (`PipeWire` `MetaCursor`).
+
+---
+
+## 6. Chạy phát triển & Kiểm thử
 
 ```bash
 cp .env.example .env

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
+use gehihi_talking_desktop::avatar::AvatarConfig;
 use gehihi_talking_desktop::config::AppConfig;
 use gehihi_talking_desktop::tools::ToolRegistry;
 use gehihi_talking_desktop::ui::controller::RuntimeConfig;
@@ -14,10 +15,13 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| EnvFilter::new("info,gehihi_talking_desktop=debug"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
+    let avatar_config = AvatarConfig::from_env();
+
     let runtime_cfg = match AppConfig::from_env() {
         Ok(cfg) => match ToolRegistry::from_config(&cfg) {
             Ok(tools) => RuntimeConfig {
                 app_config: Some(cfg),
+                avatar_config,
                 startup_error: None,
                 tools: Arc::new(tools),
             },
@@ -25,6 +29,7 @@ fn main() -> anyhow::Result<()> {
                 tracing::warn!(error = %err, "Failed to initialize tool registry");
                 RuntimeConfig {
                     app_config: Some(cfg),
+                    avatar_config,
                     startup_error: Some(
                         "Không thể khởi tạo công cụ tra cứu web. Trợ lý vẫn hoạt động bình thường."
                             .to_string(),
@@ -37,6 +42,7 @@ fn main() -> anyhow::Result<()> {
             tracing::warn!(error = %err, "Startup configuration missing or invalid");
             RuntimeConfig {
                 app_config: None,
+                avatar_config,
                 startup_error: Some(
                     "Chưa tìm thấy cấu hình kết nối (tệp .env hoặc biến GEMINI_API_KEY, GEMINI_MODEL, GEMINI_VOICE). Bạn vui lòng kiểm tra lại cấu hình trước khi bấm Bắt đầu."
                         .to_string(),
