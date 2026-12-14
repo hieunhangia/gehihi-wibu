@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use iced::mouse;
@@ -179,9 +180,42 @@ struct MaterialUniforms {
     params: [f32; 4],
 }
 
+#[derive(Debug, Clone)]
+pub struct DisplayScaleCell(Arc<AtomicU32>);
+
+impl Default for DisplayScaleCell {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl DisplayScaleCell {
+    pub fn new(initial: f32) -> Self {
+        let cell = Self(Arc::new(AtomicU32::new(1.0_f32.to_bits())));
+        cell.store(initial);
+        cell
+    }
+
+    pub fn store(&self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.0.store(scale.clamp(0.5, 4.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn load(&self) -> f32 {
+        let value = f32::from_bits(self.0.load(Ordering::Relaxed));
+        if value.is_finite() && value > 0.0 {
+            value.clamp(0.5, 4.0)
+        } else {
+            1.0
+        }
+    }
+}
+
 pub struct AvatarVrmShader<M> {
     pub model: Arc<VrmModel>,
     pub snapshot: Arc<VrmFrameSnapshot>,
+    pub display_scale: DisplayScaleCell,
     pub on_local_cursor: fn(Point) -> M,
     pub on_drag_start: Option<M>,
 }
@@ -189,12 +223,14 @@ pub struct AvatarVrmShader<M> {
 pub fn avatar_vrm_widget<M: Clone + Send + Sync + 'static>(
     model: Arc<VrmModel>,
     snapshot: Arc<VrmFrameSnapshot>,
+    display_scale: DisplayScaleCell,
     on_local_cursor: fn(Point) -> M,
     on_drag_start: Option<M>,
 ) -> Shader<M, AvatarVrmShader<M>> {
     Shader::new(AvatarVrmShader {
         model,
         snapshot,
+        display_scale,
         on_local_cursor,
         on_drag_start,
     })
@@ -238,6 +274,7 @@ impl<M: Clone> Program<M> for AvatarVrmShader<M> {
         VrmRenderPrimitive {
             model: Arc::clone(&self.model),
             snapshot: Arc::clone(&self.snapshot),
+            display_scale: self.display_scale.clone(),
         }
     }
 
@@ -259,6 +296,7 @@ impl<M: Clone> Program<M> for AvatarVrmShader<M> {
 pub struct VrmRenderPrimitive {
     model: Arc<VrmModel>,
     snapshot: Arc<VrmFrameSnapshot>,
+    display_scale: DisplayScaleCell,
 }
 
 struct MaterialGpu {
@@ -638,6 +676,7 @@ impl Primitive for VrmRenderPrimitive {
         viewport: &Viewport,
     ) {
         let scale = viewport.scale_factor();
+        self.display_scale.store(scale);
         let base_w = ((bounds.width * scale).round() as u32).max(1);
         let base_h = ((bounds.height * scale).round() as u32).max(1);
         let max_dim = device
@@ -1251,5 +1290,31 @@ mod tests {
     fn gpu_vertex_and_skin_attr_layouts_match_wgsl_strides() {
         assert_eq!(std::mem::size_of::<VrmGpuVertex>(), 32);
         assert_eq!(std::mem::size_of::<VrmGpuSkinAttr>(), 32);
+    }
+
+    #[test]
+    fn display_scale_cell_validates_clamps_and_ignores_invalid() {
+        let cell = DisplayScaleCell::default();
+        assert_eq!(cell.load(), 1.0);
+
+        for valid in [1.25_f32, 1.5, 2.0] {
+            cell.store(valid);
+            assert!((cell.load() - valid).abs() < 1e-6);
+        }
+
+        cell.store(0.2);
+        assert_eq!(cell.load(), 0.5);
+
+        cell.store(8.0);
+        assert_eq!(cell.load(), 4.0);
+
+        cell.store(1.5);
+        for invalid in [f32::NAN, 0.0, -1.0, f32::INFINITY, f32::NEG_INFINITY] {
+            cell.store(invalid);
+            assert_eq!(cell.load(), 1.5);
+        }
+
+        let bad_init = DisplayScaleCell::new(f32::NAN);
+        assert_eq!(bad_init.load(), 1.0);
     }
 }

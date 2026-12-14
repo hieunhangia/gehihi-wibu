@@ -14,10 +14,10 @@ use crate::avatar::{
     LipSyncSample, LoadedAvatarAsset, LoadedAvatarPack2D, VrmModel, VrmRigState,
     classify_avatar_path, format_avatar_load_error_vietnamese, load_avatar_entry,
 };
-use crate::cursor::{AvatarAnchor, cursor_to_gaze};
+use crate::cursor::{AvatarAnchor, DEFAULT_EYE_VIEWPORT_UV, cursor_to_gaze_with_eye_uv};
 use crate::session::ui_state::{ConnectionPhase, DesktopUiState, UiStatusKind};
 use crate::ui::avatar_canvas::avatar_canvas_widget;
-use crate::ui::avatar_vrm::avatar_vrm_widget;
+use crate::ui::avatar_vrm::{DisplayScaleCell, avatar_vrm_widget};
 use crate::ui::controller::{
     ControllerCommand, NoticeBanner, NoticeKind, RuntimeConfig, UiRuntimeEvent,
     runtime_subscription,
@@ -59,8 +59,10 @@ pub struct DesktopApp {
     avatar_load_seq: u64,
     avatar_loading: bool,
     window_scale: theme::WindowScalePreset,
+    display_scale: DisplayScaleCell,
     last_tick: Option<Instant>,
     last_global_cursor_at: Option<Instant>,
+    last_global_cursor_sample: Option<crate::cursor::GlobalCursorSample>,
 }
 
 impl DesktopApp {
@@ -156,8 +158,10 @@ impl DesktopApp {
             avatar_load_seq: 0,
             avatar_loading: false,
             window_scale: theme::WindowScalePreset::OneX,
+            display_scale: DisplayScaleCell::default(),
             last_tick: None,
             last_global_cursor_at: None,
+            last_global_cursor_sample: None,
         }
     }
 
@@ -167,6 +171,45 @@ impl DesktopApp {
 
     pub fn set_avatar_anchor(&mut self, anchor: AvatarAnchor) {
         self.avatar_anchor = anchor;
+        if self.ui_state.connection == ConnectionPhase::Active
+            && let Some(sample) = self.last_global_cursor_sample
+            && sample.window_rect.is_none()
+        {
+            self.apply_global_cursor_sample(sample);
+        }
+    }
+
+    pub fn set_display_scale(&self, scale: f32) {
+        self.display_scale.store(scale);
+    }
+
+    fn avatar_eye_viewport_uv(&self) -> (f32, f32) {
+        if let Some(AvatarBackend::ThreeDVrm { model, .. }) = &self.avatar_backend {
+            let sz = self.window_scale.window_size();
+            let aspect = if sz.height > 0.0 {
+                sz.width / sz.height
+            } else {
+                theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT
+            };
+            model.framing.eye_viewport_uv(aspect)
+        } else {
+            DEFAULT_EYE_VIEWPORT_UV
+        }
+    }
+
+    fn apply_global_cursor_sample(&mut self, sample: crate::cursor::GlobalCursorSample) {
+        let sz = self.window_scale.window_size();
+        let eye_uv = self.avatar_eye_viewport_uv();
+        let display_scale = self.display_scale.load();
+        let gaze = cursor_to_gaze_with_eye_uv(
+            sample,
+            self.avatar_anchor,
+            sz.width,
+            sz.height,
+            display_scale,
+            eye_uv,
+        );
+        self.avatar_animator.set_gaze_target(gaze);
     }
 
     pub fn set_avatar_2d_model(&mut self, pack: Arc<LoadedAvatarPack2D>) {
@@ -191,11 +234,22 @@ impl DesktopApp {
 
     pub fn cycle_window_scale(&mut self) -> theme::WindowScalePreset {
         self.window_scale = self.window_scale.next();
+        if self.ui_state.connection == ConnectionPhase::Active
+            && let Some(sample) = self.last_global_cursor_sample
+            && sample.window_rect.is_none()
+        {
+            self.apply_global_cursor_sample(sample);
+        }
         self.window_scale
     }
 
     fn apply_loaded_avatar_asset(&mut self, asset: LoadedAvatarAsset) {
         self.avatar_backend = Some(build_avatar_backend_from_asset(asset, &self.avatar_pose));
+        if self.ui_state.connection == ConnectionPhase::Active
+            && let Some(sample) = self.last_global_cursor_sample
+        {
+            self.apply_global_cursor_sample(sample);
+        }
     }
 
     fn begin_async_avatar_load(&mut self, entry: AvatarEntry) -> Task<AppMessage> {
@@ -227,6 +281,7 @@ impl DesktopApp {
     fn sync_animator_activity(&mut self) {
         if self.ui_state.connection != ConnectionPhase::Active {
             self.last_global_cursor_at = None;
+            self.last_global_cursor_sample = None;
             self.avatar_animator.set_gaze_target(GazeTarget {
                 x: 0.0,
                 y: 0.0,
@@ -366,10 +421,13 @@ impl DesktopApp {
                         .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))
                 {
                     let sz = self.window_scale.window_size();
-                    let cx = sz.width * 0.5;
-                    let cy = sz.height * 0.42;
-                    let x = ((pt.x - cx) / cx.max(1.0)).clamp(-1.0, 1.0);
-                    let y = ((cy - pt.y) / cy.max(1.0)).clamp(-1.0, 1.0);
+                    let (eye_u, eye_v) = self.avatar_eye_viewport_uv();
+                    let cx = sz.width * eye_u;
+                    let cy = sz.height * eye_v;
+                    let denom_x = (sz.width * 0.5).max(1.0);
+                    let denom_y = (sz.height * 0.5).max(1.0);
+                    let x = ((pt.x - cx) / denom_x).clamp(-1.0, 1.0);
+                    let y = ((cy - pt.y) / denom_y).clamp(-1.0, 1.0);
                     self.avatar_animator.set_gaze_target(GazeTarget {
                         x,
                         y,
@@ -486,9 +544,8 @@ impl DesktopApp {
                         return Task::none();
                     }
                     self.last_global_cursor_at = Some(Instant::now());
-                    let sz = self.window_scale.window_size();
-                    let gaze = cursor_to_gaze(sample, self.avatar_anchor, sz.width, sz.height);
-                    self.avatar_animator.set_gaze_target(gaze);
+                    self.last_global_cursor_sample = Some(sample);
+                    self.apply_global_cursor_sample(sample);
                 }
                 UiRuntimeEvent::ScreenStateChanged { run_id, active } => {
                     if run_id != self.current_run_id {
@@ -510,6 +567,7 @@ impl DesktopApp {
                     }
                     self.input_level = 0.0;
                     self.last_global_cursor_at = None;
+                    self.last_global_cursor_sample = None;
                     self.ui_state.on_stopped();
                     self.avatar_animator.set_lip_sync(LipSyncSample::silent());
                     self.sync_animator_activity();
@@ -586,6 +644,7 @@ impl DesktopApp {
             Some(AvatarBackend::ThreeDVrm { model, rig }) => avatar_vrm_widget(
                 Arc::clone(model),
                 rig.latest_snapshot(),
+                self.display_scale.clone(),
                 AppMessage::LocalCursorMoved,
                 drag_opt,
             )
@@ -946,7 +1005,7 @@ mod tests {
         AvatarConfig, AvatarEmotion, AvatarEntryKind, AvatarGesture, AvatarStateCommand,
         VowelWeights,
     };
-    use crate::cursor::{CursorCoordinateSpace, GlobalCursorSample};
+    use crate::cursor::{CursorCoordinateSpace, GlobalCursorSample, WindowScreenRect};
     use crate::session::state::ServerActivity;
     use crate::tools::ToolRegistry;
 
@@ -1671,5 +1730,280 @@ mod tests {
 
         let _ = app.update(AppMessage::CycleWindowScale);
         assert_eq!(app.window_scale(), theme::WindowScalePreset::OneX);
+    }
+
+    fn build_full_body_vrm_model() -> Arc<VrmModel> {
+        let mut bin = Vec::<u8>::new();
+        let positions: [[f32; 3]; 3] = [[-0.25, 0.0, -0.1], [0.25, 0.0, 0.1], [0.0, 1.7, 0.0]];
+        for p in positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let indices: [u16; 3] = [0, 1, 2];
+        let idx_offset = bin.len();
+        for i in indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let mut json_bytes = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["VRM"],
+            "extensions": {
+                "VRM": {
+                    "meta": { "title": "FullBodyEyeVrm0" },
+                    "humanoid": {
+                        "humanBones": [
+                            { "bone": "hips", "node": 0 },
+                            { "bone": "head", "node": 1 },
+                            { "bone": "leftEye", "node": 2 },
+                            { "bone": "rightEye", "node": 3 }
+                        ]
+                    }
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 4] }],
+            "nodes": [
+                { "translation": [0.0, 0.85, 0.0], "children": [1] },
+                { "translation": [0.0, 0.65, 0.0], "children": [2, 3] },
+                { "translation": [-0.03, 0.08, 0.0] },
+                { "translation": [0.03, 0.08, 0.0] },
+                { "mesh": 0 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.25, 0.0, -0.1], "max": [0.25, 1.7, 0.1] },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1
+                }]
+            }]
+        }))
+        .unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        Arc::new(VrmModel::load_from_bytes(&glb).expect("full-body VRM 0.0 should load"))
+    }
+
+    fn activate_test_app(app: &mut DesktopApp) {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::ControllerReady(cmd_tx)));
+        let _ = app.update(AppMessage::ToggleSession);
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::SessionReady {
+            run_id: 1,
+            model: "m".to_string(),
+            voice: "v".to_string(),
+            web_search_enabled: false,
+        }));
+    }
+
+    #[test]
+    fn vrm_local_cursor_uses_projected_eye_uv_at_2x_scale() {
+        let tmp = TempDirGuard::new("vrm_local_cursor");
+        let mut app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
+        let model = build_full_body_vrm_model();
+        app.set_avatar_vrm_model(Arc::clone(&model));
+        activate_test_app(&mut app);
+
+        // Cycle 1x -> 1.3x -> 1.6x -> 2x (520x640)
+        for _ in 0..3 {
+            let _ = app.update(AppMessage::CycleWindowScale);
+        }
+        assert_eq!(app.window_scale(), theme::WindowScalePreset::TwoX);
+        let sz = app.window_scale().window_size();
+        let (eye_u, eye_v) = model.framing.eye_viewport_uv(sz.width / sz.height);
+        assert!(eye_v < 0.25, "expected upper eye_v for full-body VRM, got {eye_v}");
+
+        let eye_pt = Point::new(sz.width * eye_u, sz.height * eye_v);
+
+        // First move away from center so smoothing settles away from (0, 0)
+        let mut now = Instant::now();
+        let _ = app.update(AppMessage::LocalCursorMoved(Point::new(sz.width, eye_pt.y)));
+        for _ in 0..30 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(app.avatar_pose().eye_x > 0.2);
+
+        // Moving directly to projected eye position centers gaze
+        let _ = app.update(AppMessage::LocalCursorMoved(eye_pt));
+        for _ in 0..120 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(
+            app.avatar_pose().eye_x.abs() < 0.02 && app.avatar_pose().eye_y.abs() < 0.02,
+            "expected centered gaze at VRM eye point, got ({}, {})",
+            app.avatar_pose().eye_x,
+            app.avatar_pose().eye_y
+        );
+
+        // Moving below the eye line (e.g., 42% height, which was the old hardcoded center) must look downward
+        let _ = app.update(AppMessage::LocalCursorMoved(Point::new(eye_pt.x, sz.height * 0.42)));
+        for _ in 0..60 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(
+            app.avatar_pose().eye_y < -0.1,
+            "expected downward gaze below VRM eye line, got {}",
+            app.avatar_pose().eye_y
+        );
+    }
+
+    #[test]
+    fn vrm_physical_cursor_sample_without_window_rect_uses_display_scale_and_anchor() {
+        let tmp = TempDirGuard::new("vrm_phys_scale");
+        let mut app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
+        let model = build_full_body_vrm_model();
+        app.set_avatar_vrm_model(Arc::clone(&model));
+        app.set_display_scale(1.5);
+        app.set_avatar_anchor(AvatarAnchor::BottomRight);
+        activate_test_app(&mut app);
+
+        for _ in 0..3 {
+            let _ = app.update(AppMessage::CycleWindowScale);
+        }
+        let sz = app.window_scale().window_size();
+        let (eye_u, eye_v) = model.framing.eye_viewport_uv(sz.width / sz.height);
+
+        // Physical screen 2560x1440, scale 1.5 -> 520x640 logical = 780x960 physical, margin = 15px
+        let screen_w = 2560.0_f32;
+        let screen_h = 1440.0_f32;
+        let scale = 1.5_f32;
+        let eye_phys_x = screen_w - 10.0 * scale - (sz.width * scale) * (1.0 - eye_u);
+        let eye_phys_y = screen_h - 10.0 * scale - (sz.height * scale) * (1.0 - eye_v);
+
+        let mut now = Instant::now();
+        // Move away first
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::CursorSample(
+            GlobalCursorSample {
+                x: 200.0,
+                y: 200.0,
+                screen_width: screen_w,
+                screen_height: screen_h,
+                coord_space: CursorCoordinateSpace::Physical,
+                window_rect: None,
+            },
+        )));
+        for _ in 0..30 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(app.avatar_pose().eye_x < -0.2);
+
+        // Cursor right over scaled physical VRM eye point -> centers gaze
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::CursorSample(
+            GlobalCursorSample {
+                x: eye_phys_x,
+                y: eye_phys_y,
+                screen_width: screen_w,
+                screen_height: screen_h,
+                coord_space: CursorCoordinateSpace::Physical,
+                window_rect: None,
+            },
+        )));
+        for _ in 0..120 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(
+            app.avatar_pose().eye_x.abs() < 0.02 && app.avatar_pose().eye_y.abs() < 0.02,
+            "expected centered gaze on scaled physical eye point, got ({}, {})",
+            app.avatar_pose().eye_x,
+            app.avatar_pose().eye_y
+        );
+    }
+
+    #[test]
+    fn vrm_physical_cursor_sample_with_window_rect_ignores_anchor() {
+        let tmp = TempDirGuard::new("vrm_window_rect");
+        let mut app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
+        let model = build_full_body_vrm_model();
+        app.set_avatar_vrm_model(Arc::clone(&model));
+        activate_test_app(&mut app);
+
+        let sz = app.window_scale().window_size();
+        let (eye_u, eye_v) = model.framing.eye_viewport_uv(sz.width / sz.height);
+        let rect = WindowScreenRect {
+            x: 600.0,
+            y: 300.0,
+            width: 390.0,
+            height: 480.0,
+        };
+        let eye_x = rect.x + rect.width * eye_u;
+        let eye_y = rect.y + rect.height * eye_v;
+
+        for anchor in [
+            AvatarAnchor::TopLeft,
+            AvatarAnchor::TopRight,
+            AvatarAnchor::BottomLeft,
+            AvatarAnchor::BottomRight,
+        ] {
+            app.set_avatar_anchor(anchor);
+            let mut now = Instant::now();
+
+            // Move away first
+            let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::CursorSample(
+                GlobalCursorSample {
+                    x: 100.0,
+                    y: 900.0,
+                    screen_width: 1920.0,
+                    screen_height: 1080.0,
+                    coord_space: CursorCoordinateSpace::Physical,
+                    window_rect: Some(rect),
+                },
+            )));
+            for _ in 0..30 {
+                now += Duration::from_millis(16);
+                let _ = app.update(AppMessage::AnimationTick(now));
+            }
+            assert!(app.avatar_pose().eye_x < -0.2);
+
+            // Move to projected eye point inside window_rect -> centered regardless of anchor
+            let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::CursorSample(
+                GlobalCursorSample {
+                    x: eye_x,
+                    y: eye_y,
+                    screen_width: 1920.0,
+                    screen_height: 1080.0,
+                    coord_space: CursorCoordinateSpace::Physical,
+                    window_rect: Some(rect),
+                },
+            )));
+            for _ in 0..120 {
+                now += Duration::from_millis(16);
+                let _ = app.update(AppMessage::AnimationTick(now));
+            }
+            assert!(
+                app.avatar_pose().eye_x.abs() < 0.02 && app.avatar_pose().eye_y.abs() < 0.02,
+                "expected centered gaze for anchor {anchor:?}, got ({}, {})",
+                app.avatar_pose().eye_x,
+                app.avatar_pose().eye_y
+            );
+        }
     }
 }
