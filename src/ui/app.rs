@@ -1225,8 +1225,9 @@ mod tests {
             Some(AvatarBackend::ThreeDVrm { rig, .. }) => {
                 let snap = rig.latest_snapshot();
                 assert_eq!(snap.model_id, model_id);
-                assert_eq!(snap.vertices.len(), 3);
-                assert_eq!(snap.indices.len(), 3);
+                assert_eq!(snap.total_vertex_count, 3);
+                assert_eq!(snap.total_index_count, 3);
+                assert!(!snap.skin_matrices.is_empty());
             }
             other => panic!("expected Some(ThreeDVrm) backend, got {other:?}"),
         }

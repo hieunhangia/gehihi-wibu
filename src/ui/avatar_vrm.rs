@@ -6,7 +6,7 @@ use iced::wgpu::{self, util::DeviceExt};
 use iced::widget::shader::{Action, Pipeline, Primitive, Program, Shader, Viewport};
 use iced::{Event, Point, Rectangle};
 
-use crate::avatar::vrm::{AlphaMode, VrmFrameSnapshot, VrmModel};
+use crate::avatar::vrm::{AlphaMode, VrmFrameSnapshot, VrmGpuSkinAttr, VrmGpuVertex, VrmModel};
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -29,6 +29,8 @@ struct MaterialUniforms {
 
 @group(0) @binding(0)
 var<uniform> frame: FrameUniforms;
+@group(0) @binding(1)
+var<storage, read> skin_matrices: array<mat4x4<f32>>;
 
 @group(1) @binding(0)
 var<uniform> mat: MaterialUniforms;
@@ -41,6 +43,8 @@ struct VsIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) joints: vec4<u32>,
+    @location(4) weights: vec4<f32>,
 };
 
 struct VsOut {
@@ -52,10 +56,40 @@ struct VsOut {
 
 @vertex
 fn vs_main(in: VsIn) -> VsOut {
+    var world_pos = vec3<f32>(0.0, 0.0, 0.0);
+    var world_norm = vec3<f32>(0.0, 0.0, 0.0);
+
+    let pos4 = vec4<f32>(in.position, 1.0);
+    let norm4 = vec4<f32>(in.normal, 0.0);
+
+    if (in.weights.x > 0.0) {
+        let m = skin_matrices[in.joints.x];
+        world_pos += (m * pos4).xyz * in.weights.x;
+        world_norm += (m * norm4).xyz * in.weights.x;
+    }
+    if (in.weights.y > 0.0) {
+        let m = skin_matrices[in.joints.y];
+        world_pos += (m * pos4).xyz * in.weights.y;
+        world_norm += (m * norm4).xyz * in.weights.y;
+    }
+    if (in.weights.z > 0.0) {
+        let m = skin_matrices[in.joints.z];
+        world_pos += (m * pos4).xyz * in.weights.z;
+        world_norm += (m * norm4).xyz * in.weights.z;
+    }
+    if (in.weights.w > 0.0) {
+        let m = skin_matrices[in.joints.w];
+        world_pos += (m * pos4).xyz * in.weights.w;
+        world_norm += (m * norm4).xyz * in.weights.w;
+    }
+
+    let norm_len = length(world_norm);
+    let final_norm = select(vec3<f32>(0.0, 0.0, 1.0), world_norm / norm_len, norm_len > 1e-6);
+
     var out: VsOut;
-    out.clip_pos = frame.view_proj * vec4<f32>(in.position, 1.0);
-    out.world_pos = in.position;
-    out.world_normal = in.normal;
+    out.clip_pos = frame.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = final_norm;
     out.uv = in.uv;
     return out;
 }
@@ -239,7 +273,10 @@ pub struct VrmWgpuPipeline {
     blend_double_sided: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
 
+    frame_bgl: wgpu::BindGroupLayout,
     frame_uniform_buffer: wgpu::Buffer,
+    skin_matrix_buffer: wgpu::Buffer,
+    skin_matrix_capacity: usize,
     frame_bind_group: wgpu::BindGroup,
 
     material_bgl: wgpu::BindGroupLayout,
@@ -259,9 +296,9 @@ pub struct VrmWgpuPipeline {
     model_materials: Vec<MaterialGpu>,
 
     vertex_buffer: Option<wgpu::Buffer>,
-    vertex_capacity: usize,
+    skin_attr_buffer: Option<wgpu::Buffer>,
     index_buffer: Option<wgpu::Buffer>,
-    index_capacity: usize,
+    uploaded_morph_revision: u64,
 }
 
 impl Pipeline for VrmWgpuPipeline {
@@ -277,16 +314,28 @@ impl Pipeline for VrmWgpuPipeline {
 
         let frame_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("vrm_frame_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
 
         let material_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -350,7 +399,7 @@ impl Pipeline for VrmWgpuPipeline {
         });
 
         let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<crate::avatar::vrm::VrmGpuVertex>() as u64,
+            array_stride: std::mem::size_of::<VrmGpuVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -371,6 +420,24 @@ impl Pipeline for VrmWgpuPipeline {
             ],
         };
 
+        let skin_attr_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<VrmGpuSkinAttr>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Uint32x4,
+                    offset: 0,
+                    shader_location: 3,
+                },
+                wgpu::VertexAttribute {
+                    format: wgpu::VertexFormat::Float32x4,
+                    offset: 16,
+                    shader_location: 4,
+                },
+            ],
+        };
+        let vertex_layouts = [vertex_layout, skin_attr_layout];
+
         let make_3d_pipeline = |label: &str,
                                 cull_mode: Option<wgpu::Face>,
                                 depth_write_enabled: bool,
@@ -381,7 +448,7 @@ impl Pipeline for VrmWgpuPipeline {
                 vertex: wgpu::VertexState {
                     module: &mtoon_shader,
                     entry_point: Some("vs_main"),
-                    buffers: std::slice::from_ref(&vertex_layout),
+                    buffers: &vertex_layouts,
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -481,14 +548,20 @@ impl Pipeline for VrmWgpuPipeline {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let frame_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("vrm_frame_bg"),
-            layout: &frame_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: frame_uniform_buffer.as_entire_binding(),
-            }],
+        let initial_skin_mat = glam::Mat4::IDENTITY.to_cols_array_2d();
+        let skin_matrix_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("vrm_skin_matrices"),
+            contents: bytemuck::bytes_of(&initial_skin_mat),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         });
+        let skin_matrix_capacity = std::mem::size_of::<[[f32; 4]; 4]>();
+
+        let frame_bind_group = create_frame_bind_group(
+            device,
+            &frame_bgl,
+            &frame_uniform_buffer,
+            &skin_matrix_buffer,
+        );
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("vrm_linear_sampler"),
@@ -527,7 +600,10 @@ impl Pipeline for VrmWgpuPipeline {
             opaque_double_sided,
             blend_double_sided,
             blit_pipeline,
+            frame_bgl,
             frame_uniform_buffer,
+            skin_matrix_buffer,
+            skin_matrix_capacity,
             frame_bind_group,
             material_bgl,
             blit_bgl,
@@ -543,9 +619,9 @@ impl Pipeline for VrmWgpuPipeline {
             _model_textures: Vec::new(),
             model_materials: Vec::new(),
             vertex_buffer: None,
-            vertex_capacity: 0,
+            skin_attr_buffer: None,
             index_buffer: None,
-            index_capacity: 0,
+            uploaded_morph_revision: 0,
         }
     }
 }
@@ -604,38 +680,39 @@ impl Primitive for VrmRenderPrimitive {
             }),
         );
 
-        let vert_bytes = bytemuck::cast_slice(&self.snapshot.vertices);
-        if !vert_bytes.is_empty() {
-            if pipeline.vertex_capacity < vert_bytes.len() {
-                let new_cap = vert_bytes.len().next_power_of_two();
-                pipeline.vertex_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("vrm_vertex_buffer"),
+        let mat_bytes = bytemuck::cast_slice(&self.snapshot.skin_matrices);
+        if !mat_bytes.is_empty() {
+            if mat_bytes.len() > pipeline.skin_matrix_capacity {
+                let new_cap = mat_bytes.len().next_power_of_two().max(64);
+                pipeline.skin_matrix_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("vrm_skin_matrices"),
                     size: new_cap as u64,
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
-                }));
-                pipeline.vertex_capacity = new_cap;
+                });
+                pipeline.skin_matrix_capacity = new_cap;
+                pipeline.frame_bind_group = create_frame_bind_group(
+                    device,
+                    &pipeline.frame_bgl,
+                    &pipeline.frame_uniform_buffer,
+                    &pipeline.skin_matrix_buffer,
+                );
             }
-            if let Some(vb) = &pipeline.vertex_buffer {
-                queue.write_buffer(vb, 0, vert_bytes);
-            }
+            queue.write_buffer(&pipeline.skin_matrix_buffer, 0, mat_bytes);
         }
 
-        let idx_bytes = bytemuck::cast_slice(&self.snapshot.indices);
-        if !idx_bytes.is_empty() {
-            if pipeline.index_capacity < idx_bytes.len() {
-                let new_cap = idx_bytes.len().next_power_of_two();
-                pipeline.index_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("vrm_index_buffer"),
-                    size: new_cap as u64,
-                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-                pipeline.index_capacity = new_cap;
+        if pipeline.uploaded_morph_revision != self.snapshot.morph_revision {
+            if let Some(vb) = &pipeline.vertex_buffer {
+                for patch in self.snapshot.morph_patches.iter() {
+                    let byte_offset =
+                        (patch.vertex_offset as u64) * (std::mem::size_of::<VrmGpuVertex>() as u64);
+                    let patch_bytes = bytemuck::cast_slice(&patch.vertices);
+                    if !patch_bytes.is_empty() {
+                        queue.write_buffer(vb, byte_offset, patch_bytes);
+                    }
+                }
             }
-            if let Some(ib) = &pipeline.index_buffer {
-                queue.write_buffer(ib, 0, idx_bytes);
-            }
+            pipeline.uploaded_morph_revision = self.snapshot.morph_revision;
         }
     }
 
@@ -673,14 +750,18 @@ impl Primitive for VrmRenderPrimitive {
                 occlusion_query_set: None,
             });
 
-            if let (Some(vb), Some(ib)) = (&pipeline.vertex_buffer, &pipeline.index_buffer)
-                && !self.snapshot.indices.is_empty()
+            if let (Some(vb), Some(sb), Some(ib)) = (
+                &pipeline.vertex_buffer,
+                &pipeline.skin_attr_buffer,
+                &pipeline.index_buffer,
+            ) && !self.model.gpu_mesh.indices.is_empty()
             {
                 offscreen_pass.set_vertex_buffer(0, vb.slice(..));
+                offscreen_pass.set_vertex_buffer(1, sb.slice(..));
                 offscreen_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
                 offscreen_pass.set_bind_group(0, &pipeline.frame_bind_group, &[]);
 
-                for chunk in &self.snapshot.opaque_chunks {
+                for chunk in &self.model.gpu_mesh.opaque_chunks {
                     if chunk.index_count == 0 {
                         continue;
                     }
@@ -701,7 +782,7 @@ impl Primitive for VrmRenderPrimitive {
                 }
 
                 offscreen_pass.set_pipeline(&pipeline.blend_double_sided);
-                for chunk in &self.snapshot.blend_chunks {
+                for chunk in &self.model.gpu_mesh.blend_chunks {
                     if chunk.index_count == 0 {
                         continue;
                     }
@@ -819,8 +900,64 @@ impl VrmWgpuPipeline {
             });
         }
 
+        self.vertex_buffer = if !model.gpu_mesh.base_vertices.is_empty() {
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("vrm_static_vertex_buffer"),
+                    contents: bytemuck::cast_slice(&model.gpu_mesh.base_vertices),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                }),
+            )
+        } else {
+            None
+        };
+        self.skin_attr_buffer = if !model.gpu_mesh.skin_attrs.is_empty() {
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("vrm_static_skin_attr_buffer"),
+                    contents: bytemuck::cast_slice(&model.gpu_mesh.skin_attrs),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+            )
+        } else {
+            None
+        };
+        self.index_buffer = if !model.gpu_mesh.indices.is_empty() {
+            Some(
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("vrm_static_index_buffer"),
+                    contents: bytemuck::cast_slice(&model.gpu_mesh.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                }),
+            )
+        } else {
+            None
+        };
+        self.uploaded_morph_revision = 0;
         self.cached_model_id = Some(model.id);
     }
+}
+
+fn create_frame_bind_group(
+    device: &wgpu::Device,
+    frame_bgl: &wgpu::BindGroupLayout,
+    frame_uniform_buffer: &wgpu::Buffer,
+    skin_matrix_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("vrm_frame_bg"),
+        layout: frame_bgl,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_uniform_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: skin_matrix_buffer.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 fn mip_level_count_for(width: u32, height: u32) -> u32 {
@@ -1108,5 +1245,11 @@ mod tests {
         for b in 0..=255_u8 {
             assert_eq!(linear_to_srgb_u8(srgb_u8_to_linear(b)), b);
         }
+    }
+
+    #[test]
+    fn gpu_vertex_and_skin_attr_layouts_match_wgsl_strides() {
+        assert_eq!(std::mem::size_of::<VrmGpuVertex>(), 32);
+        assert_eq!(std::mem::size_of::<VrmGpuSkinAttr>(), 32);
     }
 }
