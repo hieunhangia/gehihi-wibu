@@ -10,8 +10,8 @@ use iced::{
 use tokio::sync::mpsc;
 
 use crate::avatar::{
-    Avatar2DModel, AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarEntry, AvatarEntryKind,
-    AvatarPose, GazeTarget, LipSyncSample, LoadedAvatarAsset, VrmModel, VrmRigState,
+    AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarEntry, AvatarPose, GazeTarget,
+    LipSyncSample, LoadedAvatarAsset, LoadedAvatarPack2D, VrmModel, VrmRigState,
     classify_avatar_path, format_avatar_load_error_vietnamese, load_avatar_entry,
 };
 use crate::cursor::{AvatarAnchor, cursor_to_gaze};
@@ -30,7 +30,6 @@ pub enum AppMessage {
     ToggleSession,
     ToggleMic,
     DismissNotice,
-    CycleAvatarModel,
     FileDropped(PathBuf),
     AvatarLoaded {
         load_seq: u64,
@@ -55,9 +54,7 @@ pub struct DesktopApp {
     avatar_animator: AvatarAnimator,
     avatar_pose: AvatarPose,
     avatar_anchor: AvatarAnchor,
-    avatar_backend: AvatarBackend,
-    avatar_catalog: AvatarCatalog,
-    active_avatar_index: usize,
+    avatar_backend: Option<AvatarBackend>,
     avatar_load_seq: u64,
     avatar_loading: bool,
     last_tick: Option<Instant>,
@@ -83,36 +80,61 @@ impl DesktopApp {
             active: true,
         });
         let avatar_pose = avatar_animator.pose();
-        let mut avatar_catalog = AvatarCatalog::discover(
-            &runtime_cfg.avatar_config.avatar_dir,
-            runtime_cfg.avatar_config.avatar_path.as_deref(),
-        );
-        let mut avatar_backend = AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime);
-        let mut active_avatar_index = 0;
+        let mut avatar_backend = None;
 
-        if let Some(ref path) = runtime_cfg.avatar_config.avatar_path {
-            match classify_avatar_path(path)
-                .and_then(|entry| load_avatar_entry(&entry).map(|asset| (entry, asset)))
-            {
-                Ok((entry, asset)) => {
-                    avatar_backend = build_avatar_backend_from_asset(asset, &avatar_pose);
-                    active_avatar_index = avatar_catalog.upsert(entry);
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        error = %err,
-                        path = %path.display(),
-                        "Failed to load configured avatar at startup"
-                    );
-                    if notice.is_none() {
-                        notice = Some(NoticeBanner {
-                            kind: NoticeKind::Warning,
-                            message: format_avatar_load_error_vietnamese(
-                                &path.display().to_string(),
-                                &err,
-                            ),
-                        });
+        match AvatarCatalog::ensure_and_discover(&runtime_cfg.avatar_config.avatar_dir) {
+            Ok(catalog) => {
+                match catalog.resolve_selected_entry(
+                    runtime_cfg.avatar_config.avatar_model.as_deref(),
+                    &runtime_cfg.avatar_config.avatar_dir,
+                ) {
+                    Ok(entry) => match load_avatar_entry(entry) {
+                        Ok(asset) => {
+                            avatar_backend =
+                                Some(build_avatar_backend_from_asset(asset, &avatar_pose));
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                label = %entry.label,
+                                "Failed to load selected avatar at startup"
+                            );
+                            if notice.is_none() {
+                                notice = Some(NoticeBanner {
+                                    kind: NoticeKind::Error,
+                                    message: format_avatar_load_error_vietnamese(
+                                        &entry.label,
+                                        &err,
+                                    ),
+                                });
+                            }
+                        }
+                    },
+                    Err(msg) => {
+                        tracing::warn!(message = %msg, "No valid startup avatar selected");
+                        if notice.is_none() {
+                            notice = Some(NoticeBanner {
+                                kind: NoticeKind::Error,
+                                message: msg,
+                            });
+                        }
                     }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    dir = %runtime_cfg.avatar_config.avatar_dir.display(),
+                    "Failed to create or read avatar directory"
+                );
+                if notice.is_none() {
+                    notice = Some(NoticeBanner {
+                        kind: NoticeKind::Error,
+                        message: format!(
+                            "Không thể tạo hoặc đọc thư mục model \"{}\": {err}",
+                            runtime_cfg.avatar_config.avatar_dir.display()
+                        ),
+                    });
                 }
             }
         }
@@ -129,8 +151,6 @@ impl DesktopApp {
             avatar_pose,
             avatar_anchor: AvatarAnchor::TopRight,
             avatar_backend,
-            avatar_catalog,
-            active_avatar_index,
             avatar_load_seq: 0,
             avatar_loading: false,
             last_tick: None,
@@ -146,16 +166,16 @@ impl DesktopApp {
         self.avatar_anchor = anchor;
     }
 
-    pub fn set_avatar_2d_model(&mut self, model: Avatar2DModel) {
-        self.avatar_backend = AvatarBackend::TwoD(model);
+    pub fn set_avatar_2d_model(&mut self, pack: Arc<LoadedAvatarPack2D>) {
+        self.avatar_backend = Some(AvatarBackend::TwoD(pack));
     }
 
     pub fn set_avatar_vrm_model(&mut self, model: Arc<VrmModel>) {
         let rig = VrmRigState::new(&model);
-        self.avatar_backend = AvatarBackend::ThreeDVrm {
+        self.avatar_backend = Some(AvatarBackend::ThreeDVrm {
             model,
             rig: Box::new(rig),
-        };
+        });
     }
 
     pub fn avatar_pose(&self) -> AvatarPose {
@@ -163,22 +183,12 @@ impl DesktopApp {
     }
 
     fn apply_loaded_avatar_asset(&mut self, asset: LoadedAvatarAsset) {
-        self.avatar_backend = build_avatar_backend_from_asset(asset, &self.avatar_pose);
+        self.avatar_backend = Some(build_avatar_backend_from_asset(asset, &self.avatar_pose));
     }
 
     fn begin_async_avatar_load(&mut self, entry: AvatarEntry) -> Task<AppMessage> {
         self.avatar_load_seq = self.avatar_load_seq.wrapping_add(1);
         let load_seq = self.avatar_load_seq;
-
-        if entry.kind == AvatarEntryKind::Builtin2D {
-            self.avatar_loading = false;
-            self.apply_loaded_avatar_asset(LoadedAvatarAsset::Builtin2D);
-            self.active_avatar_index = self.avatar_catalog.upsert(entry);
-            if self.notice.as_ref().is_some_and(|n| n.kind != NoticeKind::Error) {
-                self.notice = None;
-            }
-            return Task::none();
-        }
 
         self.avatar_loading = true;
         let entry_for_task = entry.clone();
@@ -287,29 +297,6 @@ impl DesktopApp {
             AppMessage::DismissNotice => {
                 self.notice = None;
             }
-            AppMessage::CycleAvatarModel => {
-                let current_entry = self.avatar_catalog.get(self.active_avatar_index).cloned();
-                self.avatar_catalog.refresh_from_dir(
-                    &self.runtime_cfg.avatar_config.avatar_dir,
-                    self.runtime_cfg.avatar_config.avatar_path.as_deref(),
-                );
-                self.active_avatar_index = current_entry
-                    .and_then(|e| self.avatar_catalog.find_index(&e))
-                    .unwrap_or(0);
-
-                if self.avatar_catalog.len() <= 1 {
-                    self.notice = Some(NoticeBanner {
-                        kind: NoticeKind::Info,
-                        message: "Chưa thấy model khác. Kéo thả file .vrm hoặc thư mục pack 2D vào nhân vật (hoặc thư mục avatars/) nhé.".to_string(),
-                    });
-                    return Task::none();
-                }
-
-                let next_idx = (self.active_avatar_index + 1) % self.avatar_catalog.len();
-                if let Some(next_entry) = self.avatar_catalog.get(next_idx).cloned() {
-                    return self.begin_async_avatar_load(next_entry);
-                }
-            }
             AppMessage::FileDropped(path) => match classify_avatar_path(&path) {
                 Ok(entry) => return self.begin_async_avatar_load(entry),
                 Err(err) => {
@@ -325,7 +312,7 @@ impl DesktopApp {
             },
             AppMessage::AvatarLoaded {
                 load_seq,
-                entry,
+                entry: _,
                 result,
             } => {
                 if load_seq != self.avatar_load_seq {
@@ -335,8 +322,9 @@ impl DesktopApp {
                 match result {
                     Ok(asset) => {
                         self.apply_loaded_avatar_asset(asset);
-                        self.active_avatar_index = self.avatar_catalog.upsert(entry);
-                        if self.notice.as_ref().is_some_and(|n| n.kind != NoticeKind::Error) {
+                        if self.runtime_cfg.startup_error.is_none()
+                            || self.notice.as_ref().is_some_and(|n| n.kind != NoticeKind::Error)
+                        {
                             self.notice = None;
                         }
                     }
@@ -354,7 +342,7 @@ impl DesktopApp {
                 });
                 self.last_tick = Some(now);
                 self.avatar_pose = self.avatar_animator.step(dt);
-                if let AvatarBackend::ThreeDVrm { model, rig } = &mut self.avatar_backend {
+                if let Some(AvatarBackend::ThreeDVrm { model, rig }) = &mut self.avatar_backend {
                     let _ = rig.evaluate(
                         model,
                         &self.avatar_pose,
@@ -574,17 +562,16 @@ impl DesktopApp {
             None
         };
         let avatar_layer: Element<'a, AppMessage> = match &self.avatar_backend {
-            AvatarBackend::TwoD(model_2d) => avatar_canvas_widget(
+            Some(AvatarBackend::TwoD(pack)) => avatar_canvas_widget(
                 self.avatar_pose,
-                model_2d,
-                status.tone,
+                pack,
                 AppMessage::LocalCursorMoved,
                 drag_opt,
             )
             .width(Length::Fill)
             .height(Length::Fill)
             .into(),
-            AvatarBackend::ThreeDVrm { model, rig } => avatar_vrm_widget(
+            Some(AvatarBackend::ThreeDVrm { model, rig }) => avatar_vrm_widget(
                 Arc::clone(model),
                 rig.latest_snapshot(),
                 AppMessage::LocalCursorMoved,
@@ -593,6 +580,11 @@ impl DesktopApp {
             .width(Length::Fill)
             .height(Length::Fill)
             .into(),
+            None => container(space())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::transparent_container_style)
+                .into(),
         };
         let mapped_avatar_layer: Element<'a, M> = avatar_layer.map(map_app);
 
@@ -612,27 +604,6 @@ impl DesktopApp {
             .style(theme::floating_pill_style);
 
         let mut action_pills = row![].spacing(3).align_y(Alignment::Center);
-
-        let mode_label = if self.avatar_loading {
-            "..."
-        } else {
-            self.avatar_catalog
-                .get(self.active_avatar_index)
-                .map_or("2D", AvatarEntry::mode_badge)
-        };
-        let mut model_btn = button(
-            text(mode_label)
-                .size(10)
-                .font(bold_font)
-                .wrapping(text::Wrapping::None)
-                .color(Color::WHITE),
-        )
-        .padding(Padding::from([3, 6]))
-        .style(theme::floating_icon_button_style);
-        if !self.avatar_loading {
-            model_btn = model_btn.on_press(map_app(AppMessage::CycleAvatarModel));
-        }
-        action_pills = action_pills.push(model_btn);
 
         if let Some((on_cycle_corner, on_close)) = overlay_controls {
             let corner_btn = button(
@@ -844,8 +815,7 @@ fn build_avatar_backend_from_asset(
     pose: &AvatarPose,
 ) -> AvatarBackend {
     match asset {
-        LoadedAvatarAsset::Builtin2D => AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime),
-        LoadedAvatarAsset::Pack2D(pack) => AvatarBackend::TwoD(Avatar2DModel::CustomPack(pack)),
+        LoadedAvatarAsset::Pack2D(pack) => AvatarBackend::TwoD(pack),
         LoadedAvatarAsset::Vrm3D(model) => {
             let mut rig = VrmRigState::new(&model);
             let _ = rig.evaluate(
@@ -890,21 +860,54 @@ pub fn run_standard_window(runtime_cfg: RuntimeConfig) -> iced::Result {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
     use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
     use crate::audio::voice_fx::VoiceFxConfig;
     use crate::avatar::{
-        AvatarConfig, AvatarEmotion, AvatarGesture, AvatarStateCommand, VowelWeights,
+        AvatarConfig, AvatarEmotion, AvatarEntryKind, AvatarGesture, AvatarStateCommand,
+        VowelWeights,
     };
     use crate::cursor::GlobalCursorSample;
     use crate::session::state::ServerActivity;
     use crate::tools::ToolRegistry;
 
-    fn test_runtime_cfg(startup_error: Option<&str>) -> RuntimeConfig {
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "gehihi_ui_test_{prefix}_{}_{}",
+                std::process::id(),
+                unique
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn test_runtime_cfg(avatar_dir: &Path, startup_error: Option<&str>) -> RuntimeConfig {
         RuntimeConfig {
             app_config: None,
-            avatar_config: AvatarConfig::default(),
+            avatar_config: AvatarConfig {
+                avatar_dir: avatar_dir.to_path_buf(),
+                avatar_model: None,
+            },
             voice_fx_config: VoiceFxConfig::default(),
             startup_error: startup_error.map(ToString::to_string),
             tools: Arc::new(ToolRegistry::new()),
@@ -913,7 +916,11 @@ mod tests {
 
     #[test]
     fn missing_config_shows_startup_notice_without_panicking() {
-        let app = DesktopApp::new(test_runtime_cfg(Some("Thiếu cấu hình GEMINI_API_KEY")));
+        let tmp = TempDirGuard::new("missing_cfg");
+        let app = DesktopApp::new(test_runtime_cfg(
+            &tmp.path,
+            Some("Thiếu cấu hình GEMINI_API_KEY"),
+        ));
         assert_eq!(app.ui_state.connection, ConnectionPhase::Idle);
         let notice = app.notice.expect("startup notice should be present");
         assert_eq!(notice.kind, NoticeKind::Error);
@@ -922,6 +929,7 @@ mod tests {
 
     #[test]
     fn partial_startup_warning_with_valid_app_config_uses_warning_severity() {
+        let tmp = TempDirGuard::new("partial_warn");
         let cfg = crate::config::AppConfig {
             gemini_api_key: "key".to_string(),
             gemini_model: "gemini-4-live".to_string(),
@@ -937,7 +945,10 @@ mod tests {
         };
         let app = DesktopApp::new(RuntimeConfig {
             app_config: Some(cfg),
-            avatar_config: AvatarConfig::default(),
+            avatar_config: AvatarConfig {
+                avatar_dir: tmp.path.clone(),
+                avatar_model: None,
+            },
             voice_fx_config: VoiceFxConfig::default(),
             startup_error: Some("Không thể khởi tạo công cụ tra cứu web.".to_string()),
             tools: Arc::new(ToolRegistry::new()),
@@ -948,7 +959,8 @@ mod tests {
 
     #[test]
     fn session_lifecycle_stale_run_id_and_dismiss_notice() {
-        let mut app = DesktopApp::new(test_runtime_cfg(None));
+        let tmp = TempDirGuard::new("session_lifecycle");
+        let mut app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
         let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::ControllerReady(cmd_tx)));
@@ -1045,7 +1057,8 @@ mod tests {
 
     #[test]
     fn avatar_events_tick_stale_run_id_and_anchor_update_pose() {
-        let mut app = DesktopApp::new(test_runtime_cfg(None));
+        let tmp = TempDirGuard::new("avatar_events");
+        let mut app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::ControllerReady(cmd_tx)));
         let _ = app.update(AppMessage::ToggleSession);
@@ -1198,7 +1211,8 @@ mod tests {
         let vrm_model = Arc::new(VrmModel::load_from_bytes(&glb).expect("minimal VRM should load"));
         let model_id = vrm_model.id;
 
-        let mut app = DesktopApp::new(test_runtime_cfg(None));
+        let tmp = TempDirGuard::new("vrm_tick");
+        let mut app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
         app.set_avatar_vrm_model(vrm_model);
 
         let mut now = Instant::now();
@@ -1208,17 +1222,17 @@ mod tests {
         }
 
         match &app.avatar_backend {
-            AvatarBackend::ThreeDVrm { rig, .. } => {
+            Some(AvatarBackend::ThreeDVrm { rig, .. }) => {
                 let snap = rig.latest_snapshot();
                 assert_eq!(snap.model_id, model_id);
                 assert_eq!(snap.vertices.len(), 3);
                 assert_eq!(snap.indices.len(), 3);
             }
-            AvatarBackend::TwoD(_) => panic!("expected ThreeDVrm backend"),
+            other => panic!("expected Some(ThreeDVrm) backend, got {other:?}"),
         }
     }
 
-    fn build_test_vrm_model() -> Arc<VrmModel> {
+    fn build_minimal_vrm_bytes() -> Vec<u8> {
         let mut json_bytes = serde_json::to_vec(&serde_json::json!({
             "asset": { "version": "2.0" },
             "extensionsUsed": ["VRMC_vrm"],
@@ -1255,16 +1269,64 @@ mod tests {
         glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
         glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
         glb.extend_from_slice(&bin);
+        glb
+    }
+
+    fn build_test_vrm_model() -> Arc<VrmModel> {
+        let glb = build_minimal_vrm_bytes();
         Arc::new(VrmModel::load_from_bytes(&glb).expect("minimal VRM should load"))
     }
 
     #[test]
-    fn invalid_startup_avatar_path_falls_back_to_builtin_with_warning_notice() {
+    fn startup_with_empty_auto_created_folder_sets_none_backend_and_error_notice() {
+        let tmp = TempDirGuard::new("empty_startup");
+        let missing_dir = tmp.path.join("auto_avatars");
+        assert!(!missing_dir.exists());
+
+        let app = DesktopApp::new(test_runtime_cfg(&missing_dir, None));
+        assert!(missing_dir.is_dir());
+        assert!(app.avatar_backend.is_none());
+        let notice = app.notice.expect("error notice expected");
+        assert_eq!(notice.kind, NoticeKind::Error);
+        assert!(notice.message.contains("Chưa có model nào"));
+    }
+
+    #[test]
+    fn startup_with_single_valid_model_auto_loads_backend() {
+        let tmp = TempDirGuard::new("single_startup");
+        fs::write(tmp.path.join("Solo.vrm"), build_minimal_vrm_bytes()).unwrap();
+
+        let app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
+        assert!(matches!(
+            app.avatar_backend,
+            Some(AvatarBackend::ThreeDVrm { .. })
+        ));
+        assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn startup_with_two_models_and_no_selection_sets_none_backend_and_error_notice() {
+        let tmp = TempDirGuard::new("two_startup");
+        fs::write(tmp.path.join("Alpha.vrm"), build_minimal_vrm_bytes()).unwrap();
+        fs::write(tmp.path.join("Beta.vrm"), build_minimal_vrm_bytes()).unwrap();
+
+        let app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
+        assert!(app.avatar_backend.is_none());
+        let notice = app.notice.expect("error notice expected");
+        assert_eq!(notice.kind, NoticeKind::Error);
+        assert!(notice.message.contains("GEHIHI_AVATAR_MODEL"));
+    }
+
+    #[test]
+    fn startup_with_nonexistent_configured_model_sets_none_backend_and_error_notice() {
+        let tmp = TempDirGuard::new("missing_model_startup");
+        fs::write(tmp.path.join("Alpha.vrm"), build_minimal_vrm_bytes()).unwrap();
+
         let cfg = RuntimeConfig {
             app_config: None,
             avatar_config: AvatarConfig {
-                avatar_dir: PathBuf::from("/nonexistent_gehihi_avatars_dir"),
-                avatar_path: Some(PathBuf::from("/nonexistent_gehihi_model.vrm")),
+                avatar_dir: tmp.path.clone(),
+                avatar_model: Some("DoesNotExist".to_string()),
             },
             voice_fx_config: VoiceFxConfig::default(),
             startup_error: None,
@@ -1272,30 +1334,16 @@ mod tests {
         };
 
         let app = DesktopApp::new(cfg);
-        assert!(matches!(
-            app.avatar_backend,
-            AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime)
-        ));
-        let notice = app.notice.expect("warning notice expected");
-        assert_eq!(notice.kind, NoticeKind::Warning);
-        assert!(notice.message.contains("Không tìm thấy model"));
-    }
-
-    #[test]
-    fn cycle_avatar_model_when_only_builtin_exists_shows_info_notice() {
-        let mut cfg = test_runtime_cfg(None);
-        cfg.avatar_config.avatar_dir = PathBuf::from("/nonexistent_gehihi_avatars_dir");
-        let mut app = DesktopApp::new(cfg);
-
-        let _ = app.update(AppMessage::CycleAvatarModel);
-        let notice = app.notice.expect("info notice expected");
-        assert_eq!(notice.kind, NoticeKind::Info);
-        assert!(notice.message.contains("Chưa thấy model khác"));
+        assert!(app.avatar_backend.is_none());
+        let notice = app.notice.expect("error notice expected");
+        assert_eq!(notice.kind, NoticeKind::Error);
+        assert!(notice.message.contains("DoesNotExist"));
     }
 
     #[test]
     fn avatar_loaded_ignores_stale_seq_preserves_backend_on_err_and_switches_on_ok() {
-        let mut app = DesktopApp::new(test_runtime_cfg(None));
+        let tmp = TempDirGuard::new("avatar_loaded");
+        let mut app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
         app.avatar_load_seq = 5;
         app.avatar_loading = true;
 
@@ -1313,10 +1361,7 @@ mod tests {
             result: Ok(LoadedAvatarAsset::Vrm3D(Arc::clone(&vrm_model))),
         });
         assert!(app.avatar_loading);
-        assert!(matches!(
-            app.avatar_backend,
-            AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime)
-        ));
+        assert!(app.avatar_backend.is_none());
 
         // Matching Err keeps previous backend and sets Warning notice
         let _ = app.update(AppMessage::AvatarLoaded {
@@ -1325,45 +1370,36 @@ mod tests {
             result: Err("Không thể tải model 3D VRM".to_string()),
         });
         assert!(!app.avatar_loading);
-        assert!(matches!(
-            app.avatar_backend,
-            AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime)
-        ));
+        assert!(app.avatar_backend.is_none());
         let notice = app.notice.as_ref().expect("warning notice expected");
         assert_eq!(notice.kind, NoticeKind::Warning);
 
-        // Matching Ok switches backend and clears warning notice
+        // Matching Ok switches backend and clears notice
         app.avatar_load_seq = 6;
         app.avatar_loading = true;
         let _ = app.update(AppMessage::AvatarLoaded {
             load_seq: 6,
-            entry: entry.clone(),
+            entry,
             result: Ok(LoadedAvatarAsset::Vrm3D(vrm_model)),
         });
         assert!(!app.avatar_loading);
         assert!(app.notice.is_none());
         match &app.avatar_backend {
-            AvatarBackend::ThreeDVrm { model, .. } => assert_eq!(model.id, model_id),
-            AvatarBackend::TwoD(_) => panic!("expected ThreeDVrm backend"),
+            Some(AvatarBackend::ThreeDVrm { model, .. }) => assert_eq!(model.id, model_id),
+            other => panic!("expected Some(ThreeDVrm) backend, got {other:?}"),
         }
-        assert_eq!(
-            app.avatar_catalog.get(app.active_avatar_index),
-            Some(&entry)
-        );
     }
 
     #[test]
     fn file_dropped_unsupported_path_sets_warning_notice() {
-        let mut app = DesktopApp::new(test_runtime_cfg(None));
+        let tmp = TempDirGuard::new("file_dropped");
+        let mut app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
         let _ = app.update(AppMessage::FileDropped(PathBuf::from(
             "/nonexistent_gehihi_dropped_file.txt",
         )));
         let notice = app.notice.expect("warning notice expected");
         assert_eq!(notice.kind, NoticeKind::Warning);
-        assert!(matches!(
-            app.avatar_backend,
-            AvatarBackend::TwoD(Avatar2DModel::BuiltinAnime)
-        ));
+        assert!(app.avatar_backend.is_none());
     }
 
     #[test]
@@ -1392,7 +1428,8 @@ mod tests {
 
     #[test]
     fn local_cursor_fallback_yields_to_global_and_resumes_after_stopped() {
-        let mut app = DesktopApp::new(test_runtime_cfg(None));
+        let tmp = TempDirGuard::new("local_cursor");
+        let mut app = DesktopApp::new(test_runtime_cfg(&tmp.path, None));
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
         let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::ControllerReady(cmd_tx)));
 

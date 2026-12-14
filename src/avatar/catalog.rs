@@ -2,24 +2,33 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::avatar::pack2d::{LoadedAvatarPack2D, parse_manifest_json};
 use crate::avatar::vrm::VrmModel;
 
 pub const DEFAULT_AVATAR_DIR: &str = "avatars";
 
+/// Resolves the default `avatars/` directory next to the current executable,
+/// falling back to a relative `avatars/` path if the executable path cannot be determined.
+pub fn default_avatar_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join(DEFAULT_AVATAR_DIR)))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_AVATAR_DIR))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvatarConfig {
     pub avatar_dir: PathBuf,
-    pub avatar_path: Option<PathBuf>,
+    pub avatar_model: Option<String>,
 }
 
 impl Default for AvatarConfig {
     fn default() -> Self {
         Self {
-            avatar_dir: PathBuf::from(DEFAULT_AVATAR_DIR),
-            avatar_path: None,
+            avatar_dir: default_avatar_dir(),
+            avatar_model: None,
         }
     }
 }
@@ -49,19 +58,18 @@ impl AvatarConfig {
 
         let avatar_dir = get_trimmed("GEHIHI_AVATAR_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_AVATAR_DIR));
-        let avatar_path = get_trimmed("GEHIHI_AVATAR_PATH").map(PathBuf::from);
+            .unwrap_or_else(default_avatar_dir);
+        let avatar_model = get_trimmed("GEHIHI_AVATAR_MODEL");
 
         Self {
             avatar_dir,
-            avatar_path,
+            avatar_model,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AvatarEntryKind {
-    Builtin2D,
     CustomPack2D(PathBuf),
     Vrm3D(PathBuf),
 }
@@ -74,36 +82,45 @@ pub struct AvatarEntry {
 
 #[derive(Debug, Clone)]
 pub enum LoadedAvatarAsset {
-    Builtin2D,
     Pack2D(Arc<LoadedAvatarPack2D>),
     Vrm3D(Arc<VrmModel>),
 }
 
 impl AvatarEntry {
-    /// Returns the built-in 2D anime avatar catalog entry.
-    pub fn builtin_2d() -> Self {
-        Self {
-            label: "2D Mặc định".to_string(),
-            kind: AvatarEntryKind::Builtin2D,
+    /// Returns `true` if `query` matches this entry's label, file name/stem (VRM), or folder name (2D pack)
+    /// ASCII case-insensitively.
+    pub fn matches_query(&self, query: &str) -> bool {
+        let q = query.trim();
+        if q.is_empty() {
+            return false;
         }
-    }
-
-    /// Returns a compact HUD mode badge (`"2D"` or `"3D"`).
-    pub fn mode_badge(&self) -> &'static str {
-        match self.kind {
-            AvatarEntryKind::Builtin2D | AvatarEntryKind::CustomPack2D(_) => "2D",
-            AvatarEntryKind::Vrm3D(_) => "3D",
+        if self.label.eq_ignore_ascii_case(q) {
+            return true;
+        }
+        match &self.kind {
+            AvatarEntryKind::Vrm3D(path) => {
+                let name_matches = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(q));
+                let stem_matches = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(q));
+                name_matches || stem_matches
+            }
+            AvatarEntryKind::CustomPack2D(dir) => dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(q)),
         }
     }
 
     /// Compares two entries by source identity, canonicalizing paths when possible.
     pub fn is_same_source(&self, other: &Self) -> bool {
         match (&self.kind, &other.kind) {
-            (AvatarEntryKind::Builtin2D, AvatarEntryKind::Builtin2D) => true,
             (AvatarEntryKind::CustomPack2D(a), AvatarEntryKind::CustomPack2D(b))
-            | (AvatarEntryKind::Vrm3D(a), AvatarEntryKind::Vrm3D(b)) => {
-                paths_match(a, b)
-            }
+            | (AvatarEntryKind::Vrm3D(a), AvatarEntryKind::Vrm3D(b)) => paths_match(a, b),
             _ => false,
         }
     }
@@ -194,43 +211,39 @@ pub fn classify_avatar_path(path: &Path) -> Result<AvatarEntry> {
     bail!("Đường dẫn avatar không hợp lệ: {}", path.display());
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AvatarCatalog {
     entries: Vec<AvatarEntry>,
 }
 
-impl Default for AvatarCatalog {
-    fn default() -> Self {
-        Self {
-            entries: vec![AvatarEntry::builtin_2d()],
-        }
-    }
-}
-
 impl AvatarCatalog {
-    /// Discovers `.vrm` files and 2D pack subdirectories in `dir`, plus an optional `explicit_path`.
-    pub fn discover(dir: &Path, explicit_path: Option<&Path>) -> Self {
-        let entries = vec![AvatarEntry::builtin_2d()];
+    /// Ensures `dir` exists (creating it if missing) and scans immediate `.vrm` files
+    /// and 2D pack subdirectories containing `avatar.json`, sorted deterministically.
+    pub fn ensure_and_discover(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Không thể tạo thư mục model \"{}\"", dir.display()))?;
+        if !dir.is_dir() {
+            bail!("Đường dẫn \"{}\" không phải là thư mục", dir.display());
+        }
+
+        let read_dir = fs::read_dir(dir)
+            .with_context(|| format!("Không thể đọc thư mục model \"{}\"", dir.display()))?;
+
         let mut discovered = Vec::new();
+        for item in read_dir.flatten() {
+            let path = item.path();
+            let is_candidate = if path.is_file() {
+                path.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("vrm"))
+            } else if path.is_dir() {
+                path.join("avatar.json").is_file()
+            } else {
+                false
+            };
 
-        if dir.is_dir()
-            && let Ok(read_dir) = fs::read_dir(dir)
-        {
-            for item in read_dir.flatten() {
-                let path = item.path();
-                let is_candidate = if path.is_file() {
-                    path.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("vrm"))
-                } else if path.is_dir() {
-                    path.join("avatar.json").is_file()
-                } else {
-                    false
-                };
-
-                if is_candidate && let Ok(entry) = classify_avatar_path(&path) {
-                    discovered.push(entry);
-                }
+            if is_candidate && let Ok(entry) = classify_avatar_path(&path) {
+                discovered.push(entry);
             }
         }
 
@@ -240,36 +253,61 @@ impl AvatarCatalog {
             key_a.cmp(&key_b)
         });
 
-        let mut catalog = Self { entries };
+        let mut catalog = Self::default();
         for entry in discovered {
             catalog.upsert(entry);
         }
 
-        if let Some(p) = explicit_path
-            && let Ok(entry) = classify_avatar_path(p)
-        {
-            catalog.upsert(entry);
-        }
-
-        catalog
+        Ok(catalog)
     }
 
-    /// Re-discovers `dir` while preserving previously added/dropped entries that still exist.
-    pub fn refresh_from_dir(&mut self, dir: &Path, explicit_path: Option<&Path>) {
-        let mut refreshed = Self::discover(dir, explicit_path);
-        for entry in self.entries.drain(..) {
-            if entry.kind == AvatarEntryKind::Builtin2D {
-                continue;
+    /// Resolves the startup avatar entry according to strict `GEHIHI_AVATAR_MODEL` rules.
+    pub fn resolve_selected_entry<'a>(
+        &'a self,
+        configured_model: Option<&str>,
+        dir: &Path,
+    ) -> Result<&'a AvatarEntry, String> {
+        if let Some(name) = configured_model.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(entry) = self.entries.iter().find(|e| e.matches_query(name)) {
+                return Ok(entry);
             }
-            let still_exists = match &entry.kind {
-                AvatarEntryKind::Builtin2D => true,
-                AvatarEntryKind::CustomPack2D(p) | AvatarEntryKind::Vrm3D(p) => p.exists(),
-            };
-            if still_exists {
-                refreshed.upsert(entry);
+            if self.entries.is_empty() {
+                return Err(format!(
+                    "Không tìm thấy model \"{name}\" trong thư mục \"{}\". Thư mục hiện đang trống.",
+                    dir.display()
+                ));
+            }
+            let available = self
+                .entries
+                .iter()
+                .map(|e| e.label.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(format!(
+                "Không tìm thấy model \"{name}\" trong thư mục \"{}\". Các model hiện có: {available}.",
+                dir.display()
+            ));
+        }
+
+        match self.entries.len() {
+            0 => Err(format!(
+                "Chưa có model nào trong thư mục \"{}\". Hãy thêm 1 file .vrm hoặc thư mục pack 2D (có avatar.json) vào đây nhé.",
+                dir.display()
+            )),
+            1 => Ok(&self.entries[0]),
+            _ => {
+                let available = self
+                    .entries
+                    .iter()
+                    .map(|e| e.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "Có nhiều model trong thư mục \"{}\" ({available}). Vui lòng đặt GEHIHI_AVATAR_MODEL=<tên_model> trong .env để chọn model mặc định.",
+                    dir.display()
+                ))
             }
         }
-        *self = refreshed;
     }
 
     pub fn entries(&self) -> &[AvatarEntry] {
@@ -303,7 +341,6 @@ impl AvatarCatalog {
 
 fn entry_sort_path(entry: &AvatarEntry) -> String {
     match &entry.kind {
-        AvatarEntryKind::Builtin2D => String::new(),
         AvatarEntryKind::CustomPack2D(p) | AvatarEntryKind::Vrm3D(p) => {
             p.to_string_lossy().to_ascii_lowercase()
         }
@@ -313,7 +350,6 @@ fn entry_sort_path(entry: &AvatarEntry) -> String {
 /// Loads the avatar asset for a catalog entry.
 pub fn load_avatar_entry(entry: &AvatarEntry) -> Result<LoadedAvatarAsset> {
     match &entry.kind {
-        AvatarEntryKind::Builtin2D => Ok(LoadedAvatarAsset::Builtin2D),
         AvatarEntryKind::CustomPack2D(dir) => {
             LoadedAvatarPack2D::load_from_dir(dir).map(|p| LoadedAvatarAsset::Pack2D(Arc::new(p)))
         }
@@ -483,26 +519,25 @@ mod tests {
 
     #[test]
     fn avatar_config_from_lookup_handles_defaults_whitespace_and_overrides() {
+        let expected_default = default_avatar_dir();
+
         let def = AvatarConfig::from_lookup(map_lookup(&[]));
-        assert_eq!(def.avatar_dir, PathBuf::from(DEFAULT_AVATAR_DIR));
-        assert_eq!(def.avatar_path, None);
+        assert_eq!(def.avatar_dir, expected_default);
+        assert_eq!(def.avatar_model, None);
 
         let blank = AvatarConfig::from_lookup(map_lookup(&[
             ("GEHIHI_AVATAR_DIR", "   \t "),
-            ("GEHIHI_AVATAR_PATH", "  \n "),
+            ("GEHIHI_AVATAR_MODEL", "  \n "),
         ]));
-        assert_eq!(blank.avatar_dir, PathBuf::from(DEFAULT_AVATAR_DIR));
-        assert_eq!(blank.avatar_path, None);
+        assert_eq!(blank.avatar_dir, expected_default);
+        assert_eq!(blank.avatar_model, None);
 
         let custom = AvatarConfig::from_lookup(map_lookup(&[
             ("GEHIHI_AVATAR_DIR", "  ./my_models  "),
-            ("GEHIHI_AVATAR_PATH", "  ./my_models/aria.vrm "),
+            ("GEHIHI_AVATAR_MODEL", "  aria.vrm "),
         ]));
         assert_eq!(custom.avatar_dir, PathBuf::from("./my_models"));
-        assert_eq!(
-            custom.avatar_path,
-            Some(PathBuf::from("./my_models/aria.vrm"))
-        );
+        assert_eq!(custom.avatar_model, Some("aria.vrm".to_string()));
     }
 
     #[test]
@@ -514,7 +549,6 @@ mod tests {
         fs::write(&vrm_path, build_minimal_vrm_bytes()).unwrap();
         let vrm_entry = classify_avatar_path(&vrm_path).unwrap();
         assert_eq!(vrm_entry.label, "MikaChan");
-        assert_eq!(vrm_entry.mode_badge(), "3D");
         assert!(matches!(vrm_entry.kind, AvatarEntryKind::Vrm3D(_)));
 
         // 2D pack folder and direct avatar.json file
@@ -522,7 +556,6 @@ mod tests {
         write_sample_pack2d(&pack_dir, "Chibi Sora");
         let dir_entry = classify_avatar_path(&pack_dir).unwrap();
         assert_eq!(dir_entry.label, "Chibi Sora");
-        assert_eq!(dir_entry.mode_badge(), "2D");
         assert!(matches!(dir_entry.kind, AvatarEntryKind::CustomPack2D(_)));
 
         let manifest_entry = classify_avatar_path(&pack_dir.join("avatar.json")).unwrap();
@@ -545,14 +578,16 @@ mod tests {
     }
 
     #[test]
-    fn catalog_discover_handles_missing_dir_sorts_entries_and_deduplicates_explicit_path() {
+    fn ensure_and_discover_auto_creates_missing_dir_and_returns_sorted_entries() {
         let tmp = TempDirGuard::new("discover");
 
-        // Nonexistent dir -> [Builtin2D]
-        let missing_dir = tmp.path.join("missing_avatars");
-        let empty_catalog = AvatarCatalog::discover(&missing_dir, None);
-        assert_eq!(empty_catalog.len(), 1);
-        assert_eq!(empty_catalog.entries()[0], AvatarEntry::builtin_2d());
+        // Missing dir -> auto-created and returns 0 entries
+        let missing_dir = tmp.path.join("nested/missing_avatars");
+        assert!(!missing_dir.exists());
+        let empty_catalog = AvatarCatalog::ensure_and_discover(&missing_dir).unwrap();
+        assert!(missing_dir.is_dir());
+        assert_eq!(empty_catalog.len(), 0);
+        assert!(empty_catalog.is_empty());
 
         // Populated dir with .vrm, 2D pack, and unrelated files
         let models_dir = tmp.path.join("avatars");
@@ -562,23 +597,87 @@ mod tests {
         write_sample_pack2d(&models_dir.join("alpha_dir"), "Alpha 2D");
         fs::write(models_dir.join("readme.txt"), "ignored").unwrap();
 
-        // Explicit path pointing to Beta.vrm already inside models_dir -> must deduplicate
-        let catalog = AvatarCatalog::discover(&models_dir, Some(&beta_vrm));
-        assert_eq!(catalog.len(), 3);
-        assert_eq!(catalog.entries()[0], AvatarEntry::builtin_2d());
-        assert_eq!(catalog.entries()[1].label, "Alpha 2D");
-        assert_eq!(catalog.entries()[2].label, "Beta");
+        let catalog = AvatarCatalog::ensure_and_discover(&models_dir).unwrap();
+        assert_eq!(catalog.len(), 2);
+        assert_eq!(catalog.entries()[0].label, "Alpha 2D");
+        assert_eq!(catalog.entries()[1].label, "Beta");
     }
 
     #[test]
-    fn load_avatar_entry_loads_builtin_pack2d_and_minimal_vrm() {
-        let tmp = TempDirGuard::new("load");
+    fn resolve_selected_entry_enforces_strict_selection_rules() {
+        let tmp = TempDirGuard::new("resolve");
+        let empty_dir = tmp.path.join("empty_avatars");
+        let empty_catalog = AvatarCatalog::ensure_and_discover(&empty_dir).unwrap();
 
-        let builtin = AvatarEntry::builtin_2d();
-        assert!(matches!(
-            load_avatar_entry(&builtin).unwrap(),
-            LoadedAvatarAsset::Builtin2D
-        ));
+        // 0 models -> Err
+        let err_empty = empty_catalog
+            .resolve_selected_entry(None, &empty_dir)
+            .unwrap_err();
+        assert!(err_empty.contains("Chưa có model nào"));
+
+        // 1 model + None -> Ok (auto-selected)
+        let one_dir = tmp.path.join("one_avatar");
+        fs::create_dir_all(&one_dir).unwrap();
+        fs::write(one_dir.join("Aria.vrm"), build_minimal_vrm_bytes()).unwrap();
+        let one_catalog = AvatarCatalog::ensure_and_discover(&one_dir).unwrap();
+        let auto_selected = one_catalog.resolve_selected_entry(None, &one_dir).unwrap();
+        assert_eq!(auto_selected.label, "Aria");
+
+        // 1 model + matching query (label/stem/filename case-insensitively) -> Ok
+        assert_eq!(
+            one_catalog
+                .resolve_selected_entry(Some("aria"), &one_dir)
+                .unwrap()
+                .label,
+            "Aria"
+        );
+        assert_eq!(
+            one_catalog
+                .resolve_selected_entry(Some("ARIA.VRM"), &one_dir)
+                .unwrap()
+                .label,
+            "Aria"
+        );
+
+        // 1 model + non-existent configured model -> Err (MUST NOT fall back to the 1 existing model)
+        let err_missing_one = one_catalog
+            .resolve_selected_entry(Some("missing"), &one_dir)
+            .unwrap_err();
+        assert!(err_missing_one.contains("missing"));
+        assert!(err_missing_one.contains("Aria"));
+
+        // 2 models + None -> Err (lists both names and mentions GEHIHI_AVATAR_MODEL)
+        let two_dir = tmp.path.join("two_avatars");
+        fs::create_dir_all(&two_dir).unwrap();
+        fs::write(two_dir.join("Beta.vrm"), build_minimal_vrm_bytes()).unwrap();
+        write_sample_pack2d(&two_dir.join("alpha_folder"), "Alpha 2D");
+        let two_catalog = AvatarCatalog::ensure_and_discover(&two_dir).unwrap();
+
+        let err_multi = two_catalog.resolve_selected_entry(None, &two_dir).unwrap_err();
+        assert!(err_multi.contains("Alpha 2D"));
+        assert!(err_multi.contains("Beta"));
+        assert!(err_multi.contains("GEHIHI_AVATAR_MODEL"));
+
+        // 2 models + matching query by folder name / label / filename -> Ok
+        assert_eq!(
+            two_catalog
+                .resolve_selected_entry(Some("ALPHA_FOLDER"), &two_dir)
+                .unwrap()
+                .label,
+            "Alpha 2D"
+        );
+        assert_eq!(
+            two_catalog
+                .resolve_selected_entry(Some("beta.vrm"), &two_dir)
+                .unwrap()
+                .label,
+            "Beta"
+        );
+    }
+
+    #[test]
+    fn load_avatar_entry_loads_pack2d_and_minimal_vrm() {
+        let tmp = TempDirGuard::new("load");
 
         let pack_dir = tmp.path.join("pack");
         write_sample_pack2d(&pack_dir, "Test Pack");

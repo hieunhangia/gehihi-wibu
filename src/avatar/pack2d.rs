@@ -1,5 +1,4 @@
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -327,13 +326,6 @@ impl LoadedAvatarPack2D {
             layers,
         })
     }
-}
-
-#[derive(Debug, Clone, Default)]
-pub enum Avatar2DModel {
-    #[default]
-    BuiltinAnime,
-    CustomPack(Arc<LoadedAvatarPack2D>),
 }
 
 #[cfg(test)]

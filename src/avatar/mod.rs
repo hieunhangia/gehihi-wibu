@@ -8,13 +8,13 @@ pub mod vrm;
 
 pub use catalog::{
     AvatarCatalog, AvatarConfig, AvatarEntry, AvatarEntryKind, DEFAULT_AVATAR_DIR,
-    LoadedAvatarAsset, classify_avatar_path, format_avatar_load_error_vietnamese,
-    load_avatar_entry,
+    LoadedAvatarAsset, classify_avatar_path, default_avatar_dir,
+    format_avatar_load_error_vietnamese, load_avatar_entry,
 };
 pub use lipsync::{LipSyncAnalyzer, LipSyncSample, VowelWeights};
 pub use pack2d::{
-    Avatar2DModel, AvatarPack2DManifest, BlinkState2D, Layer2DRole, Layer2DSpec,
-    LoadedAvatarPack2D, LoadedLayer2D, MouthShape2D,
+    AvatarPack2DManifest, BlinkState2D, Layer2DRole, Layer2DSpec, LoadedAvatarPack2D,
+    LoadedLayer2D, MouthShape2D,
 };
 pub use state::{
     AvatarAnimator, AvatarEmotion, AvatarGesture, AvatarPose, AvatarStateCommand, EmotionWeights,
@@ -28,7 +28,7 @@ pub use vrm::{
 
 #[derive(Debug)]
 pub enum AvatarBackend {
-    TwoD(Avatar2DModel),
+    TwoD(Arc<LoadedAvatarPack2D>),
     ThreeDVrm {
         model: Arc<VrmModel>,
         rig: Box<VrmRigState>,

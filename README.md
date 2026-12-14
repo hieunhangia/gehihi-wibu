@@ -106,8 +106,8 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 | `TAVILY_API_KEY` | Không | *(trống)* | API key Tavily; khi cấu hình sẽ tự động kích hoạt tool `web_search`. |
 | `TAVILY_API_URL` | Không | `https://api.tavily.com/search` | Endpoint của Tavily Search API. |
 | `GEHIHI_WINDOW_MODE` | Không | `auto` | Chế độ cửa sổ: `auto` (tự động), `standard` (cửa sổ chuẩn `AlwaysOnTop`), hoặc `layershell` (ưu tiên `wlr-layer-shell` trên Wayland). |
-| `GEHIHI_AVATAR_DIR` | Không | `avatars` | Thư mục tự quét các model `.vrm` (3D) và thư mục pack 2D (chứa `avatar.json`). |
-| `GEHIHI_AVATAR_PATH` | Không | *(trống)* | Đường dẫn trực tiếp tới 1 file `.vrm` hoặc 1 thư mục pack 2D để nạp mặc định khi mở app. |
+| `GEHIHI_AVATAR_DIR` | Không | `<app_dir>/avatars` | Thư mục chứa các model `.vrm` (3D) và thư mục pack 2D (chứa `avatar.json`); tự động tạo nếu chưa có. |
+| `GEHIHI_AVATAR_MODEL` | Tùy số lượng | *(trống)* | Tên model mặc định (tên hiển thị, tên file `.vrm` hoặc tên thư mục pack 2D). Tự chọn nếu chỉ có 1 model; bắt buộc nếu có từ 2 model trở lên. |
 | `GEHIHI_VOICE_FX_PRESET` | Không | `off` | Preset biến đổi giọng anime thời gian thực (`off`, `anime_soft`, `anime_cute`, `anime_bright`, `custom`). |
 | `GEHIHI_VOICE_PITCH_SEMITONES` | Không | `0.0` | Dịch cao độ giọng theo nửa cung (`-12.0` .. `12.0`), không làm thay đổi tốc độ nói. |
 | `GEHIHI_VOICE_FORMANT_BRIGHTNESS` | Không | `0.0` | Tăng/giảm độ sáng và độ trong trẻo của giọng (`-1.0` .. `1.0`). |
@@ -128,12 +128,11 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 
 ## 5. Nhân vật 2D / 3D (Avatar Overlay)
 
-Ứng dụng hiển thị trợ lý dưới dạng nhân vật nổi trong suốt kích thước `260×320`, hỗ trợ chuyển đổi nóng (live switching) giữa chế độ **2D** và **3D** mà không ngắt phiên thoại:
+Ứng dụng hiển thị trợ lý dưới dạng nhân vật nổi trong suốt kích thước `260×320` từ thư mục `avatars/` nằm cùng cấp với tệp chạy ứng dụng (tự động tạo thư mục này khi khởi động nếu chưa có):
 
 - **Định dạng được hỗ trợ:**
-  1. **2D Anime tích hợp sẵn (Mặc định):** Vẽ vector thuần Rust (`iced` Canvas) với biểu cảm, nháy mắt, cử chỉ và lip-sync 5 nguyên âm (`aa`, `ih`, `ou`, `ee`, `oh`).
-  2. **3D VRM 0.0 / 1.0 (`.vrm`):** Nạp trực tiếp file `.vrm` xuất từ VRoid Studio / VRoid Hub bằng bộ giải mã glTF/VRM & shader `wgpu` MToon thuần Rust.
-  3. **Custom Layered 2D PNG Pack:** Một thư mục chứa `avatar.json` và các lớp ảnh PNG trong suốt (đầu, thân, mắt, miệng, tóc...). Ví dụ `avatar.json` tối giản:
+  1. **3D VRM 0.0 / 1.0 (`.vrm`):** Nạp trực tiếp file `.vrm` xuất từ VRoid Studio / VRoid Hub bằng bộ giải mã glTF/VRM & shader `wgpu` MToon thuần Rust.
+  2. **Custom Layered 2D PNG Pack:** Một thư mục chứa `avatar.json` và các lớp ảnh PNG trong suốt (đầu, thân, mắt, miệng, tóc...). Ví dụ `avatar.json` tối giản:
      ```json
      {
        "version": 1,
@@ -149,10 +148,11 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
      }
      ```
 
-- **Cách nạp và chuyển đổi model:**
-  - **Đặt vào thư mục `avatars/`:** Bỏ các file `.vrm` hoặc thư mục pack 2D (chứa `avatar.json`) vào `./avatars/` (hoặc thư mục đặt trong `GEHIHI_AVATAR_DIR`), sau đó di chuột lên nhân vật và bấm nút **`2D` / `3D`** ở góc trên để xoay vòng qua các model.
-  - **Kéo thả trực tiếp (Drag & Drop):** Kéo thả một file `.vrm`, thư mục pack 2D, hoặc file `avatar.json` trực tiếp vào cửa sổ nhân vật để nạp bất đồng bộ ngay lập tức.
-  - **Cấu hình mặc định khi khởi động:** Đặt `GEHIHI_AVATAR_PATH=/duong/dan/toi/model.vrm` (hoặc thư mục pack 2D) trong `.env`.
+- **Quy tắc chọn và nạp model khi khởi động:**
+  - **Tự động tạo `<app_dir>/avatars`:** Khi mở app, hệ thống tự tạo thư mục `avatars/` cùng cấp tệp thực thi (hoặc thư mục chỉ định bởi `GEHIHI_AVATAR_DIR`) nếu chưa tồn tại.
+  - **Chỉ có 1 model trong thư mục:** App tự động chọn và nạp ngay model đó mà không cần cấu hình thêm.
+  - **Có từ 2 model trở lên (hoặc muốn chỉ định rõ):** Bắt buộc đặt `GEHIHI_AVATAR_MODEL=<tên_model>` trong `.env` (khớp tên hiển thị, tên file `.vrm` có/không có đuôi, hoặc tên thư mục pack 2D). Nếu thiếu hoặc nhập sai tên, app sẽ hiển thị thông báo hướng dẫn chi tiết.
+  - **Kéo thả trực tiếp (Drag & Drop):** Có thể kéo thả một file `.vrm`, thư mục pack 2D, hoặc file `avatar.json` trực tiếp vào cửa sổ nhân vật để nạp bất đồng bộ ngay lập tức.
 
 - **Theo dõi ánh mắt toàn màn hình (Global Cursor Eye-Tracking):**
   - Nhân vật tự động liếc mắt và xoay nhẹ đầu theo vị trí con trỏ chuột toàn hệ thống trên **Windows** (`GetCursorPos`), **Linux Hyprland / X11**, và **Wayland** (`PipeWire` `MetaCursor`).
