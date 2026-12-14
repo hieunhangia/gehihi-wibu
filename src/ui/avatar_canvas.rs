@@ -4,9 +4,7 @@ use iced::mouse;
 use iced::widget::canvas::{self, Action, Frame, Geometry, Program};
 use iced::{Event, Point, Rectangle, Renderer, Size, Theme, Vector};
 
-use crate::avatar::pack2d::{
-    Layer2DRole, Layer2DSpec, LoadedAvatarPack2D, layer_visible_for_pose,
-};
+use crate::avatar::pack2d::{Layer2DRole, Layer2DSpec, LoadedAvatarPack2D, layer_visible_for_pose};
 use crate::avatar::state::AvatarPose;
 
 pub struct AvatarCanvas<'a, M> {
@@ -72,6 +70,118 @@ impl<'a, M: Clone> Program<M> for AvatarCanvas<'a, M> {
     }
 }
 
+fn compute_pack_content_bounds(pack: &LoadedAvatarPack2D) -> Rectangle {
+    let canvas_w = if pack.canvas_width.is_finite() {
+        pack.canvas_width.max(1.0)
+    } else {
+        1.0
+    };
+    let canvas_h = if pack.canvas_height.is_finite() {
+        pack.canvas_height.max(1.0)
+    } else {
+        1.0
+    };
+
+    let mut min_x = 0.0_f32;
+    let mut min_y = 0.0_f32;
+    let mut max_x = canvas_w;
+    let mut max_y = canvas_h;
+
+    for layer in &pack.layers {
+        let spec = &layer.spec;
+        let cx = canvas_w * spec.anchor[0] + spec.offset[0];
+        let cy = canvas_h * spec.anchor[1] + spec.offset[1];
+        let w = (layer.width as f32) * spec.scale;
+        let h = (layer.height as f32) * spec.scale;
+        let left = cx - w * spec.anchor[0];
+        let right = left + w;
+        let top = cy - h * spec.anchor[1];
+        let bottom = top + h;
+
+        if left.is_finite()
+            && right.is_finite()
+            && top.is_finite()
+            && bottom.is_finite()
+            && w.is_finite()
+            && h.is_finite()
+        {
+            min_x = min_x.min(left);
+            min_y = min_y.min(top);
+            max_x = max_x.max(right);
+            max_y = max_y.max(bottom);
+        }
+    }
+
+    Rectangle::new(
+        Point::new(min_x, min_y),
+        Size::new((max_x - min_x).max(1.0), (max_y - min_y).max(1.0)),
+    )
+}
+
+fn compute_custom_layer_placement_in_content(
+    bounds: Size,
+    canvas_width: f32,
+    canvas_height: f32,
+    content_bounds: Rectangle,
+    layer_width: u32,
+    layer_height: u32,
+    spec: &Layer2DSpec,
+) -> (f32, Point, Rectangle) {
+    let safe_bounds_w = if bounds.width.is_finite() {
+        bounds.width.max(0.0)
+    } else {
+        0.0
+    };
+    let safe_bounds_h = if bounds.height.is_finite() {
+        bounds.height.max(0.0)
+    } else {
+        0.0
+    };
+    let content_w = if content_bounds.width.is_finite() {
+        content_bounds.width.max(1.0)
+    } else {
+        1.0
+    };
+    let content_h = if content_bounds.height.is_finite() {
+        content_bounds.height.max(1.0)
+    } else {
+        1.0
+    };
+    let content_x = if content_bounds.x.is_finite() {
+        content_bounds.x
+    } else {
+        0.0
+    };
+    let content_y = if content_bounds.y.is_finite() {
+        content_bounds.y
+    } else {
+        0.0
+    };
+
+    let scale = (safe_bounds_w / content_w)
+        .min(safe_bounds_h / content_h)
+        .max(0.01);
+    let ox = (safe_bounds_w - content_w * scale) * 0.5 - content_x * scale;
+    let oy = (safe_bounds_h - content_h * scale) * 0.5 - content_y * scale;
+    let pivot = Point::new(
+        ox + (canvas_width * spec.anchor[0] + spec.offset[0]) * scale,
+        oy + (canvas_height * spec.anchor[1] + spec.offset[1]) * scale,
+    );
+    let safe_layer_scale = if spec.scale.is_finite() && spec.scale > 0.0 {
+        spec.scale
+    } else {
+        1.0
+    };
+    let draw_w = (layer_width as f32) * safe_layer_scale * scale;
+    let draw_h = (layer_height as f32) * safe_layer_scale * scale;
+    let local_rect = Rectangle::new(
+        Point::new(-draw_w * spec.anchor[0], -draw_h * spec.anchor[1]),
+        Size::new(draw_w, draw_h),
+    );
+    (scale, pivot, local_rect)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn compute_custom_layer_placement(
     bounds: Size,
     canvas_width: f32,
@@ -80,40 +190,30 @@ fn compute_custom_layer_placement(
     layer_height: u32,
     spec: &Layer2DSpec,
 ) -> (f32, Point, Rectangle) {
-    let scale = (bounds.width / canvas_width)
-        .min(bounds.height / canvas_height)
-        .max(0.01);
-    let ox = (bounds.width - canvas_width * scale) * 0.5;
-    let oy = (bounds.height - canvas_height * scale) * 0.5;
-    let pivot = Point::new(
-        ox + (canvas_width * spec.anchor[0] + spec.offset[0]) * scale,
-        oy + (canvas_height * spec.anchor[1] + spec.offset[1]) * scale,
-    );
-    let draw_w = (layer_width as f32) * spec.scale * scale;
-    let draw_h = (layer_height as f32) * spec.scale * scale;
-    let local_rect = Rectangle::new(
-        Point::new(-draw_w * spec.anchor[0], -draw_h * spec.anchor[1]),
-        Size::new(draw_w, draw_h),
-    );
-    (scale, pivot, local_rect)
+    compute_custom_layer_placement_in_content(
+        bounds,
+        canvas_width,
+        canvas_height,
+        Rectangle::new(Point::ORIGIN, Size::new(canvas_width, canvas_height)),
+        layer_width,
+        layer_height,
+        spec,
+    )
 }
 
-fn draw_custom_pack(
-    frame: &mut Frame,
-    bounds: Size,
-    pack: &LoadedAvatarPack2D,
-    pose: &AvatarPose,
-) {
+fn draw_custom_pack(frame: &mut Frame, bounds: Size, pack: &LoadedAvatarPack2D, pose: &AvatarPose) {
+    let content_bounds = compute_pack_content_bounds(pack);
     for layer in &pack.layers {
         if !layer_visible_for_pose(&layer.spec, pose) {
             continue;
         }
 
         let spec = &layer.spec;
-        let (scale, pivot, local_rect) = compute_custom_layer_placement(
+        let (scale, pivot, local_rect) = compute_custom_layer_placement_in_content(
             bounds,
             pack.canvas_width,
             pack.canvas_height,
+            content_bounds,
             layer.width,
             layer.height,
             spec,
@@ -165,10 +265,7 @@ fn draw_custom_pack(
                     );
                 }
                 Layer2DRole::HandWave => {
-                    frame.translate(Vector::new(
-                        0.0,
-                        (1.0 - pose.gesture_wave) * 30.0 * scale,
-                    ));
+                    frame.translate(Vector::new(0.0, (1.0 - pose.gesture_wave) * 30.0 * scale));
                     frame.rotate((pose.gesture_wave * 4.0 * PI).sin() * 0.35);
                 }
             }
@@ -249,5 +346,97 @@ mod tests {
 
         let center_x = pivot.x + local_rect.x + local_rect.width * 0.5;
         assert!((center_x - 130.0).abs() < 1e-4);
+    }
+
+    fn make_test_pack(
+        canvas_w: f32,
+        canvas_h: f32,
+        layer_w: u32,
+        layer_h: u32,
+    ) -> LoadedAvatarPack2D {
+        use crate::avatar::pack2d::LoadedLayer2D;
+        let spec = test_spec([0.5, 0.5], [0.0, 0.0], 1.0);
+        let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![255, 255, 255, 255]);
+        LoadedAvatarPack2D {
+            name: "FullBody2D".to_string(),
+            canvas_width: canvas_w,
+            canvas_height: canvas_h,
+            layers: vec![LoadedLayer2D {
+                spec,
+                width: layer_w,
+                height: layer_h,
+                handle,
+            }],
+        }
+    }
+
+    #[test]
+    fn tall_full_body_layer_contain_fits_within_portrait_wide_and_narrow_viewports() {
+        let pack = make_test_pack(512.0, 512.0, 512, 1024);
+        let content_bounds = compute_pack_content_bounds(&pack);
+        let layer = &pack.layers[0];
+
+        // 1. Portrait 260x320: fits vertically (height 1024 is constraining)
+        let portrait = Size::new(260.0, 320.0);
+        let (scale, pivot, rect) = compute_custom_layer_placement_in_content(
+            portrait,
+            pack.canvas_width,
+            pack.canvas_height,
+            content_bounds,
+            layer.width,
+            layer.height,
+            &layer.spec,
+        );
+        let left = pivot.x + rect.x;
+        let right = left + rect.width;
+        let top = pivot.y + rect.y;
+        let bottom = top + rect.height;
+        assert!((scale - 320.0 / 1024.0).abs() < 1e-5);
+        assert!(top >= -1e-4 && bottom <= portrait.height + 1e-4);
+        assert!(left >= -1e-4 && right <= portrait.width + 1e-4);
+        assert!((top - 0.0).abs() < 1e-4);
+        assert!((bottom - 320.0).abs() < 1e-4);
+
+        // 2. Wide landscape 800x320: fits vertically
+        let wide = Size::new(800.0, 320.0);
+        let (scale_w, pivot_w, rect_w) = compute_custom_layer_placement_in_content(
+            wide,
+            pack.canvas_width,
+            pack.canvas_height,
+            content_bounds,
+            layer.width,
+            layer.height,
+            &layer.spec,
+        );
+        let left_w = pivot_w.x + rect_w.x;
+        let right_w = left_w + rect_w.width;
+        let top_w = pivot_w.y + rect_w.y;
+        let bottom_w = top_w + rect_w.height;
+        assert!((scale_w - 320.0 / 1024.0).abs() < 1e-5);
+        assert!(top_w >= -1e-4 && bottom_w <= wide.height + 1e-4);
+        assert!(left_w >= -1e-4 && right_w <= wide.width + 1e-4);
+        assert!((top_w - 0.0).abs() < 1e-4);
+        assert!((bottom_w - 320.0).abs() < 1e-4);
+
+        // 3. Very narrow 100x500: fits horizontally (width 512 is constraining)
+        let narrow = Size::new(100.0, 500.0);
+        let (scale_n, pivot_n, rect_n) = compute_custom_layer_placement_in_content(
+            narrow,
+            pack.canvas_width,
+            pack.canvas_height,
+            content_bounds,
+            layer.width,
+            layer.height,
+            &layer.spec,
+        );
+        let left_n = pivot_n.x + rect_n.x;
+        let right_n = left_n + rect_n.width;
+        let top_n = pivot_n.y + rect_n.y;
+        let bottom_n = top_n + rect_n.height;
+        assert!((scale_n - 100.0 / 512.0).abs() < 1e-5);
+        assert!(top_n >= -1e-4 && bottom_n <= narrow.height + 1e-4);
+        assert!(left_n >= -1e-4 && right_n <= narrow.width + 1e-4);
+        assert!((left_n - 0.0).abs() < 1e-4);
+        assert!((right_n - 100.0).abs() < 1e-4);
     }
 }

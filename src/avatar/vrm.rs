@@ -240,10 +240,79 @@ pub struct SpringJointSpec {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct VrmCameraMatrices {
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub view_proj: Mat4,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct VrmCameraFraming {
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+    pub center: Vec3,
+    pub half_extents: Vec3,
     pub eye: Vec3,
     pub target: Vec3,
     pub fov_y_rad: f32,
+}
+
+impl VrmCameraFraming {
+    pub fn from_bounds(bounds_min: Vec3, bounds_max: Vec3, fov_y_rad: f32) -> Self {
+        let center = (bounds_min + bounds_max) * 0.5;
+        let raw_half = (bounds_max - bounds_min) * 0.5;
+        let half_extents = Vec3::new(
+            raw_half.x.max(0.05),
+            raw_half.y.max(0.05),
+            raw_half.z.max(0.02),
+        );
+        let mut framing = Self {
+            bounds_min,
+            bounds_max,
+            center,
+            half_extents,
+            eye: Vec3::ZERO,
+            target: center,
+            fov_y_rad,
+        };
+        let default_cam = framing.camera_for_aspect(260.0 / 320.0);
+        framing.eye = default_cam.eye;
+        framing.target = default_cam.target;
+        framing
+    }
+
+    pub fn camera_for_aspect(&self, viewport_aspect: f32) -> VrmCameraMatrices {
+        let aspect = if viewport_aspect.is_finite() && viewport_aspect > 0.05 {
+            viewport_aspect.clamp(0.05, 20.0)
+        } else {
+            260.0 / 320.0
+        };
+        const FIT_PADDING: f32 = 1.08;
+        let tan_half_y = (self.fov_y_rad * 0.5).tan().max(1e-4);
+        let tan_half_x = (tan_half_y * aspect).max(1e-4);
+        let dist_y = (self.half_extents.y * FIT_PADDING) / tan_half_y;
+        let dist_x = (self.half_extents.x * FIT_PADDING) / tan_half_x;
+        let dist_from_front = dist_y.max(dist_x).max(0.25);
+        let cam_dist =
+            (dist_from_front + self.half_extents.z).clamp(self.half_extents.z + 0.25, 200.0);
+
+        let target = self.center;
+        let eye = Vec3::new(target.x, target.y, target.z + cam_dist);
+
+        let front_clearance = (cam_dist - self.half_extents.z).max(0.05);
+        let near = (front_clearance * 0.25).clamp(0.01, 0.5);
+        let far = (cam_dist + self.half_extents.z * 3.0 + 10.0).max(near + 20.0);
+
+        let proj = Mat4::perspective_rh(self.fov_y_rad, aspect, near, far);
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let view_proj = proj * view;
+
+        VrmCameraMatrices {
+            eye,
+            target,
+            view_proj,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -310,7 +379,7 @@ impl VrmModel {
         let primitives = parse_primitives(&gltf, &buffers, materials.len(), skins.len())?;
         let spring_joints = parse_spring_joints(extensions, version, &nodes);
 
-        let framing = compute_framing(version, &nodes, &topo_order, &humanoid, &primitives);
+        let framing = compute_framing(version, &nodes, &topo_order, &humanoid, &skins, &primitives);
 
         Ok(Self {
             id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed),
@@ -521,7 +590,8 @@ fn parse_expressions(
                 let Some(key) = ExpressionKey::from_vrm1_preset(preset_name) else {
                     continue;
                 };
-                let Some(binds) = preset_val.get("morphTargetBinds").and_then(Value::as_array) else {
+                let Some(binds) = preset_val.get("morphTargetBinds").and_then(Value::as_array)
+                else {
                     continue;
                 };
                 let mut list = Vec::new();
@@ -532,10 +602,7 @@ fn parse_expressions(
                     let Some(morph_idx) = bind.get("index").and_then(Value::as_u64) else {
                         continue;
                     };
-                    let weight = bind
-                        .get("weight")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(1.0) as f32;
+                    let weight = bind.get("weight").and_then(Value::as_f64).unwrap_or(1.0) as f32;
                     if let Some(Some(mesh_index)) = node_to_mesh.get(node_idx as usize) {
                         list.push(MorphBinding {
                             mesh_index: *mesh_index,
@@ -579,10 +646,8 @@ fn parse_expressions(
                     let Some(morph_idx) = bind.get("index").and_then(Value::as_u64) else {
                         continue;
                     };
-                    let raw_weight = bind
-                        .get("weight")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(100.0) as f32;
+                    let raw_weight =
+                        bind.get("weight").and_then(Value::as_f64).unwrap_or(100.0) as f32;
                     list.push(MorphBinding {
                         mesh_index: mesh_idx as usize,
                         morph_index: morph_idx as usize,
@@ -615,18 +680,19 @@ fn parse_textures(
                     buf.get(start..end).map(|s| s.to_vec())
                 })
             }
-            gltf::image::Source::Uri { uri, .. } => {
-                uri.strip_prefix("data:").and_then(|rest| {
-                    let (_, encoded) = rest.split_once(";base64,")?;
-                    base64::engine::general_purpose::STANDARD
-                        .decode(encoded.trim())
-                        .ok()
-                })
-            }
+            gltf::image::Source::Uri { uri, .. } => uri.strip_prefix("data:").and_then(|rest| {
+                let (_, encoded) = rest.split_once(";base64,")?;
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded.trim())
+                    .ok()
+            }),
         };
 
         let Some(raw) = bytes_opt else {
-            tracing::warn!(texture_index = tex.index(), "VRM texture image data unavailable; falling back to solid color");
+            tracing::warn!(
+                texture_index = tex.index(),
+                "VRM texture image data unavailable; falling back to solid color"
+            );
             continue;
         };
 
@@ -671,9 +737,7 @@ fn parse_materials(
         None
     };
 
-    let json_materials = root_json
-        .get("materials")
-        .and_then(Value::as_array);
+    let json_materials = root_json.get("materials").and_then(Value::as_array);
 
     let mut out = Vec::new();
     for (idx, mat) in gltf.document.materials().enumerate() {
@@ -1026,7 +1090,10 @@ fn parse_spring_joints(
                     continue;
                 };
                 for joint in joints {
-                    let Some(idx) = joint.get("node").and_then(Value::as_u64).map(|u| u as usize)
+                    let Some(idx) = joint
+                        .get("node")
+                        .and_then(Value::as_u64)
+                        .map(|u| u as usize)
                     else {
                         continue;
                     };
@@ -1085,9 +1152,15 @@ fn parse_xyz(val: Option<&Value>, default: Vec3) -> Vec3 {
     }
     if let Some(obj) = v.as_object() {
         let vec = Vec3::new(
-            obj.get("x").and_then(Value::as_f64).unwrap_or(default.x as f64) as f32,
-            obj.get("y").and_then(Value::as_f64).unwrap_or(default.y as f64) as f32,
-            obj.get("z").and_then(Value::as_f64).unwrap_or(default.z as f64) as f32,
+            obj.get("x")
+                .and_then(Value::as_f64)
+                .unwrap_or(default.x as f64) as f32,
+            obj.get("y")
+                .and_then(Value::as_f64)
+                .unwrap_or(default.y as f64) as f32,
+            obj.get("z")
+                .and_then(Value::as_f64)
+                .unwrap_or(default.z as f64) as f32,
         );
         return if vec.length_squared() > 1e-8 {
             vec.normalize()
@@ -1117,14 +1190,115 @@ fn root_facing_rotation(version: VrmVersion) -> Quat {
     }
 }
 
-fn eval_rest_world_matrices(
+fn compute_posed_local_transforms(
+    version: VrmVersion,
+    nodes: &[VrmNode],
+    humanoid: &HashMap<HumanoidBone, usize>,
+    pose: &AvatarPose,
+) -> (Vec<Vec3>, Vec<Quat>) {
+    let is_vrm1 = version == VrmVersion::Vrm1;
+    let pitch_sign = if is_vrm1 { -1.0 } else { 1.0 };
+    let roll_sign = if is_vrm1 { -1.0 } else { 1.0 };
+
+    let mut local_trans: Vec<Vec3> = nodes.iter().map(|n| n.translation).collect();
+    let mut local_rots: Vec<Quat> = nodes.iter().map(|n| n.rotation).collect();
+
+    // Procedural Humanoid Bone Posing
+    if let Some(&hips) = humanoid.get(&HumanoidBone::Hips) {
+        local_trans[hips] += Vec3::new(0.0, pose.breath * 0.008, 0.0);
+        local_rots[hips] *= Quat::from_rotation_z(roll_sign * pose.body_sway * 0.02);
+    }
+
+    if let Some(&spine) = humanoid.get(&HumanoidBone::Spine) {
+        local_rots[spine] *= Quat::from_euler(
+            glam::EulerRot::YXZ,
+            pose.body_sway * 0.025,
+            pitch_sign * (pose.breath - 0.5) * 0.025,
+            roll_sign * pose.body_sway * 0.02,
+        );
+    }
+
+    if let Some(&chest) = humanoid.get(&HumanoidBone::Chest) {
+        local_rots[chest] *= Quat::from_rotation_x(pitch_sign * (pose.breath - 0.5) * 0.03);
+    }
+
+    if let Some(&neck) = humanoid.get(&HumanoidBone::Neck) {
+        local_rots[neck] *= Quat::from_euler(
+            glam::EulerRot::YXZ,
+            pose.head_yaw * 0.35,
+            pitch_sign * pose.head_pitch * 0.35,
+            roll_sign * pose.head_roll * 0.35,
+        );
+    }
+
+    if let Some(&head) = humanoid.get(&HumanoidBone::Head) {
+        local_rots[head] *= Quat::from_euler(
+            glam::EulerRot::YXZ,
+            pose.head_yaw * 0.65,
+            pitch_sign * pose.head_pitch * 0.65,
+            roll_sign * pose.head_roll * 0.65,
+        );
+    }
+
+    for bone in [HumanoidBone::LeftEye, HumanoidBone::RightEye] {
+        if let Some(&eye_idx) = humanoid.get(&bone) {
+            local_rots[eye_idx] *= Quat::from_euler(
+                glam::EulerRot::YXZ,
+                pose.eye_x * 0.24,
+                pitch_sign * pose.eye_y * 0.16,
+                0.0,
+            );
+        }
+    }
+
+    // Relaxed idle arms (break out of T-pose) + gesture_wave / gesture_shrug
+    let arm_z_sign = if is_vrm1 { -1.0 } else { 1.0 };
+    let shrug = pose.gesture_shrug.clamp(0.0, 1.0);
+    if let Some(&ls) = humanoid.get(&HumanoidBone::LeftShoulder) {
+        local_rots[ls] *= Quat::from_rotation_z(-arm_z_sign * shrug * 0.18);
+    }
+    if let Some(&rs) = humanoid.get(&HumanoidBone::RightShoulder) {
+        local_rots[rs] *= Quat::from_rotation_z(arm_z_sign * shrug * 0.18);
+    }
+
+    if let Some(&lua) = humanoid.get(&HumanoidBone::LeftUpperArm) {
+        local_rots[lua] *= Quat::from_euler(glam::EulerRot::YXZ, -0.14, 0.0, arm_z_sign * 1.18);
+    }
+    if let Some(&lla) = humanoid.get(&HumanoidBone::LeftLowerArm) {
+        local_rots[lla] *= Quat::from_rotation_y(-0.21);
+    }
+
+    let wave = pose.gesture_wave.clamp(0.0, 1.0);
+    if let Some(&rua) = humanoid.get(&HumanoidBone::RightUpperArm) {
+        let down_z = -arm_z_sign * 1.18 * (1.0 - wave * 0.85);
+        let fwd_y = 0.14 + wave * 0.35;
+        local_rots[rua] *= Quat::from_euler(glam::EulerRot::YXZ, fwd_y, 0.0, down_z);
+    }
+    if let Some(&rla) = humanoid.get(&HumanoidBone::RightLowerArm) {
+        let wave_osc = (wave * 4.0 * PI).sin() * 0.35 * wave;
+        local_rots[rla] *= Quat::from_euler(
+            glam::EulerRot::YXZ,
+            0.21 + wave * 0.75,
+            0.0,
+            arm_z_sign * wave_osc,
+        );
+    }
+
+    (local_trans, local_rots)
+}
+
+fn compute_framing(
     version: VrmVersion,
     nodes: &[VrmNode],
     topo_order: &[usize],
-) -> Vec<Mat4> {
+    humanoid: &HashMap<HumanoidBone, usize>,
+    skins: &[VrmSkin],
+    primitives: &[VrmPrimitive],
+) -> VrmCameraFraming {
+    let fov_y_rad = 32.0_f32.to_radians();
     let root_mat = Mat4::from_quat(root_facing_rotation(version));
-    let local_trans: Vec<Vec3> = nodes.iter().map(|n| n.translation).collect();
-    let local_rots: Vec<Quat> = nodes.iter().map(|n| n.rotation).collect();
+    let (local_trans, local_rots) =
+        compute_posed_local_transforms(version, nodes, humanoid, &AvatarPose::default());
     let mut world = vec![Mat4::IDENTITY; nodes.len()];
     evaluate_world_matrices(
         nodes,
@@ -1134,75 +1308,97 @@ fn eval_rest_world_matrices(
         &local_rots,
         &mut world,
     );
-    world
-}
-
-fn compute_framing(
-    version: VrmVersion,
-    nodes: &[VrmNode],
-    topo_order: &[usize],
-    humanoid: &HashMap<HumanoidBone, usize>,
-    primitives: &[VrmPrimitive],
-) -> VrmCameraFraming {
-    let fov_y_rad = 32.0_f32.to_radians();
-    let world = eval_rest_world_matrices(version, nodes, topo_order);
-
-    if let Some(&head_idx) = humanoid.get(&HumanoidBone::Head) {
-        let head_pos = world[head_idx].w_axis.truncate();
-        let hips_y = humanoid
-            .get(&HumanoidBone::Hips)
-            .map(|&i| world[i].w_axis.y)
-            .unwrap_or(head_pos.y * 0.55);
-        let height_scale = (head_pos.y - hips_y).abs().clamp(0.30, 2.0);
-        let chest_y = humanoid
-            .get(&HumanoidBone::Chest)
-            .or_else(|| humanoid.get(&HumanoidBone::Spine))
-            .map(|&i| (head_pos.y + world[i].w_axis.y) * 0.5)
-            .unwrap_or(head_pos.y - 0.14 * height_scale);
-        let target = Vec3::new(head_pos.x, chest_y, head_pos.z);
-        let half_span = (0.28 * height_scale).max(0.18);
-        let cam_dist = (half_span / (fov_y_rad * 0.5).tan()).clamp(0.45, 3.2);
-        let eye = Vec3::new(target.x, target.y + 0.03 * height_scale, target.z + cam_dist);
-        return VrmCameraFraming {
-            eye,
-            target,
-            fov_y_rad,
-        };
-    }
 
     let mut min_v = Vec3::splat(f32::INFINITY);
     let mut max_v = Vec3::splat(f32::NEG_INFINITY);
+    let mut has_finite_vertex = false;
+
     for prim in primitives {
-        let mat = world.get(prim.node_index).copied().unwrap_or(Mat4::IDENTITY);
-        for p in &prim.positions {
-            let wp = mat.transform_point3(Vec3::from_array(*p));
-            min_v = min_v.min(wp);
-            max_v = max_v.max(wp);
+        let vert_count = prim.positions.len();
+        if let Some(skin_idx) = prim.skin_index
+            && let Some(skin) = skins.get(skin_idx)
+            && prim.joints.len() == vert_count
+            && prim.weights.len() == vert_count
+        {
+            let skin_mats: Vec<Mat4> = skin
+                .joints
+                .iter()
+                .zip(skin.inverse_bind_matrices.iter())
+                .map(|(&joint_node, &inv_bind)| world[joint_node] * inv_bind)
+                .collect();
+
+            for i in 0..vert_count {
+                let p = Vec3::from_array(prim.positions[i]);
+                let j = prim.joints[i];
+                let w = prim.weights[i];
+                let w_sum = w[0] + w[1] + w[2] + w[3];
+
+                let wp = if w_sum > 1e-5 {
+                    let mut acc_p = Vec3::ZERO;
+                    for k in 0..4 {
+                        let wk = w[k];
+                        if wk <= 0.0 {
+                            continue;
+                        }
+                        if let Some(&m) = skin_mats.get(j[k] as usize) {
+                            acc_p += m.transform_point3(p) * wk;
+                        }
+                    }
+                    acc_p
+                } else {
+                    let m = world
+                        .get(prim.node_index)
+                        .copied()
+                        .unwrap_or(Mat4::IDENTITY);
+                    m.transform_point3(p)
+                };
+
+                if wp.is_finite() {
+                    min_v = min_v.min(wp);
+                    max_v = max_v.max(wp);
+                    has_finite_vertex = true;
+                }
+            }
+        } else {
+            let m = world
+                .get(prim.node_index)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            for pos in &prim.positions {
+                let wp = m.transform_point3(Vec3::from_array(*pos));
+                if wp.is_finite() {
+                    min_v = min_v.min(wp);
+                    max_v = max_v.max(wp);
+                    has_finite_vertex = true;
+                }
+            }
         }
     }
 
-    if !min_v.is_finite() || !max_v.is_finite() {
-        return VrmCameraFraming {
-            eye: Vec3::new(0.0, 1.35, 1.15),
-            target: Vec3::new(0.0, 1.30, 0.0),
-            fov_y_rad,
-        };
+    if !has_finite_vertex || !min_v.is_finite() || !max_v.is_finite() {
+        min_v = Vec3::splat(f32::INFINITY);
+        max_v = Vec3::splat(f32::NEG_INFINITY);
+        let mut has_finite_bone = false;
+        for &node_idx in humanoid.values() {
+            if let Some(mat) = world.get(node_idx) {
+                let bp = mat.w_axis.truncate();
+                if bp.is_finite() {
+                    min_v = min_v.min(bp);
+                    max_v = max_v.max(bp);
+                    has_finite_bone = true;
+                }
+            }
+        }
+        if has_finite_bone && min_v.is_finite() && max_v.is_finite() {
+            min_v -= Vec3::splat(0.15);
+            max_v += Vec3::splat(0.15);
+        } else {
+            min_v = Vec3::new(-0.35, 0.0, -0.20);
+            max_v = Vec3::new(0.35, 1.65, 0.20);
+        }
     }
 
-    let size = (max_v - min_v).max(Vec3::splat(0.1));
-    let target = Vec3::new(
-        (min_v.x + max_v.x) * 0.5,
-        min_v.y + size.y * 0.70,
-        (min_v.z + max_v.z) * 0.5,
-    );
-    let half_span = (size.y * 0.30).max(size.x * 0.55).max(0.20);
-    let cam_dist = (half_span / (fov_y_rad * 0.5).tan()).clamp(0.45, 6.0);
-    let eye = Vec3::new(target.x, target.y + 0.03 * size.y, target.z + cam_dist);
-    VrmCameraFraming {
-        eye,
-        target,
-        fov_y_rad,
-    }
+    VrmCameraFraming::from_bounds(min_v, max_v, fov_y_rad)
 }
 
 #[repr(C)]
@@ -1268,10 +1464,19 @@ pub fn map_pose_to_expressions(
     map.insert(ExpressionKey::Oh, pose.vowels.oh.clamp(0.0, 1.0));
 
     if !has_eye_bones {
-        map.insert(ExpressionKey::LookRight, pose.eye_x.max(0.0).clamp(0.0, 1.0));
-        map.insert(ExpressionKey::LookLeft, (-pose.eye_x).max(0.0).clamp(0.0, 1.0));
+        map.insert(
+            ExpressionKey::LookRight,
+            pose.eye_x.max(0.0).clamp(0.0, 1.0),
+        );
+        map.insert(
+            ExpressionKey::LookLeft,
+            (-pose.eye_x).max(0.0).clamp(0.0, 1.0),
+        );
         map.insert(ExpressionKey::LookUp, pose.eye_y.max(0.0).clamp(0.0, 1.0));
-        map.insert(ExpressionKey::LookDown, (-pose.eye_y).max(0.0).clamp(0.0, 1.0));
+        map.insert(
+            ExpressionKey::LookDown,
+            (-pose.eye_y).max(0.0).clamp(0.0, 1.0),
+        );
     }
 
     map
@@ -1322,96 +1527,9 @@ impl VrmRigState {
             0.0
         };
 
-        let is_vrm1 = model.version == VrmVersion::Vrm1;
         let root_mat = Mat4::from_quat(root_facing_rotation(model.version));
-        let pitch_sign = if is_vrm1 { -1.0 } else { 1.0 };
-        let roll_sign = if is_vrm1 { -1.0 } else { 1.0 };
-
-        let mut local_trans: Vec<Vec3> = model.nodes.iter().map(|n| n.translation).collect();
-        let mut local_rots: Vec<Quat> = model.nodes.iter().map(|n| n.rotation).collect();
-
-        // 1. Procedural Humanoid Bone Posing
-        if let Some(&hips) = model.humanoid.get(&HumanoidBone::Hips) {
-            local_trans[hips] += Vec3::new(0.0, pose.breath * 0.008, 0.0);
-            local_rots[hips] *= Quat::from_rotation_z(roll_sign * pose.body_sway * 0.02);
-        }
-
-        if let Some(&spine) = model.humanoid.get(&HumanoidBone::Spine) {
-            local_rots[spine] *= Quat::from_euler(
-                glam::EulerRot::YXZ,
-                pose.body_sway * 0.025,
-                pitch_sign * (pose.breath - 0.5) * 0.025,
-                roll_sign * pose.body_sway * 0.02,
-            );
-        }
-
-        if let Some(&chest) = model.humanoid.get(&HumanoidBone::Chest) {
-            local_rots[chest] *=
-                Quat::from_rotation_x(pitch_sign * (pose.breath - 0.5) * 0.03);
-        }
-
-        if let Some(&neck) = model.humanoid.get(&HumanoidBone::Neck) {
-            local_rots[neck] *= Quat::from_euler(
-                glam::EulerRot::YXZ,
-                pose.head_yaw * 0.35,
-                pitch_sign * pose.head_pitch * 0.35,
-                roll_sign * pose.head_roll * 0.35,
-            );
-        }
-
-        if let Some(&head) = model.humanoid.get(&HumanoidBone::Head) {
-            local_rots[head] *= Quat::from_euler(
-                glam::EulerRot::YXZ,
-                pose.head_yaw * 0.65,
-                pitch_sign * pose.head_pitch * 0.65,
-                roll_sign * pose.head_roll * 0.65,
-            );
-        }
-
-        for bone in [HumanoidBone::LeftEye, HumanoidBone::RightEye] {
-            if let Some(&eye_idx) = model.humanoid.get(&bone) {
-                local_rots[eye_idx] *= Quat::from_euler(
-                    glam::EulerRot::YXZ,
-                    pose.eye_x * 0.24,
-                    pitch_sign * pose.eye_y * 0.16,
-                    0.0,
-                );
-            }
-        }
-
-        // Relaxed idle arms (break out of T-pose) + gesture_wave / gesture_shrug
-        let arm_z_sign = if is_vrm1 { -1.0 } else { 1.0 };
-        let shrug = pose.gesture_shrug.clamp(0.0, 1.0);
-        if let Some(&ls) = model.humanoid.get(&HumanoidBone::LeftShoulder) {
-            local_rots[ls] *= Quat::from_rotation_z(-arm_z_sign * shrug * 0.18);
-        }
-        if let Some(&rs) = model.humanoid.get(&HumanoidBone::RightShoulder) {
-            local_rots[rs] *= Quat::from_rotation_z(arm_z_sign * shrug * 0.18);
-        }
-
-        if let Some(&lua) = model.humanoid.get(&HumanoidBone::LeftUpperArm) {
-            local_rots[lua] *=
-                Quat::from_euler(glam::EulerRot::YXZ, -0.14, 0.0, arm_z_sign * 1.18);
-        }
-        if let Some(&lla) = model.humanoid.get(&HumanoidBone::LeftLowerArm) {
-            local_rots[lla] *= Quat::from_rotation_y(-0.21);
-        }
-
-        let wave = pose.gesture_wave.clamp(0.0, 1.0);
-        if let Some(&rua) = model.humanoid.get(&HumanoidBone::RightUpperArm) {
-            let down_z = -arm_z_sign * 1.18 * (1.0 - wave * 0.85);
-            let fwd_y = 0.14 + wave * 0.35;
-            local_rots[rua] *= Quat::from_euler(glam::EulerRot::YXZ, fwd_y, 0.0, down_z);
-        }
-        if let Some(&rla) = model.humanoid.get(&HumanoidBone::RightLowerArm) {
-            let wave_osc = (wave * 4.0 * PI).sin() * 0.35 * wave;
-            local_rots[rla] *= Quat::from_euler(
-                glam::EulerRot::YXZ,
-                0.21 + wave * 0.75,
-                0.0,
-                arm_z_sign * wave_osc,
-            );
-        }
+        let (local_trans, mut local_rots) =
+            compute_posed_local_transforms(model.version, &model.nodes, &model.humanoid, pose);
 
         // 2. Forward Kinematics
         let mut world = vec![Mat4::IDENTITY; model.nodes.len()];
@@ -1537,7 +1655,10 @@ impl VrmRigState {
                         }
                         (acc_p, acc_n)
                     } else {
-                        let m = world.get(prim.node_index).copied().unwrap_or(Mat4::IDENTITY);
+                        let m = world
+                            .get(prim.node_index)
+                            .copied()
+                            .unwrap_or(Mat4::IDENTITY);
                         (m.transform_point3(p), m.transform_vector3(n))
                     };
 
@@ -1553,7 +1674,10 @@ impl VrmRigState {
                     });
                 }
             } else {
-                let m = world.get(prim.node_index).copied().unwrap_or(Mat4::IDENTITY);
+                let m = world
+                    .get(prim.node_index)
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
                 for i in 0..vert_count {
                     let wp = m.transform_point3(Vec3::from_array(morphed_pos[i]));
                     let wn = m.transform_vector3(Vec3::from_array(morphed_norm[i]));
@@ -1590,19 +1714,12 @@ impl VrmRigState {
         }
 
         // 6. Camera View-Projection (glam::Mat4::perspective_rh uses [0, 1] depth for wgpu)
-        let aspect = if viewport_aspect.is_finite() && viewport_aspect > 0.05 {
-            viewport_aspect
-        } else {
-            260.0 / 320.0
-        };
-        let proj = Mat4::perspective_rh(model.framing.fov_y_rad, aspect, 0.05, 50.0);
-        let view = Mat4::look_at_rh(model.framing.eye, model.framing.target, Vec3::Y);
-        let view_proj = (proj * view).to_cols_array_2d();
+        let cam = model.framing.camera_for_aspect(viewport_aspect);
 
         let snapshot = Arc::new(VrmFrameSnapshot {
             model_id: model.id,
-            view_proj,
-            camera_pos: Vec4::from((model.framing.eye, 1.0)).to_array(),
+            view_proj: cam.view_proj.to_cols_array_2d(),
+            camera_pos: Vec4::from((cam.eye, 1.0)).to_array(),
             vertices,
             indices,
             opaque_chunks,
@@ -1996,7 +2113,9 @@ mod tests {
 
             let left_arm_local = if is_vrm1 { Vec3::X } else { -Vec3::X };
             let right_arm_local = if is_vrm1 { -Vec3::X } else { Vec3::X };
-            let left_arm_world = world[left_arm].transform_vector3(left_arm_local).normalize();
+            let left_arm_world = world[left_arm]
+                .transform_vector3(left_arm_local)
+                .normalize();
             let right_arm_world = world[right_arm]
                 .transform_vector3(right_arm_local)
                 .normalize();
@@ -2028,7 +2147,10 @@ mod tests {
 
         let dx = deformed.vertices[0].position[0] - rest.vertices[0].position[0];
         let dy = deformed.vertices[0].position[1] - rest.vertices[0].position[1];
-        assert!(dx.abs() > 0.03, "expected happy morph X displacement, got {dx}");
+        assert!(
+            dx.abs() > 0.03,
+            "expected happy morph X displacement, got {dx}"
+        );
         assert!(dy > 0.08, "expected aa morph Y displacement, got {dy}");
     }
 
@@ -2056,7 +2178,9 @@ mod tests {
         assert!(VrmModel::load_from_bytes(b"not a glb").is_err());
 
         // Minimal valid GLB without VRM/VRMC_vrm extension
-        let mut json_bytes = br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"external.bin","byteLength":4}]}"#.to_vec();
+        let mut json_bytes =
+            br#"{"asset":{"version":"2.0"},"buffers":[{"uri":"external.bin","byteLength":4}]}"#
+                .to_vec();
         while !json_bytes.len().is_multiple_of(4) {
             json_bytes.push(b' ');
         }
@@ -2069,5 +2193,181 @@ mod tests {
         glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
         glb.extend_from_slice(&json_bytes);
         assert!(VrmModel::load_from_bytes(&glb).is_err());
+    }
+
+    fn build_full_body_synthetic_vrm_glb() -> Vec<u8> {
+        let mut bin = Vec::<u8>::new();
+        // Full-body triangle spanning x in [-0.25, 0.25], y in [0.0, 1.7], z in [-0.1, 0.1]
+        let positions: [[f32; 3]; 3] = [[-0.25, 0.0, -0.1], [0.25, 0.0, 0.1], [0.0, 1.7, 0.0]];
+        let pos_offset = bin.len();
+        for p in positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let indices: [u16; 3] = [0, 1, 2];
+        let idx_offset = bin.len();
+        for i in indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let json_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["VRMC_vrm"],
+            "extensions": {
+                "VRMC_vrm": {
+                    "specVersion": "1.0",
+                    "meta": { "name": "FullBodyTestVrm1" },
+                    "humanoid": {
+                        "humanBones": {
+                            "hips": { "node": 0 },
+                            "head": { "node": 1 }
+                        }
+                    }
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 2] }],
+            "nodes": [
+                { "translation": [0.0, 0.85, 0.0], "children": [1] },
+                { "translation": [0.0, 0.70, 0.0] },
+                { "mesh": 0 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_offset, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.25, 0.0, -0.1], "max": [0.25, 1.7, 0.1] },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1
+                }]
+            }]
+        });
+
+        let mut json_bytes = serde_json::to_vec(&json_doc).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn full_body_projection_contain_fits_across_aspect_ratios() {
+        let min_b = Vec3::new(-0.28, 0.0, -0.15);
+        let max_b = Vec3::new(0.28, 1.70, 0.15);
+        let framing = VrmCameraFraming::from_bounds(min_b, max_b, 32.0_f32.to_radians());
+
+        let corners = [
+            Vec3::new(min_b.x, min_b.y, min_b.z),
+            Vec3::new(max_b.x, min_b.y, min_b.z),
+            Vec3::new(min_b.x, max_b.y, min_b.z),
+            Vec3::new(max_b.x, max_b.y, min_b.z),
+            Vec3::new(min_b.x, min_b.y, max_b.z),
+            Vec3::new(max_b.x, min_b.y, max_b.z),
+            Vec3::new(min_b.x, max_b.y, max_b.z),
+            Vec3::new(max_b.x, max_b.y, max_b.z),
+        ];
+
+        let viewports = [
+            ("portrait", 260.0_f32 / 320.0),
+            ("narrow", 140.0_f32 / 500.0),
+            ("square", 400.0_f32 / 400.0),
+            ("wide_landscape", 900.0_f32 / 300.0),
+        ];
+
+        for (label, aspect) in viewports {
+            let cam = framing.camera_for_aspect(aspect);
+            let mut max_ndc_x = 0.0_f32;
+            let mut max_ndc_y = 0.0_f32;
+
+            for corner in corners {
+                let clip = cam.view_proj * Vec4::from((corner, 1.0));
+                assert!(
+                    clip.w > 0.0,
+                    "{label}: expected clip.w > 0 for corner {corner:?}, got {}",
+                    clip.w
+                );
+                let ndc = clip.truncate() / clip.w;
+                assert!(
+                    ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0,
+                    "{label}: corner {corner:?} out of NDC bounds: {ndc:?}"
+                );
+                max_ndc_x = max_ndc_x.max(ndc.x.abs());
+                max_ndc_y = max_ndc_y.max(ndc.y.abs());
+            }
+
+            if label == "narrow" {
+                assert!(
+                    max_ndc_x > 0.85,
+                    "{label}: expected width-constrained fit (max_ndc_x > 0.85), got {max_ndc_x}"
+                );
+            } else {
+                assert!(
+                    max_ndc_y > 0.85,
+                    "{label}: expected height-constrained fit (max_ndc_y > 0.85), got {max_ndc_y}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn full_body_synthetic_vrm_frames_entire_height() {
+        let model = VrmModel::load_from_bytes(&build_full_body_synthetic_vrm_glb())
+            .expect("full-body synthetic VRM should load");
+        assert!(
+            model.framing.bounds_min.y <= 0.05,
+            "expected bounds_min.y <= 0.05, got {}",
+            model.framing.bounds_min.y
+        );
+        assert!(
+            model.framing.bounds_max.y >= 1.65,
+            "expected bounds_max.y >= 1.65, got {}",
+            model.framing.bounds_max.y
+        );
+        assert!(
+            (model.framing.target.y - 0.85).abs() < 0.05,
+            "expected target.y near 0.85, got {}",
+            model.framing.target.y
+        );
+    }
+
+    #[test]
+    fn camera_for_aspect_handles_degenerate_aspects() {
+        let framing = VrmCameraFraming::from_bounds(
+            Vec3::new(-0.3, 0.0, -0.2),
+            Vec3::new(0.3, 1.6, 0.2),
+            32.0_f32.to_radians(),
+        );
+        for bad_aspect in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let cam = framing.camera_for_aspect(bad_aspect);
+            assert!(cam.eye.is_finite());
+            assert!(cam.target.is_finite());
+            assert!(cam.view_proj.is_finite());
+            assert!(
+                cam.eye.z > cam.target.z,
+                "expected eye.z > target.z for aspect {bad_aspect:?}"
+            );
+        }
     }
 }

@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use iced::mouse;
-use iced::widget::shader::{Action, Pipeline, Primitive, Program, Shader, Viewport};
 use iced::wgpu::{self, util::DeviceExt};
+use iced::widget::shader::{Action, Pipeline, Primitive, Program, Shader, Viewport};
 use iced::{Event, Point, Rectangle};
 
 use crate::avatar::vrm::{AlphaMode, VrmFrameSnapshot, VrmModel};
@@ -485,8 +485,7 @@ impl Pipeline for VrmWgpuPipeline {
         });
 
         let fallback_tex = upload_rgba_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
-        let fallback_white_view =
-            fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let fallback_white_view = fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let (offscreen_color_view, offscreen_depth_view, blit_bind_group) =
             create_offscreen_targets(device, &blit_bgl, &sampler, 1, 1);
@@ -544,12 +543,23 @@ impl Primitive for VrmRenderPrimitive {
             pipeline.rebuild_model_resources(device, queue, &self.model);
         }
 
+        let actual_aspect = if bounds.width.is_finite()
+            && bounds.height.is_finite()
+            && bounds.width > 1.0
+            && bounds.height > 1.0
+        {
+            bounds.width / bounds.height
+        } else {
+            (w as f32) / (h as f32).max(1.0)
+        };
+        let cam = self.model.framing.camera_for_aspect(actual_aspect);
+
         queue.write_buffer(
             &pipeline.frame_uniform_buffer,
             0,
             bytemuck::bytes_of(&FrameUniforms {
-                view_proj: self.snapshot.view_proj,
-                camera_pos: self.snapshot.camera_pos,
+                view_proj: cam.view_proj.to_cols_array_2d(),
+                camera_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0],
             }),
         );
 
