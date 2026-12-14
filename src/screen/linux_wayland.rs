@@ -19,7 +19,7 @@ use pw::spa::pod::Pod;
 use pw::spa::pod::serialize::PodSerializer;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::cursor::{GlobalCursorSample, cursor_sample_changed};
+use crate::cursor::{CursorCoordinateSpace, GlobalCursorSample, cursor_sample_changed};
 use crate::screen::frame::{FrameDeduplicator, PixelFormat, RawFrame, draw_cursor_marker};
 use crate::screen::token_store::{
     clear_restore_token, default_restore_token_path, load_restore_token, save_restore_token,
@@ -726,6 +726,8 @@ fn run_pipewire_loop(
                     y: cy as f32,
                     screen_width: fmt.width as f32,
                     screen_height: fmt.height as f32,
+                    coord_space: CursorCoordinateSpace::Physical,
+                    window_rect: None,
                 };
                 let emit_due = user_data
                     .last_cursor_emit

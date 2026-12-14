@@ -12,7 +12,9 @@ use tokio::sync::watch;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::ConnectionExt as _;
 
-use crate::cursor::{CURSOR_POLL_INTERVAL, GlobalCursorSample, cursor_sample_changed};
+use crate::cursor::{
+    CURSOR_POLL_INTERVAL, CursorCoordinateSpace, GlobalCursorSample, cursor_sample_changed,
+};
 
 const HYPRLAND_IPC_TIMEOUT: Duration = Duration::from_millis(150);
 const MONITORS_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
@@ -165,6 +167,8 @@ pub(crate) fn start_native_poller(
                             y: cy - bounds.1,
                             screen_width: bounds.2,
                             screen_height: bounds.3,
+                            coord_space: CursorCoordinateSpace::Logical,
+                            window_rect: None,
                         };
                         if cursor_sample_changed(last_sample, sample) {
                             last_sample = Some(sample);
@@ -203,6 +207,8 @@ pub(crate) fn start_native_poller(
                             y: f32::from(reply.root_y),
                             screen_width,
                             screen_height,
+                            coord_space: CursorCoordinateSpace::Physical,
+                            window_rect: None,
                         };
                         if cursor_sample_changed(last_sample, sample) {
                             last_sample = Some(sample);

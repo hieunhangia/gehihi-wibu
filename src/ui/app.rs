@@ -946,7 +946,7 @@ mod tests {
         AvatarConfig, AvatarEmotion, AvatarEntryKind, AvatarGesture, AvatarStateCommand,
         VowelWeights,
     };
-    use crate::cursor::GlobalCursorSample;
+    use crate::cursor::{CursorCoordinateSpace, GlobalCursorSample};
     use crate::session::state::ServerActivity;
     use crate::tools::ToolRegistry;
 
@@ -1230,6 +1230,8 @@ mod tests {
                 y: 900.0,
                 screen_width: 1920.0,
                 screen_height: 1080.0,
+                coord_space: CursorCoordinateSpace::Logical,
+                window_rect: None,
             },
         )));
         for _ in 0..15 {
@@ -1518,6 +1520,8 @@ mod tests {
                 y: 900.0,
                 screen_width: 1920.0,
                 screen_height: 1080.0,
+                coord_space: CursorCoordinateSpace::Logical,
+                window_rect: None,
             },
         )));
         for _ in 0..20 {
@@ -1537,6 +1541,8 @@ mod tests {
                 y: 900.0,
                 screen_width: 1920.0,
                 screen_height: 1080.0,
+                coord_space: CursorCoordinateSpace::Logical,
+                window_rect: None,
             },
         )));
         for _ in 0..20 {
@@ -1570,6 +1576,8 @@ mod tests {
                 y: 900.0,
                 screen_width: 1920.0,
                 screen_height: 1080.0,
+                coord_space: CursorCoordinateSpace::Logical,
+                window_rect: None,
             },
         )));
         let _ = app.update(AppMessage::LocalCursorMoved(Point::new(260.0, 20.0)));
@@ -1594,6 +1602,8 @@ mod tests {
                 y: 900.0,
                 screen_width: 1920.0,
                 screen_height: 1080.0,
+                coord_space: CursorCoordinateSpace::Logical,
+                window_rect: None,
             },
         )));
         for _ in 0..90 {

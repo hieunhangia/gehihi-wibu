@@ -284,6 +284,7 @@ pub struct VrmCameraFraming {
     pub half_extents: Vec3,
     pub eye: Vec3,
     pub target: Vec3,
+    pub eye_world_pos: Vec3,
     pub fov_y_rad: f32,
 }
 
@@ -296,6 +297,7 @@ impl VrmCameraFraming {
             raw_half.y.max(0.05),
             raw_half.z.max(0.02),
         );
+        let eye_world_pos = Vec3::new(center.x, center.y + half_extents.y * 0.55, center.z);
         let mut framing = Self {
             bounds_min,
             bounds_max,
@@ -303,12 +305,32 @@ impl VrmCameraFraming {
             half_extents,
             eye: Vec3::ZERO,
             target: center,
+            eye_world_pos,
             fov_y_rad,
         };
         let default_cam = framing.camera_for_aspect(260.0 / 320.0);
         framing.eye = default_cam.eye;
         framing.target = default_cam.target;
         framing
+    }
+
+    pub fn with_eye_world_pos(mut self, eye_world_pos: Vec3) -> Self {
+        if eye_world_pos.is_finite() {
+            self.eye_world_pos = eye_world_pos;
+        }
+        self
+    }
+
+    pub fn eye_viewport_uv(&self, viewport_aspect: f32) -> (f32, f32) {
+        let cam = self.camera_for_aspect(viewport_aspect);
+        let clip = cam.view_proj * Vec4::from((self.eye_world_pos, 1.0));
+        if !clip.is_finite() || clip.w <= 1e-5 {
+            return (0.5, 0.25);
+        }
+        let ndc = clip.truncate() / clip.w;
+        let u = (ndc.x * 0.5 + 0.5).clamp(0.1, 0.9);
+        let v = (0.5 - ndc.y * 0.5).clamp(0.05, 0.85);
+        (u, v)
     }
 
     pub fn camera_for_aspect(&self, viewport_aspect: f32) -> VrmCameraMatrices {
@@ -1614,6 +1636,39 @@ fn estimate_plausible_humanoid_bounds(
     Some((plausible_min, plausible_max, body_h))
 }
 
+fn estimate_eye_world_pos(
+    humanoid: &HashMap<HumanoidBone, usize>,
+    world: &[Mat4],
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+) -> Vec3 {
+    let bone_pos = |bone: HumanoidBone| -> Option<Vec3> {
+        let &node_idx = humanoid.get(&bone)?;
+        let pos = world.get(node_idx)?.w_axis.truncate();
+        pos.is_finite().then_some(pos)
+    };
+
+    match (
+        bone_pos(HumanoidBone::LeftEye),
+        bone_pos(HumanoidBone::RightEye),
+    ) {
+        (Some(left), Some(right)) => (left + right) * 0.5,
+        (Some(eye), None) | (None, Some(eye)) => eye,
+        (None, None) => {
+            if let Some(head) = bone_pos(HumanoidBone::Head) {
+                let head_top_gap = (bounds_max.y - head.y).clamp(0.0, 0.35);
+                Vec3::new(head.x, head.y + head_top_gap * 0.35, head.z)
+            } else {
+                Vec3::new(
+                    (bounds_min.x + bounds_max.x) * 0.5,
+                    bounds_min.y + (bounds_max.y - bounds_min.y) * 0.78,
+                    (bounds_min.z + bounds_max.z) * 0.5,
+                )
+            }
+        }
+    }
+}
+
 fn compute_framing(
     version: VrmVersion,
     nodes: &[VrmNode],
@@ -1754,13 +1809,16 @@ fn compute_framing(
         }
     };
 
-    let framing = VrmCameraFraming::from_bounds(min_v, max_v, fov_y_rad);
+    let eye_world_pos = estimate_eye_world_pos(humanoid, &world, min_v, max_v);
+    let framing =
+        VrmCameraFraming::from_bounds(min_v, max_v, fov_y_rad).with_eye_world_pos(eye_world_pos);
     tracing::debug!(
         bounds_min = ?framing.bounds_min,
         bounds_max = ?framing.bounds_max,
         center = ?framing.center,
         half_extents = ?framing.half_extents,
         eye = ?framing.eye,
+        eye_world_pos = ?framing.eye_world_pos,
         "computed VRM camera framing"
     );
     framing
@@ -3608,5 +3666,97 @@ mod tests {
             "expected framing target.y in 0.70..=0.95, got {}",
             model.framing.target.y
         );
+    }
+
+    #[test]
+    fn eye_viewport_uv_projects_upper_eyes_for_vrm0_and_head_fallback() {
+        // 1. Head-only fallback on full-body VRM 1.0
+        let head_only_model = VrmModel::load_from_bytes(&build_full_body_synthetic_vrm_glb())
+            .expect("full-body synthetic VRM should load");
+        let (u_head, v_head) = head_only_model.framing.eye_viewport_uv(260.0 / 320.0);
+        assert!(
+            (u_head - 0.5).abs() < 0.05,
+            "expected u near 0.5 for head-only VRM, got {u_head}"
+        );
+        assert!(
+            v_head < 0.25,
+            "expected v < 0.25 for full-body head-only VRM, got {v_head}"
+        );
+
+        // 2. Full-body VRM 0.0 with LeftEye and RightEye bones
+        let mut bin = Vec::<u8>::new();
+        let positions: [[f32; 3]; 3] = [[-0.25, 0.0, -0.1], [0.25, 0.0, 0.1], [0.0, 1.7, 0.0]];
+        for p in positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let indices: [u16; 3] = [0, 1, 2];
+        let idx_offset = bin.len();
+        for i in indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let json_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["VRM"],
+            "extensions": {
+                "VRM": {
+                    "meta": { "title": "FullBodyEyeVrm0" },
+                    "humanoid": {
+                        "humanBones": [
+                            { "bone": "hips", "node": 0 },
+                            { "bone": "head", "node": 1 },
+                            { "bone": "leftEye", "node": 2 },
+                            { "bone": "rightEye", "node": 3 }
+                        ]
+                    }
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 4] }],
+            "nodes": [
+                { "translation": [0.0, 0.85, 0.0], "children": [1] },
+                { "translation": [0.0, 0.65, 0.0], "children": [2, 3] },
+                { "translation": [-0.03, 0.08, 0.0] },
+                { "translation": [0.03, 0.08, 0.0] },
+                { "mesh": 0 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.25, 0.0, -0.1], "max": [0.25, 1.7, 0.1] },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1
+                }]
+            }]
+        });
+        let vrm0_model = VrmModel::load_from_bytes(&pack_test_glb(&json_doc, &bin))
+            .expect("full-body VRM 0.0 with eye bones should load");
+        let (u_v0, v_v0) = vrm0_model.framing.eye_viewport_uv(260.0 / 320.0);
+        assert!(
+            (u_v0 - 0.5).abs() < 0.05,
+            "expected u near 0.5 for VRM 0.0 eye bones, got {u_v0}"
+        );
+        assert!(
+            v_v0 < 0.25,
+            "expected v < 0.25 for VRM 0.0 eye bones, got {v_v0}"
+        );
+
+        // 3. Degenerate aspects remain finite and within clamped bounds
+        for bad_aspect in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let (u, v) = vrm0_model.framing.eye_viewport_uv(bad_aspect);
+            assert!(u.is_finite() && (0.1..=0.9).contains(&u));
+            assert!(v.is_finite() && (0.05..=0.85).contains(&v));
+        }
     }
 }
