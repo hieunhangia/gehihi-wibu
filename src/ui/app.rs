@@ -893,6 +893,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::audio::voice_fx::VoiceFxConfig;
     use crate::avatar::{
         AvatarConfig, AvatarEmotion, AvatarGesture, AvatarStateCommand, VowelWeights,
     };
@@ -904,6 +905,7 @@ mod tests {
         RuntimeConfig {
             app_config: None,
             avatar_config: AvatarConfig::default(),
+            voice_fx_config: VoiceFxConfig::default(),
             startup_error: startup_error.map(ToString::to_string),
             tools: Arc::new(ToolRegistry::new()),
         }
@@ -936,6 +938,7 @@ mod tests {
         let app = DesktopApp::new(RuntimeConfig {
             app_config: Some(cfg),
             avatar_config: AvatarConfig::default(),
+            voice_fx_config: VoiceFxConfig::default(),
             startup_error: Some("Không thể khởi tạo công cụ tra cứu web.".to_string()),
             tools: Arc::new(ToolRegistry::new()),
         });
@@ -1263,6 +1266,7 @@ mod tests {
                 avatar_dir: PathBuf::from("/nonexistent_gehihi_avatars_dir"),
                 avatar_path: Some(PathBuf::from("/nonexistent_gehihi_model.vrm")),
             },
+            voice_fx_config: VoiceFxConfig::default(),
             startup_error: None,
             tools: Arc::new(ToolRegistry::new()),
         };

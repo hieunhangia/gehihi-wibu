@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::audio::engine::{AudioEngineConfig, AudioEvent, VoiceAudioEngine};
+use crate::audio::voice_fx::VoiceFxConfig;
 use crate::avatar::{AvatarConfig, AvatarStateCommand, LipSyncSample};
 use crate::config::AppConfig;
 use crate::cursor::{GlobalCursorSample, GlobalCursorTracker};
@@ -237,6 +238,7 @@ impl PartialEq for UiRuntimeEvent {
 pub struct RuntimeConfig {
     pub app_config: Option<AppConfig>,
     pub avatar_config: AvatarConfig,
+    pub voice_fx_config: VoiceFxConfig,
     pub startup_error: Option<String>,
     pub tools: Arc<ToolRegistry>,
 }
@@ -570,6 +572,7 @@ fn build_runtime_stream(
                         .await
                     }
                     Some(SessionEvent::TurnComplete) => {
+                        rt.audio.flush_playback_fx();
                         send_ui(
                             &mut output,
                             UiRuntimeEvent::TurnComplete { run_id: rt.run_id },
@@ -750,8 +753,15 @@ async fn start_runtime(
     };
 
     let (audio_tx, audio_rx) = mpsc::channel::<AudioEvent>(MEDIA_CHANNEL_CAPACITY);
+    let voice_fx = runtime_cfg.voice_fx_config.clone();
     let mut audio_join = tokio::task::spawn_blocking(move || {
-        VoiceAudioEngine::start(AudioEngineConfig::default(), audio_tx)
+        VoiceAudioEngine::start(
+            AudioEngineConfig {
+                voice_fx,
+                ..Default::default()
+            },
+            audio_tx,
+        )
     });
 
     let audio = loop {

@@ -10,7 +10,7 @@ use cpal::{FromSample, Sample, SampleFormat, StreamConfig};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tokio::sync::mpsc;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::audio::dsp::{
     CAPTURE_APM_FRAME_SAMPLES, CAPTURE_CHUNK_SAMPLES, CAPTURE_SAMPLE_RATE, LinearResampler,
@@ -18,6 +18,7 @@ use crate::audio::dsp::{
     pcm16_le_to_f32,
 };
 use crate::audio::echo_guard::{EchoGuard, EchoGuardConfig};
+use crate::audio::voice_fx::{VoiceFxConfig, VoiceFxProcessor};
 use crate::avatar::{LipSyncAnalyzer, LipSyncSample};
 
 const PLAYBACK_RB_CAPACITY: usize = PLAYBACK_SAMPLE_RATE as usize * 10;
@@ -39,6 +40,7 @@ pub enum AudioEvent {
 pub struct AudioEngineConfig {
     pub echo_guard: EchoGuardConfig,
     pub playback_lead_ms: u32,
+    pub voice_fx: VoiceFxConfig,
 }
 
 impl Default for AudioEngineConfig {
@@ -46,6 +48,7 @@ impl Default for AudioEngineConfig {
         Self {
             echo_guard: EchoGuardConfig::default(),
             playback_lead_ms: 30,
+            voice_fx: VoiceFxConfig::default(),
         }
     }
 }
@@ -151,6 +154,7 @@ struct SharedControls {
     mic_muted: AtomicBool,
     is_playing: AtomicBool,
     interrupt_epoch: AtomicU64,
+    fx_reset_epoch: AtomicU64,
     playback_gain_bits: AtomicU32,
 }
 
@@ -161,15 +165,24 @@ impl SharedControls {
             mic_muted: AtomicBool::new(false),
             is_playing: AtomicBool::new(false),
             interrupt_epoch: AtomicU64::new(0),
+            fx_reset_epoch: AtomicU64::new(0),
             playback_gain_bits: AtomicU32::new(1.0f32.to_bits()),
         }
     }
 }
 
+struct PlaybackIngest {
+    prod: HeapProd<f32>,
+    fx: VoiceFxProcessor,
+    local_fx_epoch: u64,
+    raw_scratch: Vec<f32>,
+    fx_scratch: Vec<f32>,
+}
+
 /// Thread-safe native audio engine bridging `cpal` streams with the Tokio session & UI.
 pub struct VoiceAudioEngine {
     controls: Arc<SharedControls>,
-    playback_prod: Mutex<HeapProd<f32>>,
+    playback_ingest: Mutex<PlaybackIngest>,
     io_stop_tx: Option<std::sync::mpsc::SyncSender<()>>,
     io_thread: Option<JoinHandle<()>>,
     dsp_thread: Option<JoinHandle<()>>,
@@ -253,9 +266,27 @@ impl VoiceAudioEngine {
             }
         };
 
+        if config.voice_fx.is_active() {
+            info!(
+                preset = config.voice_fx.preset.as_str(),
+                pitch_semitones = config.voice_fx.pitch_semitones,
+                formant_brightness = config.voice_fx.formant_brightness,
+                chest_cut_db = config.voice_fx.chest_cut_db,
+                "Voice FX enabled on 24 kHz playback path"
+            );
+        }
+
+        let playback_ingest = PlaybackIngest {
+            prod: playback_prod,
+            fx: VoiceFxProcessor::new(PLAYBACK_SAMPLE_RATE, config.voice_fx),
+            local_fx_epoch: 0,
+            raw_scratch: Vec::with_capacity(2048),
+            fx_scratch: Vec::with_capacity(2048),
+        };
+
         Ok(Self {
             controls,
-            playback_prod: Mutex::new(playback_prod),
+            playback_ingest: Mutex::new(playback_ingest),
             io_stop_tx: Some(io_stop_tx),
             io_thread: Some(io_thread),
             dsp_thread: Some(dsp_thread),
@@ -267,15 +298,68 @@ impl VoiceAudioEngine {
         if pcm_bytes.is_empty() {
             return;
         }
-        let mut samples = Vec::with_capacity(pcm_bytes.len() / 2);
-        pcm16_le_to_f32(pcm_bytes, &mut samples);
-        if let Ok(mut prod) = self.playback_prod.lock() {
-            let pushed = prod.push_slice(&samples);
-            if pushed < samples.len() {
+        if let Ok(mut ingest) = self.playback_ingest.lock() {
+            let epoch = self.controls.fx_reset_epoch.load(Ordering::Acquire);
+            if epoch != ingest.local_fx_epoch {
+                ingest.fx.reset();
+                ingest.local_fx_epoch = epoch;
+            }
+
+            let PlaybackIngest {
+                prod,
+                fx,
+                raw_scratch,
+                fx_scratch,
+                ..
+            } = &mut *ingest;
+            raw_scratch.clear();
+
+            pcm16_le_to_f32(pcm_bytes, raw_scratch);
+            let to_push = if fx.is_active() {
+                fx_scratch.clear();
+                fx.process(raw_scratch, fx_scratch);
+                fx_scratch.as_slice()
+            } else {
+                raw_scratch.as_slice()
+            };
+
+            let pushed = prod.push_slice(to_push);
+            if pushed < to_push.len() {
                 debug!(
-                    dropped = samples.len() - pushed,
+                    dropped = to_push.len() - pushed,
                     "playback ring buffer full, dropped samples"
                 );
+            }
+        }
+    }
+
+    /// Flushes any trailing samples buffered in the voice FX processor at turn completion.
+    pub fn flush_playback_fx(&self) {
+        if let Ok(mut ingest) = self.playback_ingest.lock() {
+            let epoch = self.controls.fx_reset_epoch.load(Ordering::Acquire);
+            if epoch != ingest.local_fx_epoch {
+                ingest.fx.reset();
+                ingest.local_fx_epoch = epoch;
+            }
+            if !ingest.fx.is_active() {
+                return;
+            }
+            let PlaybackIngest {
+                prod,
+                fx,
+                fx_scratch,
+                ..
+            } = &mut *ingest;
+            fx_scratch.clear();
+            fx.flush(fx_scratch);
+            if !fx_scratch.is_empty() {
+                let pushed = prod.push_slice(fx_scratch);
+                if pushed < fx_scratch.len() {
+                    debug!(
+                        dropped = fx_scratch.len() - pushed,
+                        "playback ring buffer full during FX flush, dropped samples"
+                    );
+                }
             }
         }
     }
@@ -283,6 +367,7 @@ impl VoiceAudioEngine {
     /// Immediately flushes queued speaker playback and resets echo-guard barge-in state.
     pub fn interrupt_playback(&self) {
         self.controls.interrupt_epoch.fetch_add(1, Ordering::AcqRel);
+        self.controls.fx_reset_epoch.fetch_add(1, Ordering::AcqRel);
         self.controls
             .playback_gain_bits
             .store(1.0f32.to_bits(), Ordering::Release);
