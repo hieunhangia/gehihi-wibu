@@ -5,11 +5,11 @@ use iced::{Background, Border, Color, Shadow, Vector};
 use crate::session::ui_state::UiStatusTone;
 use crate::ui::controller::NoticeKind;
 
-// Compact floating always-on-top card dimensions
-pub const WINDOW_WIDTH: f32 = 340.0;
-pub const WINDOW_HEIGHT: f32 = 240.0;
-pub const WINDOW_MIN_WIDTH: f32 = 310.0;
-pub const WINDOW_MIN_HEIGHT: f32 = 215.0;
+// Portrait floating avatar overlay dimensions
+pub const WINDOW_WIDTH: f32 = 260.0;
+pub const WINDOW_HEIGHT: f32 = 320.0;
+pub const WINDOW_MIN_WIDTH: f32 = 220.0;
+pub const WINDOW_MIN_HEIGHT: f32 = 260.0;
 
 // Warm Porcelain & Emerald Light-Luxury Palette
 pub const CANVAS_BG: Color = Color::from_rgb(
@@ -391,6 +391,56 @@ pub fn dismiss_button_style(
         text_color: INK_SECONDARY,
         border: Border {
             radius: Radius::from(6.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+pub fn transparent_container_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::TRANSPARENT)),
+        ..Default::default()
+    }
+}
+
+pub fn floating_pill_style(_theme: &iced::Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(Color::from_rgba(0.11, 0.10, 0.13, 0.78))),
+        text_color: Some(Color::WHITE),
+        border: Border {
+            color: Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+            width: 1.0,
+            radius: Radius::from(999.0),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.25),
+            offset: Vector::new(0.0, 2.0),
+            blur_radius: 8.0,
+        },
+        ..Default::default()
+    }
+}
+
+pub fn floating_icon_button_style(
+    _theme: &iced::Theme,
+    status: button::Status,
+) -> button::Style {
+    let bg = match status {
+        button::Status::Hovered => Color::from_rgba(1.0, 1.0, 1.0, 0.16),
+        button::Status::Pressed => Color::from_rgba(1.0, 1.0, 1.0, 0.26),
+        button::Status::Disabled => Color::from_rgba(1.0, 1.0, 1.0, 0.04),
+        button::Status::Active => Color::TRANSPARENT,
+    };
+    let text_color = match status {
+        button::Status::Disabled => Color::from_rgba(1.0, 1.0, 1.0, 0.40),
+        _ => Color::WHITE,
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color,
+        border: Border {
+            radius: Radius::from(999.0),
             ..Default::default()
         },
         ..Default::default()

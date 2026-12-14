@@ -1,10 +1,20 @@
-use iced::alignment::{Horizontal, Vertical};
+use std::time::{Duration, Instant};
+
 use iced::font::Weight;
-use iced::widget::{button, column, container, row, scrollable, space, svg, text};
-use iced::{Alignment, Color, Element, Font, Length, Padding, Size, Task, Theme, window};
+use iced::widget::{
+    button, column, container, mouse_area, row, space, stack, svg, text,
+};
+use iced::{
+    Alignment, Color, Element, Font, Length, Padding, Point, Size, Task, Theme, window,
+};
 use tokio::sync::mpsc;
 
-use crate::session::ui_state::{ConnectionPhase, DesktopUiState, SubtitleSource};
+use crate::avatar::{
+    Avatar2DModel, AvatarAnimator, AvatarPose, GazeTarget, LipSyncSample,
+};
+use crate::cursor::{AvatarAnchor, cursor_to_gaze};
+use crate::session::ui_state::{ConnectionPhase, DesktopUiState, UiStatusKind};
+use crate::ui::avatar_canvas::avatar_canvas_widget;
 use crate::ui::controller::{
     ControllerCommand, NoticeBanner, NoticeKind, RuntimeConfig, UiRuntimeEvent,
     runtime_subscription,
@@ -17,6 +27,11 @@ pub enum AppMessage {
     ToggleSession,
     ToggleMic,
     DismissNotice,
+    AnimationTick(Instant),
+    LocalCursorMoved(Point),
+    HoverChanged(bool),
+    DragWindow,
+    CloseWindow,
     Runtime(UiRuntimeEvent),
 }
 
@@ -28,6 +43,13 @@ pub struct DesktopApp {
     input_level: f32,
     notice: Option<NoticeBanner>,
     web_search_enabled: bool,
+    avatar_animator: AvatarAnimator,
+    avatar_pose: AvatarPose,
+    avatar_anchor: AvatarAnchor,
+    avatar_2d: Avatar2DModel,
+    last_tick: Option<Instant>,
+    is_hovered: bool,
+    has_global_cursor: bool,
 }
 
 impl DesktopApp {
@@ -42,6 +64,9 @@ impl DesktopApp {
             message: message.clone(),
         });
 
+        let avatar_animator = AvatarAnimator::new();
+        let avatar_pose = avatar_animator.pose();
+
         Self {
             runtime_cfg,
             controller_tx: None,
@@ -50,6 +75,13 @@ impl DesktopApp {
             input_level: 0.0,
             notice,
             web_search_enabled: false,
+            avatar_animator,
+            avatar_pose,
+            avatar_anchor: AvatarAnchor::TopRight,
+            avatar_2d: Avatar2DModel::BuiltinAnime,
+            last_tick: None,
+            is_hovered: false,
+            has_global_cursor: false,
         }
     }
 
@@ -57,50 +89,78 @@ impl DesktopApp {
         "Trợ lý màn hình".to_string()
     }
 
+    pub fn set_avatar_anchor(&mut self, anchor: AvatarAnchor) {
+        self.avatar_anchor = anchor;
+    }
+
+    pub fn set_avatar_2d_model(&mut self, model: Avatar2DModel) {
+        self.avatar_2d = model;
+    }
+
+    pub fn avatar_pose(&self) -> AvatarPose {
+        self.avatar_pose
+    }
+
+    fn sync_animator_activity(&mut self) {
+        let status = self.ui_state.derive_status();
+        self.avatar_animator
+            .set_speaking(status.kind == UiStatusKind::Speaking);
+        self.avatar_animator
+            .set_listening(status.kind == UiStatusKind::Listening);
+        self.avatar_animator.set_thinking(matches!(
+            status.kind,
+            UiStatusKind::Thinking | UiStatusKind::ToolRunning | UiStatusKind::Connecting
+        ));
+    }
+
     pub fn update(&mut self, message: AppMessage) -> Task<AppMessage> {
         match message {
-            AppMessage::ToggleSession => match self.ui_state.connection {
-                ConnectionPhase::Idle => {
-                    let Some(tx) = self.controller_tx.as_ref() else {
-                        self.notice = Some(NoticeBanner {
-                            kind: NoticeKind::Info,
-                            message: "Đang khởi động dịch vụ, bạn vui lòng bấm lại sau một giây."
-                                .to_string(),
-                        });
-                        return Task::none();
-                    };
+            AppMessage::ToggleSession => {
+                match self.ui_state.connection {
+                    ConnectionPhase::Idle => {
+                        let Some(tx) = self.controller_tx.as_ref() else {
+                            self.notice = Some(NoticeBanner {
+                                kind: NoticeKind::Info,
+                                message:
+                                    "Đang khởi động dịch vụ, bạn vui lòng bấm lại sau một giây."
+                                        .to_string(),
+                            });
+                            return Task::none();
+                        };
 
-                    self.current_run_id = self.current_run_id.wrapping_add(1);
-                    let run_id = self.current_run_id;
-                    self.notice = None;
-                    self.input_level = 0.0;
-                    self.ui_state.on_connect_started();
+                        self.current_run_id = self.current_run_id.wrapping_add(1);
+                        let run_id = self.current_run_id;
+                        self.notice = None;
+                        self.input_level = 0.0;
+                        self.ui_state.on_connect_started();
 
-                    if tx
-                        .send(ControllerCommand::Start {
-                            run_id,
-                            mic_muted: self.ui_state.mic_muted,
-                        })
-                        .is_err()
-                    {
-                        self.ui_state.on_stopped();
-                        self.notice = Some(NoticeBanner {
-                            kind: NoticeKind::Error,
-                            message: "Không thể kết nối tới bộ điều khiển nền. Bạn vui lòng mở lại ứng dụng.".to_string(),
-                        });
+                        if tx
+                            .send(ControllerCommand::Start {
+                                run_id,
+                                mic_muted: self.ui_state.mic_muted,
+                            })
+                            .is_err()
+                        {
+                            self.ui_state.on_stopped();
+                            self.notice = Some(NoticeBanner {
+                                kind: NoticeKind::Error,
+                                message: "Không thể kết nối tới bộ điều khiển nền. Bạn vui lòng mở lại ứng dụng.".to_string(),
+                            });
+                        }
                     }
-                }
-                ConnectionPhase::Connecting | ConnectionPhase::Active => {
-                    self.ui_state.on_stopping();
-                    self.input_level = 0.0;
-                    if let Some(tx) = self.controller_tx.as_ref() {
-                        let _ = tx.send(ControllerCommand::Stop {
-                            run_id: self.current_run_id,
-                        });
+                    ConnectionPhase::Connecting | ConnectionPhase::Active => {
+                        self.ui_state.on_stopping();
+                        self.input_level = 0.0;
+                        if let Some(tx) = self.controller_tx.as_ref() {
+                            let _ = tx.send(ControllerCommand::Stop {
+                                run_id: self.current_run_id,
+                            });
+                        }
                     }
+                    ConnectionPhase::Stopping => {}
                 }
-                ConnectionPhase::Stopping => {}
-            },
+                self.sync_animator_activity();
+            }
             AppMessage::ToggleMic => {
                 if self.ui_state.connection == ConnectionPhase::Stopping {
                     return Task::none();
@@ -113,9 +173,40 @@ impl DesktopApp {
                 if let Some(tx) = self.controller_tx.as_ref() {
                     let _ = tx.send(ControllerCommand::SetMicMuted(next_muted));
                 }
+                self.sync_animator_activity();
             }
             AppMessage::DismissNotice => {
                 self.notice = None;
+            }
+            AppMessage::AnimationTick(now) => {
+                let dt = self.last_tick.map_or(1.0 / 60.0, |prev| {
+                    now.saturating_duration_since(prev).as_secs_f32()
+                });
+                self.last_tick = Some(now);
+                self.avatar_pose = self.avatar_animator.step(dt);
+            }
+            AppMessage::LocalCursorMoved(pt) => {
+                if !self.has_global_cursor {
+                    let cx = theme::WINDOW_WIDTH * 0.5;
+                    let cy = theme::WINDOW_HEIGHT * 0.42;
+                    let x = ((pt.x - cx) / cx.max(1.0)).clamp(-1.0, 1.0);
+                    let y = ((cy - pt.y) / cy.max(1.0)).clamp(-1.0, 1.0);
+                    self.avatar_animator.set_gaze_target(GazeTarget {
+                        x,
+                        y,
+                        active: true,
+                    });
+                }
+            }
+            AppMessage::HoverChanged(hovered) => {
+                self.is_hovered = hovered;
+            }
+            AppMessage::DragWindow => {
+                return window::latest().and_then(window::drag);
+            }
+            AppMessage::CloseWindow => {
+                self.request_stop_if_active();
+                return iced::exit();
             }
             AppMessage::Runtime(event) => match event {
                 UiRuntimeEvent::ControllerReady(tx) => {
@@ -131,52 +222,61 @@ impl DesktopApp {
                     }
                     self.web_search_enabled = web_search_enabled;
                     self.ui_state.on_ready();
+                    self.sync_animator_activity();
                 }
                 UiRuntimeEvent::Activity { run_id, activity } => {
                     if run_id != self.current_run_id {
                         return Task::none();
                     }
                     self.ui_state.on_server_activity(activity);
+                    self.sync_animator_activity();
                 }
                 UiRuntimeEvent::OutputTranscript { run_id, text } => {
                     if run_id != self.current_run_id {
                         return Task::none();
                     }
-                    self.ui_state
-                        .subtitle
-                        .apply_delta(&text, SubtitleSource::OutputTranscript);
+                    self.ui_state.subtitle.apply_delta(
+                        &text,
+                        crate::session::ui_state::SubtitleSource::OutputTranscript,
+                    );
                 }
                 UiRuntimeEvent::TextDelta { run_id, text } => {
                     if run_id != self.current_run_id {
                         return Task::none();
                     }
-                    self.ui_state
-                        .subtitle
-                        .apply_delta(&text, SubtitleSource::TextDelta);
+                    self.ui_state.subtitle.apply_delta(
+                        &text,
+                        crate::session::ui_state::SubtitleSource::TextDelta,
+                    );
                 }
                 UiRuntimeEvent::Interrupted { run_id } => {
                     if run_id != self.current_run_id {
                         return Task::none();
                     }
                     self.ui_state.on_interrupted();
+                    self.avatar_animator.set_lip_sync(LipSyncSample::silent());
+                    self.sync_animator_activity();
                 }
                 UiRuntimeEvent::TurnComplete { run_id } => {
                     if run_id != self.current_run_id {
                         return Task::none();
                     }
                     self.ui_state.on_turn_complete();
+                    self.sync_animator_activity();
                 }
                 UiRuntimeEvent::PlaybackChanged { run_id, playing } => {
                     if run_id != self.current_run_id {
                         return Task::none();
                     }
                     self.ui_state.on_playback_changed(playing);
+                    self.sync_animator_activity();
                 }
                 UiRuntimeEvent::BargeInChanged { run_id, active } => {
                     if run_id != self.current_run_id {
                         return Task::none();
                     }
                     self.ui_state.on_barge_in_changed(active);
+                    self.sync_animator_activity();
                 }
                 UiRuntimeEvent::InputLevel { run_id, level } => {
                     if run_id != self.current_run_id {
@@ -187,6 +287,28 @@ impl DesktopApp {
                     } else {
                         level.clamp(0.0, 1.0)
                     };
+                }
+                UiRuntimeEvent::OutputLipSync { run_id, sample } => {
+                    if run_id != self.current_run_id {
+                        return Task::none();
+                    }
+                    self.avatar_animator.set_lip_sync(sample);
+                }
+                UiRuntimeEvent::AvatarCommand { run_id, command } => {
+                    if run_id != self.current_run_id {
+                        return Task::none();
+                    }
+                    self.avatar_animator.apply_command(command);
+                }
+                UiRuntimeEvent::CursorSample(sample) => {
+                    self.has_global_cursor = true;
+                    let gaze = cursor_to_gaze(
+                        sample,
+                        self.avatar_anchor,
+                        theme::WINDOW_WIDTH,
+                        theme::WINDOW_HEIGHT,
+                    );
+                    self.avatar_animator.set_gaze_target(gaze);
                 }
                 UiRuntimeEvent::ScreenStateChanged { run_id, active } => {
                     if run_id != self.current_run_id {
@@ -202,15 +324,14 @@ impl DesktopApp {
                     }
                     self.notice = Some(notice);
                 }
-                UiRuntimeEvent::OutputLipSync { .. }
-                | UiRuntimeEvent::AvatarCommand { .. }
-                | UiRuntimeEvent::CursorSample(_) => {}
                 UiRuntimeEvent::Stopped { run_id } => {
                     if run_id != self.current_run_id {
                         return Task::none();
                     }
                     self.input_level = 0.0;
                     self.ui_state.on_stopped();
+                    self.avatar_animator.set_lip_sync(LipSyncSample::silent());
+                    self.sync_animator_activity();
                 }
             },
         }
@@ -218,7 +339,10 @@ impl DesktopApp {
     }
 
     pub fn subscription(&self) -> iced::Subscription<AppMessage> {
-        runtime_subscription(self.runtime_cfg.clone()).map(AppMessage::Runtime)
+        iced::Subscription::batch([
+            runtime_subscription(self.runtime_cfg.clone()).map(AppMessage::Runtime),
+            iced::time::every(Duration::from_millis(16)).map(AppMessage::AnimationTick),
+        ])
     }
 
     pub fn request_stop_if_active(&mut self) {
@@ -259,323 +383,255 @@ impl DesktopApp {
             ..Font::DEFAULT
         };
 
-        let mut main_col = column![].spacing(6);
+        let avatar_layer: Element<'a, AppMessage> = avatar_canvas_widget(
+            self.avatar_pose,
+            &self.avatar_2d,
+            status.tone,
+            AppMessage::LocalCursorMoved,
+            if overlay_controls.is_none() {
+                Some(AppMessage::DragWindow)
+            } else {
+                None
+            },
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into();
+        let mapped_avatar_layer: Element<'a, M> = avatar_layer.map(map_app);
 
-        // 1. Top Header Row
-        let (screen_dot_color, screen_label) = if overlay_controls.is_some() {
-            match self.ui_state.connection {
-                ConnectionPhase::Active if self.ui_state.screen_active => {
-                    (theme::SCREEN_ON_DOT, "Đang xem")
-                }
-                ConnectionPhase::Active => (theme::SCREEN_OFF_DOT, "Tạm tắt"),
-                _ => (theme::SCREEN_IDLE_DOT, "Màn hình"),
-            }
-        } else {
-            match self.ui_state.connection {
-                ConnectionPhase::Active if self.ui_state.screen_active => {
-                    (theme::SCREEN_ON_DOT, "Đang xem màn hình")
-                }
-                ConnectionPhase::Active => (theme::SCREEN_OFF_DOT, "Tạm tắt màn hình"),
-                _ => (theme::SCREEN_IDLE_DOT, "Chia sẻ màn hình"),
-            }
+        // Compact Top HUD
+        let screen_dot_color = match self.ui_state.connection {
+            ConnectionPhase::Active if self.ui_state.screen_active => theme::SCREEN_ON_DOT,
+            ConnectionPhase::Active => theme::SCREEN_OFF_DOT,
+            _ => theme::SCREEN_IDLE_DOT,
         };
 
-        let screen_badge = container(
-            row![
-                container(space().width(6).height(6)).style(theme::dot_style(screen_dot_color)),
-                svg(icons::screen_icon())
-                    .width(12)
-                    .height(12)
-                    .style(|_t, _s| svg::Style {
-                        color: Some(theme::INK_SECONDARY),
-                    }),
-                text(screen_label).size(11).color(theme::INK_SECONDARY),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        )
-        .padding(Padding::from([2, 6]))
-        .style(theme::screen_badge_style);
-
-        let mut header = row![
-            text("Trợ lý màn hình")
-                .size(13)
-                .font(bold_font)
-                .color(theme::INK_PRIMARY),
-            space::horizontal(),
-            screen_badge,
+        let mut top_row_content = row![
+            container(space().width(7).height(7)).style(theme::dot_style(palette.dot)),
         ]
-        .spacing(4)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
+        .spacing(5)
+        .align_y(Alignment::Center);
 
-        if let Some((on_cycle_corner, on_close)) = overlay_controls {
-            let corner_btn = button(
-                row![
-                    svg(icons::move_corner_icon())
+        if self.is_hovered {
+            top_row_content = top_row_content
+                .push(
+                    text(status.status_text)
+                        .size(11)
+                        .font(semibold_font)
+                        .color(Color::WHITE),
+                )
+                .push(
+                    container(space().width(6).height(6)).style(theme::dot_style(screen_dot_color)),
+                );
+        }
+
+        let top_pill = container(top_row_content)
+            .padding(Padding::from([4, 8]))
+            .style(theme::floating_pill_style);
+
+        let mut top_bar = row![top_pill, space::horizontal()]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .width(Length::Fill);
+
+        if self.is_hovered || self.ui_state.connection != ConnectionPhase::Active {
+            let mut action_pills = row![].spacing(3).align_y(Alignment::Center);
+            if let Some((on_cycle_corner, on_close)) = overlay_controls {
+                let corner_btn = button(
+                    row![
+                        svg(icons::move_corner_icon())
+                            .width(12)
+                            .height(12)
+                            .style(|_t, _s| svg::Style {
+                                color: Some(Color::WHITE),
+                            }),
+                        text("Đổi góc").size(10).color(Color::WHITE),
+                    ]
+                    .spacing(3)
+                    .align_y(Alignment::Center),
+                )
+                .padding(Padding::from([3, 6]))
+                .style(theme::floating_icon_button_style)
+                .on_press(on_cycle_corner);
+
+                let close_btn = button(
+                    svg(icons::close_icon())
                         .width(12)
                         .height(12)
                         .style(|_t, _s| svg::Style {
-                            color: Some(theme::INK_SECONDARY),
+                            color: Some(Color::WHITE),
                         }),
-                    text("Đổi góc").size(11).color(theme::INK_SECONDARY),
-                ]
-                .spacing(3)
-                .align_y(Alignment::Center),
-            )
-            .padding(Padding::from([2, 6]))
-            .style(theme::dismiss_button_style)
-            .on_press(on_cycle_corner);
+                )
+                .padding(Padding::from([4, 6]))
+                .style(theme::floating_icon_button_style)
+                .on_press(on_close);
 
-            let close_btn = button(
-                svg(icons::close_icon())
-                    .width(12)
-                    .height(12)
-                    .style(|_t, _s| svg::Style {
-                        color: Some(theme::INK_SECONDARY),
-                    }),
-            )
-            .padding(Padding::from([3, 5]))
-            .style(theme::dismiss_button_style)
-            .on_press(on_close);
+                action_pills = action_pills.push(corner_btn).push(close_btn);
+            } else {
+                let close_btn = button(
+                    svg(icons::close_icon())
+                        .width(12)
+                        .height(12)
+                        .style(|_t, _s| svg::Style {
+                            color: Some(Color::WHITE),
+                        }),
+                )
+                .padding(Padding::from([4, 6]))
+                .style(theme::floating_icon_button_style)
+                .on_press(map_app(AppMessage::CloseWindow));
 
-            header = header.push(corner_btn).push(close_btn);
+                action_pills = action_pills.push(close_btn);
+            }
+
+            top_bar = top_bar.push(
+                container(action_pills)
+                    .padding(Padding::from([2, 4]))
+                    .style(theme::floating_pill_style),
+            );
         }
 
-        // 2. Hero AI Status Card
-        let mut status_col = column![
-            row![
-                container(space().width(9).height(9)).style(theme::dot_style(palette.dot)),
-                text(status.status_text)
-                    .size(14)
-                    .line_height(1.2)
-                    .width(Length::Fill)
-                    .font(bold_font)
-                    .color(palette.text),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(5);
+        let mut hud_col = column![top_bar].spacing(6).height(Length::Fill);
 
-        if status.show_input_level {
-            status_col = status_col.push(build_level_bar(self.input_level));
-        }
-
-        let status_card = container(status_col)
-            .padding(Padding::from([7, 10]))
-            .width(Length::Fill)
-            .style(theme::status_card_style(status.tone));
-
-        // 3. Optional Calm Notice Banner
-        main_col = main_col.push(header).push(status_card);
-
+        // Optional compact dismissible notice toast ONLY when notice.is_some()
         if let Some(notice) = &self.notice {
-            let notice_card = container(
+            let notice_toast = container(
                 row![
-                    text(&notice.message)
-                        .size(13)
-                        .width(Length::Fill),
+                    text(&notice.message).size(11).width(Length::Fill),
                     button(
-                        row![
-                            svg(icons::close_icon())
-                                .width(12)
-                                .height(12)
-                                .style(|_t, _s| svg::Style {
-                                    color: Some(theme::INK_SECONDARY),
-                                }),
-                            text("Đóng").size(12).color(theme::INK_SECONDARY),
-                        ]
-                        .spacing(4)
-                        .align_y(Alignment::Center),
+                        svg(icons::close_icon())
+                            .width(11)
+                            .height(11)
+                            .style(|_t, _s| svg::Style {
+                                color: Some(theme::INK_SECONDARY),
+                            }),
                     )
-                    .padding(Padding::from([2, 6]))
+                    .padding(Padding::from([2, 4]))
                     .style(theme::dismiss_button_style)
                     .on_press(map_app(AppMessage::DismissNotice)),
                 ]
-                .spacing(6)
+                .spacing(4)
                 .align_y(Alignment::Center),
             )
-            .padding(Padding::from([6, 10]))
+            .padding(Padding::from([5, 8]))
             .width(Length::Fill)
             .style(theme::notice_style(notice.kind));
 
-            main_col = main_col.push(notice_card);
+            hud_col = hud_col.push(notice_toast);
         }
 
-        // 4. Assistant Subtitle Well
-        let subtitle_content = if !self.ui_state.subtitle.text.trim().is_empty() {
-            text(&self.ui_state.subtitle.text)
-                .size(14)
-                .line_height(1.35)
-                .color(theme::INK_PRIMARY)
-        } else {
-            text("Bấm \"Bắt đầu\" để trò chuyện. Trợ lý sẽ xem màn hình và hỗ trợ bạn từng bước.")
-                .size(14)
-                .line_height(1.35)
-                .color(theme::INK_SECONDARY)
-        };
+        hud_col = hud_col.push(space::vertical());
 
-        let subtitle_well = container(
-            scrollable(subtitle_content.width(Length::Fill))
-                .anchor_bottom()
-                .height(Length::Fill)
-                .width(Length::Fill),
-        )
-        .padding(Padding::from([8, 10]))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::subtitle_box_style);
+        // Bottom floating pill bar (Start/Stop + Mic)
+        let show_bottom_bar = self.is_hovered
+            || self.ui_state.connection != ConnectionPhase::Active
+            || self.notice.is_some();
 
-        main_col = main_col.push(subtitle_well);
+        if show_bottom_bar {
+            let is_stopping = self.ui_state.connection == ConnectionPhase::Stopping;
+            let primary_icon = if self.ui_state.connection == ConnectionPhase::Idle {
+                icons::play_icon()
+            } else {
+                icons::stop_icon()
+            };
+            let primary_ink = if is_stopping {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.45)
+            } else {
+                Color::WHITE
+            };
 
-        // 5. Action Controls Row
-        let is_stopping = self.ui_state.connection == ConnectionPhase::Stopping;
-        let is_stop_action = self.ui_state.connection != ConnectionPhase::Idle;
-        let primary_icon = if self.ui_state.connection == ConnectionPhase::Idle {
-            icons::play_icon()
-        } else {
-            icons::stop_icon()
-        };
-        let primary_ink = if is_stopping {
-            theme::BUTTON_DISABLED_INK
-        } else {
-            Color::WHITE
-        };
+            let mut primary_btn = button(
+                row![
+                    svg(primary_icon)
+                        .width(13)
+                        .height(13)
+                        .style(move |_t, _s| svg::Style {
+                            color: Some(primary_ink),
+                        }),
+                    text(status.primary_button_label)
+                        .size(12)
+                        .font(bold_font)
+                        .color(primary_ink),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding(Padding::from([6, 10]))
+            .style(theme::floating_icon_button_style);
 
-        let primary_content = container(
-            row![
-                svg(primary_icon)
-                    .width(16)
-                    .height(16)
-                    .style(move |_t, _s| svg::Style {
-                        color: Some(primary_ink),
-                    }),
-                text(status.primary_button_label)
-                    .size(15)
-                    .font(bold_font)
-                    .color(primary_ink),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Horizontal::Center)
-        .align_y(Vertical::Center);
+            if !is_stopping {
+                primary_btn = primary_btn.on_press(map_app(AppMessage::ToggleSession));
+            }
 
-        let mut primary_btn = button(primary_content)
-            .width(Length::FillPortion(3))
-            .height(42)
-            .style(theme::primary_button_style(is_stop_action));
+            let muted = self.ui_state.mic_muted;
+            let mic_icon = if muted {
+                icons::mic_off_icon()
+            } else {
+                icons::mic_on_icon()
+            };
+            let mic_ink = if is_stopping {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.45)
+            } else if muted {
+                Color::from_rgb8(0xFC, 0xA5, 0xA5)
+            } else {
+                Color::WHITE
+            };
+            let mic_label = if muted { "Tắt" } else { "Mic" };
 
-        if !is_stopping {
-            primary_btn = primary_btn.on_press(map_app(AppMessage::ToggleSession));
+            let mut mic_btn = button(
+                row![
+                    svg(mic_icon)
+                        .width(13)
+                        .height(13)
+                        .style(move |_t, _s| svg::Style {
+                            color: Some(mic_ink),
+                        }),
+                    text(mic_label)
+                        .size(12)
+                        .font(semibold_font)
+                        .color(mic_ink),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding(Padding::from([6, 9]))
+            .style(theme::floating_icon_button_style);
+
+            if !is_stopping {
+                mic_btn = mic_btn.on_press(map_app(AppMessage::ToggleMic));
+            }
+
+            let bottom_pill = container(
+                row![primary_btn, mic_btn]
+                    .spacing(4)
+                    .align_y(Alignment::Center),
+            )
+            .padding(Padding::from([3, 6]))
+            .style(theme::floating_pill_style);
+
+            let bottom_row = row![space::horizontal(), bottom_pill, space::horizontal()]
+                .width(Length::Fill);
+
+            hud_col = hud_col.push(bottom_row);
         }
 
-        let muted = self.ui_state.mic_muted;
-        let mic_icon = if muted {
-            icons::mic_off_icon()
-        } else {
-            icons::mic_on_icon()
-        };
-        let mic_label = if muted { "Bật mic" } else { "Tắt mic" };
-        let mic_ink = if is_stopping {
-            theme::BUTTON_DISABLED_INK
-        } else if muted {
-            theme::MIC_MUTED_INK
-        } else {
-            theme::MIC_ACTIVE_INK
-        };
-
-        let mic_content = container(
-            row![
-                svg(mic_icon)
-                    .width(16)
-                    .height(16)
-                    .style(move |_t, _s| svg::Style {
-                        color: Some(mic_ink),
-                    }),
-                text(mic_label)
-                    .size(14)
-                    .font(semibold_font)
-                    .color(mic_ink),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_x(Horizontal::Center)
-        .align_y(Vertical::Center);
-
-        let mut mic_btn = button(mic_content)
-            .width(Length::FillPortion(2))
-            .height(42)
-            .style(theme::mic_button_style(muted));
-
-        if !is_stopping {
-            mic_btn = mic_btn.on_press(map_app(AppMessage::ToggleMic));
-        }
-
-        let controls_row = row![primary_btn, mic_btn]
-            .spacing(8)
-            .width(Length::Fill);
-
-        main_col = main_col.push(controls_row);
-
-        let card = container(main_col.height(Length::Fill))
-            .padding(10)
+        let hud_overlay = container(hud_col)
+            .padding(8)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(theme::card_style);
+            .style(theme::transparent_container_style);
 
-        container(card)
-            .padding(4)
+        let root_stack = stack![mapped_avatar_layer, hud_overlay]
             .width(Length::Fill)
-            .height(Length::Fill)
-            .style(theme::canvas_style)
+            .height(Length::Fill);
+
+        mouse_area(root_stack)
+            .on_enter(map_app(AppMessage::HoverChanged(true)))
+            .on_exit(map_app(AppMessage::HoverChanged(false)))
             .into()
     }
 }
 
-fn build_level_bar<'a, M: 'a>(level: f32) -> Element<'a, M> {
-    let clamped = level.clamp(0.0, 1.0);
-    let fill_portion = (clamped * 100.0).round() as u16;
-    let rest_portion = 100u16.saturating_sub(fill_portion);
-
-    if fill_portion == 0 {
-        container(space().width(Length::Fill).height(3))
-            .width(Length::Fill)
-            .height(3)
-            .style(theme::level_track_style)
-            .into()
-    } else if rest_portion == 0 {
-        container(space().width(Length::Fill).height(3))
-            .width(Length::Fill)
-            .height(3)
-            .style(theme::level_fill_style)
-            .into()
-    } else {
-        container(
-            row![
-                container(space().width(Length::Fill).height(3))
-                    .width(Length::FillPortion(fill_portion))
-                    .height(3)
-                    .style(theme::level_fill_style),
-                space().width(Length::FillPortion(rest_portion)).height(3),
-            ]
-            .width(Length::Fill)
-            .height(3),
-        )
-        .width(Length::Fill)
-        .height(3)
-        .style(theme::level_track_style)
-        .into()
-    }
-}
-
-/// Launch the desktop application in a standard always-on-top `iced` window.
+/// Launch the desktop application in a standard always-on-top transparent `iced` window.
 pub fn run_standard_window(runtime_cfg: RuntimeConfig) -> iced::Result {
     iced::application(
         move || DesktopApp::new(runtime_cfg.clone()),
@@ -585,11 +641,17 @@ pub fn run_standard_window(runtime_cfg: RuntimeConfig) -> iced::Result {
     .title(DesktopApp::title)
     .subscription(DesktopApp::subscription)
     .theme(|_: &DesktopApp| Theme::Light)
+    .style(|_state, _theme| iced::theme::Style {
+        background_color: Color::TRANSPARENT,
+        text_color: theme::INK_PRIMARY,
+    })
     .window(window::Settings {
         size: Size::new(theme::WINDOW_WIDTH, theme::WINDOW_HEIGHT),
         min_size: Some(Size::new(theme::WINDOW_MIN_WIDTH, theme::WINDOW_MIN_HEIGHT)),
+        transparent: true,
+        decorations: false,
         level: window::Level::AlwaysOnTop,
-        resizable: true,
+        resizable: false,
         ..Default::default()
     })
     .run()
@@ -600,8 +662,9 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+    use crate::avatar::{AvatarEmotion, AvatarGesture, AvatarStateCommand, VowelWeights};
+    use crate::cursor::GlobalCursorSample;
     use crate::session::state::ServerActivity;
-    use crate::session::ui_state::UiStatusKind;
     use crate::tools::ToolRegistry;
 
     fn test_runtime_cfg(startup_error: Option<&str>) -> RuntimeConfig {
@@ -740,5 +803,118 @@ mod tests {
         // Stopped -> Idle
         let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::Stopped { run_id: 1 }));
         assert_eq!(app.ui_state.connection, ConnectionPhase::Idle);
+    }
+
+    #[test]
+    fn avatar_events_tick_stale_run_id_and_anchor_update_pose() {
+        let mut app = DesktopApp::new(test_runtime_cfg(None));
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::ControllerReady(cmd_tx)));
+        let _ = app.update(AppMessage::ToggleSession);
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::SessionReady {
+            run_id: 1,
+            model: "m".to_string(),
+            voice: "v".to_string(),
+            web_search_enabled: false,
+        }));
+
+        // Stale run_id lip-sync and avatar command must be ignored
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::OutputLipSync {
+            run_id: 99,
+            sample: LipSyncSample {
+                openness: 0.9,
+                vowels: VowelWeights {
+                    aa: 0.9,
+                    ..Default::default()
+                },
+            },
+        }));
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::AvatarCommand {
+            run_id: 99,
+            command: AvatarStateCommand {
+                emotion: AvatarEmotion::Excited,
+                intensity: 1.0,
+                gesture: AvatarGesture::Wave,
+                duration_sec: 5.0,
+            },
+        }));
+
+        let mut now = Instant::now();
+        for _ in 0..10 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(app.avatar_pose().mouth_open < 0.05);
+        assert_eq!(app.avatar_pose().emotion, AvatarEmotion::Neutral);
+
+        // Active run_id Speaking + LipSync + AvatarCommand
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::PlaybackChanged {
+            run_id: 1,
+            playing: true,
+        }));
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::OutputLipSync {
+            run_id: 1,
+            sample: LipSyncSample {
+                openness: 0.85,
+                vowels: VowelWeights {
+                    aa: 0.8,
+                    ..Default::default()
+                },
+            },
+        }));
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::AvatarCommand {
+            run_id: 1,
+            command: AvatarStateCommand {
+                emotion: AvatarEmotion::Happy,
+                intensity: 0.9,
+                gesture: AvatarGesture::Wave,
+                duration_sec: 5.0,
+            },
+        }));
+
+        for _ in 0..20 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(app.avatar_pose().is_speaking);
+        assert!(app.avatar_pose().mouth_open > 0.4);
+        assert_eq!(app.avatar_pose().emotion, AvatarEmotion::Happy);
+        assert!(app.avatar_pose().gesture_wave > 0.05);
+
+        // Interrupted resets speaking & closes mouth after stepping
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::PlaybackChanged {
+            run_id: 1,
+            playing: false,
+        }));
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::Interrupted {
+            run_id: 1,
+        }));
+        for _ in 0..40 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(!app.avatar_pose().is_speaking);
+        assert!(app.avatar_pose().mouth_open < 0.05);
+
+        // CursorSample + set_avatar_anchor updates gaze direction
+        app.set_avatar_anchor(AvatarAnchor::TopLeft);
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::CursorSample(
+            GlobalCursorSample {
+                x: 1700.0,
+                y: 900.0,
+                screen_width: 1920.0,
+                screen_height: 1080.0,
+            },
+        )));
+        for _ in 0..15 {
+            now += Duration::from_millis(16);
+            let _ = app.update(AppMessage::AnimationTick(now));
+        }
+        assert!(app.avatar_pose().eye_x > 0.2);
+        assert!(app.avatar_pose().eye_y < -0.2);
+
+        // Stopped resets speaking
+        let _ = app.update(AppMessage::Runtime(UiRuntimeEvent::Stopped { run_id: 1 }));
+        assert!(!app.avatar_animator.pose().is_speaking);
     }
 }

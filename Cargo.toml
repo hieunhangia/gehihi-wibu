@@ -11,8 +11,8 @@ chrono = "0.4"
 cpal = "0.18"
 dotenvy = "0.15"
 futures-util = "0.3"
-iced = { version = "0.14", features = ["tokio", "svg", "canvas", "advanced"] }
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+iced = { version = "0.14", features = ["tokio", "svg", "canvas", "advanced", "image"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 reqwest = { version = "0.13", features = ["json"] }
 ringbuf = "0.6"
 rustls = { version = "0.23", features = ["ring"] }

@@ -1,4 +1,4 @@
-use iced::{Element, Task, Theme};
+use iced::{Color, Element, Task, Theme};
 use iced_exwlshell::ExWlSettings;
 use iced_exwlshell::layershell::application;
 use iced_exwlshell::reexport::{Anchor, KeyboardInteractivity, Layer, LayerSize, Margin};
@@ -6,6 +6,7 @@ use iced_exwlshell::settings::LayerShellSettings;
 use wayland_client::protocol::wl_registry;
 use wayland_client::{Connection, Dispatch, QueueHandle};
 
+use crate::cursor::AvatarAnchor;
 use crate::ui::app::{AppMessage, DesktopApp};
 use crate::ui::controller::RuntimeConfig;
 use crate::ui::theme;
@@ -37,6 +38,15 @@ impl OverlayCorner {
             Self::BottomRight => Anchor::Bottom | Anchor::Right,
             Self::BottomLeft => Anchor::Bottom | Anchor::Left,
             Self::TopLeft => Anchor::Top | Anchor::Left,
+        }
+    }
+
+    pub fn to_avatar_anchor(self) -> AvatarAnchor {
+        match self {
+            Self::TopRight => AvatarAnchor::TopRight,
+            Self::BottomRight => AvatarAnchor::BottomRight,
+            Self::BottomLeft => AvatarAnchor::BottomLeft,
+            Self::TopLeft => AvatarAnchor::TopLeft,
         }
     }
 }
@@ -96,8 +106,10 @@ struct WaylandLayerApp {
 
 impl WaylandLayerApp {
     fn new(runtime_cfg: RuntimeConfig) -> Self {
+        let mut app = DesktopApp::new(runtime_cfg);
+        app.set_avatar_anchor(OverlayCorner::TopRight.to_avatar_anchor());
         Self {
-            app: DesktopApp::new(runtime_cfg),
+            app,
             corner: OverlayCorner::TopRight,
         }
     }
@@ -107,6 +119,7 @@ impl WaylandLayerApp {
             LayerMessage::App(app_msg) => self.app.update(app_msg).map(LayerMessage::App),
             LayerMessage::CycleCorner => {
                 self.corner = self.corner.next();
+                self.app.set_avatar_anchor(self.corner.to_avatar_anchor());
                 Task::done(LayerMessage::LayoutChange {
                     anchor: self.corner.to_anchor(),
                     size: surface_size(),
@@ -167,6 +180,10 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> Result<(), iced_ex
     )
     .subscription(WaylandLayerApp::subscription)
     .theme(|_: &WaylandLayerApp| Theme::Light)
+    .style(|_state, _theme| iced::theme::Style {
+        background_color: Color::TRANSPARENT,
+        text_color: theme::INK_PRIMARY,
+    })
     .wl_settings(wl_settings)
     .run()
 }
@@ -187,5 +204,25 @@ mod tests {
         assert_eq!(third, OverlayCorner::BottomLeft);
         assert_eq!(fourth, OverlayCorner::TopLeft);
         assert_eq!(wrapped, OverlayCorner::TopRight);
+    }
+
+    #[test]
+    fn overlay_corner_maps_to_avatar_anchor() {
+        assert_eq!(
+            OverlayCorner::TopRight.to_avatar_anchor(),
+            AvatarAnchor::TopRight
+        );
+        assert_eq!(
+            OverlayCorner::BottomRight.to_avatar_anchor(),
+            AvatarAnchor::BottomRight
+        );
+        assert_eq!(
+            OverlayCorner::BottomLeft.to_avatar_anchor(),
+            AvatarAnchor::BottomLeft
+        );
+        assert_eq!(
+            OverlayCorner::TopLeft.to_avatar_anchor(),
+            AvatarAnchor::TopLeft
+        );
     }
 }
