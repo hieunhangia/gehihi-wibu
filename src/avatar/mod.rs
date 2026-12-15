@@ -4,6 +4,7 @@ pub mod catalog;
 pub mod humanoid;
 pub mod lipsync;
 pub mod pack2d;
+pub mod spring;
 pub mod state;
 pub mod vrm;
 
@@ -16,15 +17,19 @@ pub use pack2d::{
     AvatarPack2DManifest, BlinkState2D, Layer2DRole, Layer2DSpec, LoadedAvatarPack2D,
     LoadedLayer2D, MouthShape2D,
 };
+pub use spring::{
+    SpringBoneRuntime, SpringBoneSystem, SpringChain, SpringCollider, SpringColliderGroup,
+    SpringColliderShape, SpringJoint,
+};
 pub use state::{
     AvatarAnimator, AvatarEmotion, AvatarGesture, AvatarPose, AvatarStateCommand, EmotionWeights,
     GazeTarget,
 };
 pub use vrm::{
     AlphaMode, BoneMask, ExpressionKey, HumanoidBone, MorphBinding, MorphTargetDelta,
-    NormalizedPose, RigCalibration, SpringJointSpec, VrmCameraFraming, VrmDrawChunk,
-    VrmFrameSnapshot, VrmGpuVertex, VrmMaterial, VrmModel, VrmNode, VrmPrimitive, VrmRigState,
-    VrmSkin, VrmTexture, VrmVersion,
+    NormalizedPose, RigCalibration, VrmCameraFraming, VrmDrawChunk, VrmFrameSnapshot,
+    VrmGpuVertex, VrmMaterial, VrmModel, VrmNode, VrmPrimitive, VrmRigState, VrmSkin, VrmTexture,
+    VrmVersion,
 };
 
 #[derive(Debug)]

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::f32::consts::PI;
 use std::path::Path;
 use std::sync::Arc;
@@ -10,6 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use serde_json::Value;
 
+use crate::avatar::spring::{SpringBoneRuntime, SpringBoneSystem, parse_spring_system};
 use crate::avatar::state::AvatarPose;
 
 pub use crate::avatar::humanoid::{
@@ -111,17 +112,6 @@ pub struct VrmNode {
     pub translation: Vec3,
     pub rotation: Quat,
     pub scale: Vec3,
-}
-
-#[derive(Debug, Clone)]
-pub struct SpringJointSpec {
-    pub node_index: usize,
-    pub stiffness: f32,
-    pub drag: f32,
-    pub gravity_power: f32,
-    pub gravity_dir: Vec3,
-    pub bone_axis: Vec3,
-    pub bone_length: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -237,7 +227,7 @@ pub struct VrmModel {
     pub materials: Vec<VrmMaterial>,
     pub textures: Vec<VrmTexture>,
     pub primitives: Vec<VrmPrimitive>,
-    pub spring_joints: Vec<SpringJointSpec>,
+    pub spring_system: SpringBoneSystem,
     pub framing: VrmCameraFraming,
     pub gpu_mesh: VrmGpuStaticMesh,
 }
@@ -288,7 +278,7 @@ impl VrmModel {
         let materials = parse_materials(&gltf, &root_json, extensions, version, &texture_map);
         let skins = parse_skins(&gltf, &buffers, nodes.len())?;
         let primitives = parse_primitives(&gltf, &buffers, materials.len(), skins.len())?;
-        let spring_joints = parse_spring_joints(extensions, version, &nodes);
+        let spring_system = parse_spring_system(extensions, version, &nodes);
 
         let framing = compute_framing(
             &calibration,
@@ -317,7 +307,7 @@ impl VrmModel {
             materials,
             textures,
             primitives,
-            spring_joints,
+            spring_system,
             framing,
             gpu_mesh,
         })
@@ -956,181 +946,6 @@ fn compute_fallback_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32
             }
         })
         .collect()
-}
-
-fn parse_spring_joints(
-    extensions: &serde_json::Map<String, Value>,
-    version: VrmVersion,
-    nodes: &[VrmNode],
-) -> Vec<SpringJointSpec> {
-    let mut specs = Vec::new();
-    let mut seen_nodes = HashSet::new();
-
-    match version {
-        VrmVersion::Vrm0 => {
-            let Some(groups) = extensions
-                .get("VRM")
-                .and_then(|v| v.get("secondaryAnimation"))
-                .and_then(|sa| sa.get("boneGroups"))
-                .and_then(Value::as_array)
-            else {
-                return specs;
-            };
-
-            for group in groups {
-                // Note: VRM 0.0 spec has the typo "stiffiness"
-                let stiffness = group
-                    .get("stiffiness")
-                    .or_else(|| group.get("stiffness"))
-                    .and_then(Value::as_f64)
-                    .unwrap_or(1.0) as f32;
-                let drag = group
-                    .get("dragForce")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.4) as f32;
-                let gravity_power = group
-                    .get("gravityPower")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0) as f32;
-                let gravity_dir = parse_xyz(group.get("gravityDir"), Vec3::NEG_Y);
-
-                let Some(bones) = group.get("bones").and_then(Value::as_array) else {
-                    continue;
-                };
-                for root_val in bones {
-                    let Some(root_idx) = root_val.as_u64().map(|u| u as usize) else {
-                        continue;
-                    };
-                    if root_idx >= nodes.len() {
-                        continue;
-                    }
-                    let mut cur = Some(root_idx);
-                    let mut depth = 0;
-                    while let Some(idx) = cur {
-                        if depth > 64 || !seen_nodes.insert(idx) {
-                            break;
-                        }
-                        let (bone_axis, bone_length) = compute_bone_axis_length(nodes, idx);
-                        specs.push(SpringJointSpec {
-                            node_index: idx,
-                            stiffness: stiffness.max(0.0),
-                            drag: drag.clamp(0.0, 1.0),
-                            gravity_power,
-                            gravity_dir,
-                            bone_axis,
-                            bone_length,
-                        });
-                        cur = nodes[idx].children.first().copied();
-                        depth += 1;
-                    }
-                }
-            }
-        }
-        VrmVersion::Vrm1 => {
-            let Some(springs) = extensions
-                .get("VRMC_springBone")
-                .and_then(|sb| sb.get("springs"))
-                .and_then(Value::as_array)
-            else {
-                return specs;
-            };
-
-            for spring in springs {
-                let Some(joints) = spring.get("joints").and_then(Value::as_array) else {
-                    continue;
-                };
-                for joint in joints {
-                    let Some(idx) = joint
-                        .get("node")
-                        .and_then(Value::as_u64)
-                        .map(|u| u as usize)
-                    else {
-                        continue;
-                    };
-                    if idx >= nodes.len() || !seen_nodes.insert(idx) {
-                        continue;
-                    }
-                    let stiffness = joint
-                        .get("stiffness")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(1.0) as f32;
-                    let drag = joint
-                        .get("dragForce")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.4) as f32;
-                    let gravity_power = joint
-                        .get("gravityPower")
-                        .and_then(Value::as_f64)
-                        .unwrap_or(0.0) as f32;
-                    let gravity_dir = parse_xyz(joint.get("gravityDir"), Vec3::NEG_Y);
-                    let (bone_axis, bone_length) = compute_bone_axis_length(nodes, idx);
-
-                    specs.push(SpringJointSpec {
-                        node_index: idx,
-                        stiffness: stiffness.max(0.0),
-                        drag: drag.clamp(0.0, 1.0),
-                        gravity_power,
-                        gravity_dir,
-                        bone_axis,
-                        bone_length,
-                    });
-                }
-            }
-        }
-    }
-
-    specs
-}
-
-fn parse_xyz(val: Option<&Value>, default: Vec3) -> Vec3 {
-    let Some(v) = val else {
-        return default;
-    };
-    if let Some(arr) = v.as_array()
-        && arr.len() >= 3
-    {
-        let vec = Vec3::new(
-            arr[0].as_f64().unwrap_or(default.x as f64) as f32,
-            arr[1].as_f64().unwrap_or(default.y as f64) as f32,
-            arr[2].as_f64().unwrap_or(default.z as f64) as f32,
-        );
-        return if vec.length_squared() > 1e-8 {
-            vec.normalize()
-        } else {
-            default
-        };
-    }
-    if let Some(obj) = v.as_object() {
-        let vec = Vec3::new(
-            obj.get("x")
-                .and_then(Value::as_f64)
-                .unwrap_or(default.x as f64) as f32,
-            obj.get("y")
-                .and_then(Value::as_f64)
-                .unwrap_or(default.y as f64) as f32,
-            obj.get("z")
-                .and_then(Value::as_f64)
-                .unwrap_or(default.z as f64) as f32,
-        );
-        return if vec.length_squared() > 1e-8 {
-            vec.normalize()
-        } else {
-            default
-        };
-    }
-    default
-}
-
-fn compute_bone_axis_length(nodes: &[VrmNode], idx: usize) -> (Vec3, f32) {
-    if let Some(&child_idx) = nodes[idx].children.first()
-        && let Some(child) = nodes.get(child_idx)
-    {
-        let len = child.translation.length();
-        if len > 1e-4 {
-            return (child.translation / len, len);
-        }
-    }
-    (Vec3::NEG_Y, 0.07)
 }
 
 pub(crate) fn root_facing_rotation(version: VrmVersion) -> Quat {
@@ -1805,9 +1620,7 @@ pub fn map_pose_to_expressions(
 
 #[derive(Debug)]
 pub struct VrmRigState {
-    current_tail: Vec<Vec3>,
-    prev_tail: Vec<Vec3>,
-    initialized: bool,
+    spring_runtime: SpringBoneRuntime,
     last_morph_weights: Vec<Vec<f32>>,
     cached_morph_patches: Arc<Vec<VrmMorphPatch>>,
     morph_revision: u64,
@@ -1823,7 +1636,6 @@ pub struct VrmRigState {
 
 impl VrmRigState {
     pub fn new(model: &VrmModel) -> Self {
-        let n = model.spring_joints.len();
         let node_count = model.nodes.len();
         let last_morph_weights: Vec<Vec<f32>> = model
             .gpu_mesh
@@ -1833,9 +1645,7 @@ impl VrmRigState {
             .collect();
         let scratch_morph_weights = last_morph_weights.clone();
         let mut state = Self {
-            current_tail: vec![Vec3::ZERO; n],
-            prev_tail: vec![Vec3::ZERO; n],
-            initialized: false,
+            spring_runtime: SpringBoneRuntime::new(&model.spring_system),
             last_morph_weights,
             cached_morph_patches: Arc::new(Vec::new()),
             morph_revision: 0,
@@ -1911,12 +1721,6 @@ impl VrmRigState {
         pose: &NormalizedPose,
         dt_sec: f32,
     ) -> &[Mat4] {
-        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
-            dt_sec.min(0.05)
-        } else {
-            0.0
-        };
-
         self.ensure_scratch_buffers(model);
         model.calibration.apply_normalized_pose(
             &model.nodes,
@@ -1928,16 +1732,16 @@ impl VrmRigState {
         );
 
         // SpringBone Verlet Step
-        if !model.spring_joints.is_empty() {
-            self.step_spring_bones(model, dt);
-            let root_mat = Mat4::from_quat(model.calibration.root_facing_rot);
-            evaluate_world_matrices(
+        if !model.spring_system.is_empty() {
+            self.spring_runtime.step(
+                &model.spring_system,
                 &model.nodes,
                 &model.topo_order,
-                root_mat,
+                model.calibration.root_facing_rot,
                 &self.scratch_local_trans,
-                &self.scratch_local_rots,
+                &mut self.scratch_local_rots,
                 &mut self.scratch_world,
+                dt_sec,
             );
         }
 
@@ -1969,10 +1773,8 @@ impl VrmRigState {
 
         // Build compact skin + node matrices for GPU Linear Blend Skinning
         self.scratch_skin_matrices.clear();
-        if self.scratch_skin_matrices.capacity() < model.gpu_mesh.total_matrix_count {
-            self.scratch_skin_matrices
-                .reserve(model.gpu_mesh.total_matrix_count - self.scratch_skin_matrices.capacity());
-        }
+        self.scratch_skin_matrices
+            .reserve(model.gpu_mesh.total_matrix_count);
         for skin in &model.skins {
             for (&joint_node, &inv_bind) in
                 skin.joints.iter().zip(skin.inverse_bind_matrices.iter())
@@ -2098,68 +1900,6 @@ impl VrmRigState {
             || model.calibration.bone_nodes[HumanoidBone::RightEye.index()].is_some();
         let norm_pose = avatar_pose_to_normalized_pose(pose, has_eye_bones);
         self.evaluate_normalized(model, &norm_pose, dt_sec, viewport_aspect)
-    }
-
-    fn step_spring_bones(&mut self, model: &VrmModel, dt: f32) {
-        if self.current_tail.len() != model.spring_joints.len() {
-            self.current_tail = vec![Vec3::ZERO; model.spring_joints.len()];
-            self.prev_tail = vec![Vec3::ZERO; model.spring_joints.len()];
-            self.initialized = false;
-        }
-
-        let world = &self.scratch_world;
-        let local_rots = &mut self.scratch_local_rots;
-
-        if !self.initialized {
-            for (i, spec) in model.spring_joints.iter().enumerate() {
-                let m = world[spec.node_index];
-                let head = m.w_axis.truncate();
-                let tail = head + m.transform_vector3(spec.bone_axis * spec.bone_length);
-                self.current_tail[i] = tail;
-                self.prev_tail[i] = tail;
-            }
-            self.initialized = true;
-            return;
-        }
-
-        if dt <= 0.0 {
-            return;
-        }
-
-        for (i, spec) in model.spring_joints.iter().enumerate() {
-            let idx = spec.node_index;
-            let parent_rot = match model.nodes[idx].parent {
-                Some(p) => world[p].to_scale_rotation_translation().1,
-                None => model.calibration.root_facing_rot,
-            };
-            let head = world[idx].w_axis.truncate();
-            let rest_rot = parent_rot * local_rots[idx];
-            let rest_dir = (rest_rot * spec.bone_axis).normalize_or_zero();
-
-            let cur = self.current_tail[i];
-            let prev = self.prev_tail[i];
-            let inertia = (cur - prev) * (1.0 - spec.drag);
-            let stiffness = rest_dir * (spec.stiffness * dt);
-            let gravity = spec.gravity_dir * (spec.gravity_power * dt);
-
-            let mut next_tail = cur + inertia + stiffness + gravity;
-            let dir = next_tail - head;
-            let dir_norm = if dir.length_squared() > 1e-8 {
-                dir.normalize()
-            } else {
-                rest_dir
-            };
-            next_tail = head + dir_norm * spec.bone_length;
-
-            self.prev_tail[i] = cur;
-            self.current_tail[i] = next_tail;
-
-            if rest_dir.length_squared() > 1e-8 && dir_norm.length_squared() > 1e-8 {
-                let delta_world = Quat::from_rotation_arc(rest_dir, dir_norm);
-                let new_world_rot = (delta_world * rest_rot).normalize();
-                local_rots[idx] = (parent_rot.inverse() * new_world_rot).normalize();
-            }
-        }
     }
 }
 

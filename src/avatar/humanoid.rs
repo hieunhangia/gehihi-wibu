@@ -769,7 +769,7 @@ fn sanitize_quat(q: Quat) -> Quat {
     }
 }
 
-fn safe_rotation_arc(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
+pub(crate) fn safe_rotation_arc(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
     if from.length_squared() < 1e-8 || to.length_squared() < 1e-8 {
         return Quat::IDENTITY;
     }
