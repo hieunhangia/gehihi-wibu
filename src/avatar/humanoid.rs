@@ -568,6 +568,116 @@ impl NormalizedPose {
     pub fn expression(&self, key: ExpressionKey) -> f32 {
         self.expressions[key.index()]
     }
+
+    pub fn blend_override(&mut self, other: &NormalizedPose, weight: f32, mask: BoneMask) {
+        let w = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if w <= 1e-6 {
+            return;
+        }
+        for bone in HumanoidBone::ALL {
+            if mask.contains(bone) && other.bone_mask.contains(bone) {
+                let bi = bone.index();
+                let target = sanitize_quat(other.bone_rotations[bi]);
+                let base = if self.bone_mask.contains(bone) {
+                    sanitize_quat(self.bone_rotations[bi])
+                } else {
+                    Quat::IDENTITY
+                };
+                self.bone_rotations[bi] = sanitize_quat(base.slerp(target, w));
+                self.bone_mask = self.bone_mask.with(bone);
+            }
+        }
+        if mask.contains(HumanoidBone::Hips) && other.hips_translation.is_finite() {
+            let base_hips = if self.hips_translation.is_finite() {
+                self.hips_translation
+            } else {
+                Vec3::ZERO
+            };
+            self.hips_translation = base_hips.lerp(other.hips_translation, w);
+        }
+    }
+
+    pub fn blend_additive(&mut self, delta: &NormalizedPose, weight: f32, mask: BoneMask) {
+        let w = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if w <= 1e-6 {
+            return;
+        }
+        for bone in HumanoidBone::ALL {
+            if mask.contains(bone) && delta.bone_mask.contains(bone) {
+                let bi = bone.index();
+                let scaled = Quat::IDENTITY.slerp(sanitize_quat(delta.bone_rotations[bi]), w);
+                let base = if self.bone_mask.contains(bone) {
+                    sanitize_quat(self.bone_rotations[bi])
+                } else {
+                    Quat::IDENTITY
+                };
+                self.bone_rotations[bi] = sanitize_quat(scaled * base);
+                self.bone_mask = self.bone_mask.with(bone);
+            }
+        }
+        if mask.contains(HumanoidBone::Hips) && delta.hips_translation.is_finite() {
+            if !self.hips_translation.is_finite() {
+                self.hips_translation = Vec3::ZERO;
+            }
+            self.hips_translation += delta.hips_translation * w;
+        }
+    }
+
+    pub fn blend_expressions_override(&mut self, other: &NormalizedPose, weight: f32) {
+        let w = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if w <= 1e-6 {
+            return;
+        }
+        for i in 0..ExpressionKey::COUNT {
+            let a = if self.expressions[i].is_finite() {
+                self.expressions[i].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let b = if other.expressions[i].is_finite() {
+                other.expressions[i].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            self.expressions[i] = (a + (b - a) * w).clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn blend_expressions_max(&mut self, other: &NormalizedPose, weight: f32) {
+        let w = if weight.is_finite() {
+            weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if w <= 1e-6 {
+            return;
+        }
+        for i in 0..ExpressionKey::COUNT {
+            let a = if self.expressions[i].is_finite() {
+                self.expressions[i].clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let b = if other.expressions[i].is_finite() {
+                other.expressions[i].clamp(0.0, 1.0)
+            } else {
+                0.0
+            } * w;
+            self.expressions[i] = a.max(b).clamp(0.0, 1.0);
+        }
+    }
 }
 
 /// One-time T-pose calibration computed at model load time.
@@ -1049,5 +1159,58 @@ mod tests {
         assert_eq!(pose.expression(ExpressionKey::Sad), 1.0);
         pose.set_expression(ExpressionKey::Angry, -0.5);
         assert_eq!(pose.expression(ExpressionKey::Angry), 0.0);
+    }
+
+    #[test]
+    fn blend_override_and_additive_respect_mask_and_non_finite_weights() {
+        let mut base = NormalizedPose::default();
+        base.set_bone(HumanoidBone::Head, Quat::from_rotation_y(0.4));
+        base.set_bone(HumanoidBone::Spine, Quat::from_rotation_x(0.2));
+        base.hips_translation = Vec3::new(0.0, 0.1, 0.0);
+        base.set_expression(ExpressionKey::Happy, 0.8);
+
+        let mut other = NormalizedPose::default();
+        other.set_bone(HumanoidBone::Head, Quat::from_rotation_y(-0.4));
+        other.set_bone(HumanoidBone::Spine, Quat::from_rotation_x(-0.6));
+        other.hips_translation = Vec3::new(0.2, -0.1, 0.0);
+        other.set_expression(ExpressionKey::Happy, 0.2);
+        other.set_expression(ExpressionKey::Surprised, 0.9);
+
+        // Non-finite weight is a no-op
+        let mut unchanged = base;
+        unchanged.blend_override(&other, f32::NAN, BoneMask::ALL);
+        assert!(unchanged.bone_rotations[HumanoidBone::Head.index()]
+            .abs_diff_eq(base.bone_rotations[HumanoidBone::Head.index()], 1e-6));
+        assert_eq!(unchanged.hips_translation, base.hips_translation);
+
+        // Override only Head (not Spine or Hips)
+        let mut overridden = base;
+        overridden.blend_override(&other, 0.5, BoneMask::from_bone(HumanoidBone::Head));
+        let expected_head = Quat::from_rotation_y(0.4).slerp(Quat::from_rotation_y(-0.4), 0.5);
+        assert!(overridden.bone_rotations[HumanoidBone::Head.index()].abs_diff_eq(expected_head, 1e-5));
+        assert!(overridden.bone_rotations[HumanoidBone::Spine.index()]
+            .abs_diff_eq(Quat::from_rotation_x(0.2), 1e-6));
+        assert_eq!(overridden.hips_translation, base.hips_translation);
+
+        // Additive on Spine + Hips
+        let mut delta = NormalizedPose::default();
+        delta.set_bone(HumanoidBone::Spine, Quat::from_rotation_x(0.4));
+        delta.hips_translation = Vec3::new(0.1, 0.0, 0.0);
+        let mut added = base;
+        added.blend_additive(&delta, 0.5, BoneMask::TORSO.union(BoneMask::LOWER_BODY));
+        let expected_spine = Quat::from_rotation_x(0.2) * Quat::from_rotation_x(0.2);
+        assert!(added.bone_rotations[HumanoidBone::Spine.index()].abs_diff_eq(expected_spine, 1e-5));
+        assert!((added.hips_translation - Vec3::new(0.05, 0.1, 0.0)).length() < 1e-5);
+
+        // Expression blends
+        let mut expr_ov = base;
+        expr_ov.blend_expressions_override(&other, 0.5);
+        assert!((expr_ov.expression(ExpressionKey::Happy) - 0.5).abs() < 1e-5);
+        assert!((expr_ov.expression(ExpressionKey::Surprised) - 0.45).abs() < 1e-5);
+
+        let mut expr_max = base;
+        expr_max.blend_expressions_max(&other, 0.5);
+        assert!((expr_max.expression(ExpressionKey::Happy) - 0.8).abs() < 1e-5);
+        assert!((expr_max.expression(ExpressionKey::Surprised) - 0.45).abs() < 1e-5);
     }
 }

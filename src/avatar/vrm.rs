@@ -10,6 +10,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use serde_json::Value;
 
+use crate::avatar::pose_engine::VrmPoseEngine;
 use crate::avatar::spring::{SpringBoneRuntime, SpringBoneSystem, parse_spring_system};
 use crate::avatar::state::AvatarPose;
 
@@ -955,119 +956,6 @@ pub(crate) fn root_facing_rotation(version: VrmVersion) -> Quat {
     }
 }
 
-#[inline]
-fn finite_or(v: f32, default: f32) -> f32 {
-    if v.is_finite() { v } else { default }
-}
-
-pub fn avatar_pose_to_normalized_pose(pose: &AvatarPose, has_eye_bones: bool) -> NormalizedPose {
-    let mut out = NormalizedPose::default();
-
-    let breath = finite_or(pose.breath, 0.0);
-    let body_sway = finite_or(pose.body_sway, 0.0);
-    let head_yaw = finite_or(pose.head_yaw, 0.0);
-    let head_pitch = finite_or(pose.head_pitch, 0.0);
-    let head_roll = finite_or(pose.head_roll, 0.0);
-    let eye_x = finite_or(pose.eye_x, 0.0);
-    let eye_y = finite_or(pose.eye_y, 0.0);
-    let shrug = finite_or(pose.gesture_shrug, 0.0).clamp(0.0, 1.0);
-    let wave = finite_or(pose.gesture_wave, 0.0).clamp(0.0, 1.0);
-    let phase = finite_or(pose.gesture_wave_phase, 0.0);
-
-    out.hips_translation = Vec3::new(0.0, breath * 0.006, 0.0);
-    out.set_bone(HumanoidBone::Hips, Quat::from_rotation_z(-body_sway * 0.015));
-
-    out.set_bone(
-        HumanoidBone::Spine,
-        Quat::from_rotation_y(body_sway * 0.025)
-            * Quat::from_rotation_x(-(breath - 0.5) * 0.025)
-            * Quat::from_rotation_z(-body_sway * 0.018),
-    );
-
-    let half_breath = Quat::from_rotation_x(-(breath - 0.5) * 0.015);
-    out.set_bone(HumanoidBone::Chest, half_breath);
-    out.set_bone(HumanoidBone::UpperChest, half_breath);
-
-    out.set_bone(
-        HumanoidBone::Neck,
-        Quat::from_rotation_y(head_yaw * 0.35)
-            * Quat::from_rotation_x(-head_pitch * 0.35)
-            * Quat::from_rotation_z(-head_roll * 0.35),
-    );
-    out.set_bone(
-        HumanoidBone::Head,
-        Quat::from_rotation_y(head_yaw * 0.65)
-            * Quat::from_rotation_x(-head_pitch * 0.65)
-            * Quat::from_rotation_z(-head_roll * 0.65),
-    );
-
-    let eye_rot = Quat::from_rotation_y(eye_x * 0.24) * Quat::from_rotation_x(-eye_y * 0.16);
-    out.set_bone(HumanoidBone::LeftEye, eye_rot);
-    out.set_bone(HumanoidBone::RightEye, eye_rot);
-
-    let lift = shrug * 0.16 + (breath - 0.5) * 0.015;
-    out.set_bone(HumanoidBone::LeftShoulder, Quat::from_rotation_z(lift));
-    out.set_bone(HumanoidBone::RightShoulder, Quat::from_rotation_z(-lift));
-
-    // Canonical T-pose: Left arm points +X, Right arm points -X.
-    let l_upper_z = -1.32 + shrug * 0.16 + body_sway * 0.02;
-    out.set_bone(HumanoidBone::LeftUpperArm, Quat::from_rotation_z(l_upper_z));
-
-    let idle_l_lower = Quat::from_rotation_y(-0.22);
-    let shrug_l_lower = Quat::from_rotation_y(-1.05) * Quat::from_rotation_z(0.15);
-    out.set_bone(
-        HumanoidBone::LeftLowerArm,
-        idle_l_lower.slerp(shrug_l_lower, shrug),
-    );
-
-    let r_upper_z = 1.32 - shrug * 0.16 + body_sway * 0.02;
-    let idle_r_upper = Quat::from_rotation_z(r_upper_z);
-    let wave_r_upper = Quat::from_rotation_y(0.42) * Quat::from_rotation_z(-0.48);
-    out.set_bone(
-        HumanoidBone::RightUpperArm,
-        idle_r_upper.slerp(wave_r_upper, wave),
-    );
-
-    let wave_osc = phase.sin() * 0.32 * wave;
-    let idle_r_lower = Quat::from_rotation_y(0.22);
-    let shrug_r_lower = Quat::from_rotation_y(1.05) * Quat::from_rotation_z(-0.15);
-    let base_r_lower = idle_r_lower.slerp(shrug_r_lower, shrug);
-    let wave_r_lower = Quat::from_rotation_z(-1.15 + wave_osc) * Quat::from_rotation_y(0.18);
-    out.set_bone(
-        HumanoidBone::RightLowerArm,
-        base_r_lower.slerp(wave_r_lower, wave),
-    );
-
-    if wave > 0.001 {
-        out.set_bone(HumanoidBone::RightHand, Quat::from_rotation_z(wave_osc * 0.45));
-    }
-
-    let w = &pose.emotion_weights;
-    out.set_expression(
-        ExpressionKey::Happy,
-        w.happy + w.excited * 0.9 + w.playful * 0.65,
-    );
-    out.set_expression(ExpressionKey::Surprised, w.surprised + w.excited * 0.25);
-    out.set_expression(ExpressionKey::Sad, w.sad + w.concerned * 0.65);
-    out.set_expression(ExpressionKey::Relaxed, w.playful * 0.45 + w.neutral * 0.15);
-    out.set_expression(ExpressionKey::Angry, w.focused * 0.25 + w.confused * 0.20);
-    out.set_expression(ExpressionKey::Blink, pose.blink);
-    out.set_expression(ExpressionKey::Aa, pose.vowels.aa);
-    out.set_expression(ExpressionKey::Ih, pose.vowels.ih);
-    out.set_expression(ExpressionKey::Ou, pose.vowels.ou);
-    out.set_expression(ExpressionKey::Ee, pose.vowels.ee);
-    out.set_expression(ExpressionKey::Oh, pose.vowels.oh);
-
-    if !has_eye_bones {
-        out.set_expression(ExpressionKey::LookRight, eye_x.max(0.0));
-        out.set_expression(ExpressionKey::LookLeft, (-eye_x).max(0.0));
-        out.set_expression(ExpressionKey::LookUp, eye_y.max(0.0));
-        out.set_expression(ExpressionKey::LookDown, (-eye_y).max(0.0));
-    }
-
-    out
-}
-
 fn estimate_plausible_humanoid_bounds(
     humanoid: &HashMap<HumanoidBone, usize>,
     world: &[Mat4],
@@ -1186,9 +1074,7 @@ fn compute_framing(
     primitives: &[VrmPrimitive],
 ) -> VrmCameraFraming {
     let fov_y_rad = 32.0_f32.to_radians();
-    let has_eye_bones = calibration.bone_nodes[HumanoidBone::LeftEye.index()].is_some()
-        || calibration.bone_nodes[HumanoidBone::RightEye.index()].is_some();
-    let default_pose = avatar_pose_to_normalized_pose(&AvatarPose::default(), has_eye_bones);
+    let default_pose = VrmPoseEngine::build_default_standing_pose();
     let mut local_trans = vec![Vec3::ZERO; nodes.len()];
     let mut local_rots = vec![Quat::IDENTITY; nodes.len()];
     let mut world = vec![Mat4::IDENTITY; nodes.len()];
@@ -1620,6 +1506,7 @@ pub fn map_pose_to_expressions(
 
 #[derive(Debug)]
 pub struct VrmRigState {
+    pose_engine: VrmPoseEngine,
     spring_runtime: SpringBoneRuntime,
     last_morph_weights: Vec<Vec<f32>>,
     cached_morph_patches: Arc<Vec<VrmMorphPatch>>,
@@ -1645,6 +1532,7 @@ impl VrmRigState {
             .collect();
         let scratch_morph_weights = last_morph_weights.clone();
         let mut state = Self {
+            pose_engine: VrmPoseEngine::new(),
             spring_runtime: SpringBoneRuntime::new(&model.spring_system),
             last_morph_weights,
             cached_morph_patches: Arc::new(Vec::new()),
@@ -1755,9 +1643,7 @@ impl VrmRigState {
         pose: &AvatarPose,
         dt_sec: f32,
     ) -> Vec<Mat4> {
-        let has_eye_bones = model.calibration.bone_nodes[HumanoidBone::LeftEye.index()].is_some()
-            || model.calibration.bone_nodes[HumanoidBone::RightEye.index()].is_some();
-        let norm_pose = avatar_pose_to_normalized_pose(pose, has_eye_bones);
+        let norm_pose = self.pose_engine.evaluate(pose, &model.calibration, 0.0);
         self.evaluate_normalized_worlds(model, &norm_pose, dt_sec)
             .to_vec()
     }
@@ -1896,9 +1782,7 @@ impl VrmRigState {
         dt_sec: f32,
         viewport_aspect: f32,
     ) -> Arc<VrmFrameSnapshot> {
-        let has_eye_bones = model.calibration.bone_nodes[HumanoidBone::LeftEye.index()].is_some()
-            || model.calibration.bone_nodes[HumanoidBone::RightEye.index()].is_some();
-        let norm_pose = avatar_pose_to_normalized_pose(pose, has_eye_bones);
+        let norm_pose = self.pose_engine.evaluate(pose, &model.calibration, dt_sec);
         self.evaluate_normalized(model, &norm_pose, dt_sec, viewport_aspect)
     }
 }
