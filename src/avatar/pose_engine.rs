@@ -1,14 +1,16 @@
 use std::sync::Arc;
 
-use glam::Quat;
+use glam::{Quat, Vec3};
 
 use crate::avatar::humanoid::{BoneMask, ExpressionKey, HumanoidBone, NormalizedPose, RigCalibration};
 use crate::avatar::state::{AvatarGesture, AvatarPose};
 use crate::avatar::vrma::{REQUIRED_IDLE_CLIP, VrmaClip, VrmaLibrary};
 
-const BASE_LOOP_CROSSFADE_SEC: f32 = 0.30;
-const ACTION_FADE_IN_SEC: f32 = 0.18;
-const ACTION_FADE_OUT_SEC: f32 = 0.22;
+const BASE_LOOP_INERTIAL_HALFLIFE_SEC: f32 = 0.11;
+const ACTION_INERTIAL_HALFLIFE_SEC: f32 = 0.085;
+const MAX_INERTIAL_ANG_VEL: f32 = 10.0;
+const MAX_INERTIAL_HIPS_VEL: f32 = 2.0;
+const MAX_INERTIAL_EXPR_VEL: f32 = 6.0;
 const MAX_ARM_CLEARANCE_DEG: f32 = 30.0;
 
 #[derive(Debug, Clone)]
@@ -16,18 +18,6 @@ struct LoopVrmaSlot {
     key: &'static str,
     clip: Arc<VrmaClip>,
     elapsed: f32,
-    weight: f32,
-}
-
-impl LoopVrmaSlot {
-    fn new(key: &'static str, clip: Arc<VrmaClip>, initial_weight: f32) -> Self {
-        Self {
-            key,
-            clip,
-            elapsed: 0.0,
-            weight: initial_weight.clamp(0.0, 1.0),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -35,79 +25,225 @@ struct ActionVrmaSlot {
     clip: Arc<VrmaClip>,
     elapsed: f32,
     looping: bool,
-    weight: f32,
-    fade_in_sec: f32,
-    fade_out_sec: f32,
-    fading_out: bool,
     is_explicit: bool,
 }
 
-impl ActionVrmaSlot {
-    fn new(
-        clip: Arc<VrmaClip>,
-        looping: bool,
-        fade_in_sec: f32,
-        fade_out_sec: f32,
-        is_explicit: bool,
-    ) -> Self {
-        let initial_weight = if fade_in_sec <= 1e-4 { 1.0 } else { 0.0 };
+#[derive(Debug, Clone)]
+struct InertialState {
+    active: bool,
+    omega: f32,
+    bone_offset: [Vec3; HumanoidBone::COUNT],
+    bone_vel: [Vec3; HumanoidBone::COUNT],
+    hips_offset: Vec3,
+    hips_vel: Vec3,
+    expr_offset: [f32; ExpressionKey::COUNT],
+    expr_vel: [f32; ExpressionKey::COUNT],
+    prev_visual: NormalizedPose,
+    prev_visual_ang_vel: [Vec3; HumanoidBone::COUNT],
+    prev_visual_hips_vel: Vec3,
+    prev_visual_expr_vel: [f32; ExpressionKey::COUNT],
+    has_prev_visual: bool,
+}
+
+impl Default for InertialState {
+    fn default() -> Self {
         Self {
-            clip,
-            elapsed: 0.0,
-            looping,
-            weight: initial_weight,
-            fade_in_sec,
-            fade_out_sec,
-            fading_out: false,
-            is_explicit,
+            active: false,
+            omega: (2.0 * std::f32::consts::LN_2) / BASE_LOOP_INERTIAL_HALFLIFE_SEC,
+            bone_offset: [Vec3::ZERO; HumanoidBone::COUNT],
+            bone_vel: [Vec3::ZERO; HumanoidBone::COUNT],
+            hips_offset: Vec3::ZERO,
+            hips_vel: Vec3::ZERO,
+            expr_offset: [0.0; ExpressionKey::COUNT],
+            expr_vel: [0.0; ExpressionKey::COUNT],
+            prev_visual: NormalizedPose::default(),
+            prev_visual_ang_vel: [Vec3::ZERO; HumanoidBone::COUNT],
+            prev_visual_hips_vel: Vec3::ZERO,
+            prev_visual_expr_vel: [0.0; ExpressionKey::COUNT],
+            has_prev_visual: false,
         }
     }
+}
 
-    fn step(&mut self, dt: f32) -> bool {
-        if dt > 0.0 {
-            self.elapsed += dt;
-            if self.fading_out {
-                let rate = 1.0 / self.fade_out_sec.max(0.001);
-                self.weight = (self.weight - dt * rate).max(0.0);
-            } else if !self.looping && self.clip.duration_sec > 0.0 {
-                let fade_in = if self.fade_in_sec > 1e-4 {
-                    (self.elapsed / self.fade_in_sec).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let remaining = (self.clip.duration_sec - self.elapsed).max(0.0);
-                let fade_out = if self.fade_out_sec > 1e-4 {
-                    (remaining / self.fade_out_sec).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                self.weight = fade_in.min(fade_out);
-            } else if self.fade_in_sec > 1e-4 {
-                self.weight = (self.weight + dt / self.fade_in_sec).clamp(0.0, 1.0);
+impl InertialState {
+    fn reset(&mut self) {
+        self.active = false;
+        self.bone_offset.fill(Vec3::ZERO);
+        self.bone_vel.fill(Vec3::ZERO);
+        self.hips_offset = Vec3::ZERO;
+        self.hips_vel = Vec3::ZERO;
+        self.expr_offset.fill(0.0);
+        self.expr_vel.fill(0.0);
+        self.prev_visual = NormalizedPose::default();
+        self.prev_visual_ang_vel.fill(Vec3::ZERO);
+        self.prev_visual_hips_vel = Vec3::ZERO;
+        self.prev_visual_expr_vel.fill(0.0);
+        self.has_prev_visual = false;
+    }
+
+    fn trigger(&mut self, target: &NormalizedPose, halflife_sec: f32) {
+        if !self.has_prev_visual {
+            return;
+        }
+        self.omega = (2.0 * std::f32::consts::LN_2) / halflife_sec.max(0.02);
+
+        for bone in HumanoidBone::ALL {
+            let bi = bone.index();
+            let q_prev = if self.prev_visual.bone_mask.contains(bone) {
+                sanitize_quat(self.prev_visual.bone_rotations[bi])
             } else {
-                self.weight = 1.0;
+                Quat::IDENTITY
+            };
+            let q_targ = if target.bone_mask.contains(bone) {
+                sanitize_quat(target.bone_rotations[bi])
+            } else {
+                Quat::IDENTITY
+            };
+            let mut dq = sanitize_quat(q_prev * q_targ.inverse());
+            if dq.w < 0.0 {
+                dq = -dq;
+            }
+            self.bone_offset[bi] = sanitize_vec3(dq.to_scaled_axis());
+            self.bone_vel[bi] = clamp_vec3_len(self.prev_visual_ang_vel[bi], MAX_INERTIAL_ANG_VEL);
+        }
+
+        self.hips_offset = sanitize_vec3(self.prev_visual.hips_translation - target.hips_translation);
+        self.hips_vel = clamp_vec3_len(self.prev_visual_hips_vel, MAX_INERTIAL_HIPS_VEL);
+
+        for k in 0..ExpressionKey::COUNT {
+            self.expr_offset[k] = finite_or(self.prev_visual.expressions[k] - target.expressions[k], 0.0);
+            self.expr_vel[k] = finite_or(self.prev_visual_expr_vel[k], 0.0)
+                .clamp(-MAX_INERTIAL_EXPR_VEL, MAX_INERTIAL_EXPR_VEL);
+        }
+
+        self.active = true;
+    }
+
+    fn step_and_apply(&mut self, target: &NormalizedPose, dt: f32) -> NormalizedPose {
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        let mut visual = *target;
+
+        if self.active {
+            let omega = self.omega;
+            let exp = (-omega * dt).exp();
+            let mut still_active = false;
+
+            for bone in HumanoidBone::ALL {
+                let bi = bone.index();
+                if dt > 0.0 {
+                    let off = self.bone_offset[bi];
+                    let vel = self.bone_vel[bi];
+                    let j1 = vel + off * omega;
+                    self.bone_offset[bi] = sanitize_vec3((off + j1 * dt) * exp);
+                    self.bone_vel[bi] = sanitize_vec3((vel - j1 * (omega * dt)) * exp);
+                }
+
+                let off = self.bone_offset[bi];
+                let vel = self.bone_vel[bi];
+                if off.length_squared() > 1e-8 || vel.length_squared() > 1e-6 {
+                    still_active = true;
+                    let q_targ = if target.bone_mask.contains(bone) {
+                        sanitize_quat(target.bone_rotations[bi])
+                    } else {
+                        Quat::IDENTITY
+                    };
+                    visual.set_bone(bone, sanitize_quat(Quat::from_scaled_axis(off) * q_targ));
+                } else {
+                    self.bone_offset[bi] = Vec3::ZERO;
+                    self.bone_vel[bi] = Vec3::ZERO;
+                }
+            }
+
+            if dt > 0.0 {
+                let j1 = self.hips_vel + self.hips_offset * omega;
+                self.hips_offset = sanitize_vec3((self.hips_offset + j1 * dt) * exp);
+                self.hips_vel = sanitize_vec3((self.hips_vel - j1 * (omega * dt)) * exp);
+            }
+            if self.hips_offset.length_squared() > 1e-8 || self.hips_vel.length_squared() > 1e-6 {
+                still_active = true;
+                visual.hips_translation = sanitize_vec3(target.hips_translation + self.hips_offset);
+            } else {
+                self.hips_offset = Vec3::ZERO;
+                self.hips_vel = Vec3::ZERO;
+            }
+
+            for k in 0..ExpressionKey::COUNT {
+                if dt > 0.0 {
+                    let j1 = self.expr_vel[k] + self.expr_offset[k] * omega;
+                    self.expr_offset[k] = finite_or((self.expr_offset[k] + j1 * dt) * exp, 0.0);
+                    self.expr_vel[k] =
+                        finite_or((self.expr_vel[k] - j1 * (omega * dt)) * exp, 0.0);
+                }
+                if self.expr_offset[k].abs() > 1e-4 || self.expr_vel[k].abs() > 1e-3 {
+                    still_active = true;
+                    visual.expressions[k] =
+                        finite_or(target.expressions[k] + self.expr_offset[k], 0.0).clamp(0.0, 1.0);
+                } else {
+                    self.expr_offset[k] = 0.0;
+                    self.expr_vel[k] = 0.0;
+                }
+            }
+
+            self.active = still_active;
+        }
+
+        if self.has_prev_visual && dt >= 1e-4 {
+            let inv_dt = 1.0 / dt;
+            for bone in HumanoidBone::ALL {
+                let bi = bone.index();
+                let q_prev = if self.prev_visual.bone_mask.contains(bone) {
+                    sanitize_quat(self.prev_visual.bone_rotations[bi])
+                } else {
+                    Quat::IDENTITY
+                };
+                let q_cur = if visual.bone_mask.contains(bone) {
+                    sanitize_quat(visual.bone_rotations[bi])
+                } else {
+                    Quat::IDENTITY
+                };
+                let mut dq = sanitize_quat(q_cur * q_prev.inverse());
+                if dq.w < 0.0 {
+                    dq = -dq;
+                }
+                self.prev_visual_ang_vel[bi] = clamp_vec3_len(
+                    sanitize_vec3(dq.to_scaled_axis()) * inv_dt,
+                    MAX_INERTIAL_ANG_VEL,
+                );
+            }
+
+            self.prev_visual_hips_vel = clamp_vec3_len(
+                sanitize_vec3(visual.hips_translation - self.prev_visual.hips_translation) * inv_dt,
+                MAX_INERTIAL_HIPS_VEL,
+            );
+
+            for k in 0..ExpressionKey::COUNT {
+                self.prev_visual_expr_vel[k] = finite_or(
+                    (visual.expressions[k] - self.prev_visual.expressions[k]) * inv_dt,
+                    0.0,
+                )
+                .clamp(-MAX_INERTIAL_EXPR_VEL, MAX_INERTIAL_EXPR_VEL);
             }
         }
 
-        let finished_fade = self.fading_out && self.weight <= 0.0;
-        let finished_oneshot = !self.looping && self.elapsed >= self.clip.duration_sec;
-        !(finished_fade || finished_oneshot)
+        self.prev_visual = visual;
+        self.has_prev_visual = true;
+        visual
     }
 }
 
 /// Pure 2-layer VRMA-driven pose engine:
 /// - Layer 1: 100% VRMA body loops (`idle`/`listening`/`thinking`/`speaking`) + action `.vrma` clips
-///   + optional `GEHIHI_VRM_ARM_CLEARANCE` outward upper-arm offset.
+///   + optional `GEHIHI_VRM_ARM_CLEARANCE` outward upper-arm offset, with critically-damped inertialization.
 /// - Layer 2: Real-time additive gaze, head/neck follow, jaw, blink, 5-vowel lip-sync, and facial emotions.
 #[derive(Debug, Clone)]
 pub struct VrmPoseEngine {
     vrma_library: Arc<VrmaLibrary>,
     base_loop: Option<LoopVrmaSlot>,
-    prev_base_loop: Option<LoopVrmaSlot>,
     active_action: Option<ActionVrmaSlot>,
-    prev_action: Option<ActionVrmaSlot>,
     last_triggered_gesture: AvatarGesture,
     arm_clearance_rad: f32,
+    inertial: InertialState,
+    pending_transition_halflife: Option<f32>,
 }
 
 impl Default for VrmPoseEngine {
@@ -135,24 +271,35 @@ impl VrmPoseEngine {
         Self {
             vrma_library: Arc::new(VrmaLibrary::new()),
             base_loop: None,
-            prev_base_loop: None,
             active_action: None,
-            prev_action: None,
             last_triggered_gesture: AvatarGesture::None,
             arm_clearance_rad: clamped_deg.to_radians(),
+            inertial: InertialState::default(),
+            pending_transition_halflife: None,
         }
+    }
+
+    fn queue_transition(&mut self, halflife_sec: f32) {
+        self.pending_transition_halflife = Some(match self.pending_transition_halflife {
+            Some(cur) => cur.min(halflife_sec),
+            None => halflife_sec,
+        });
     }
 
     pub fn set_vrma_library(&mut self, library: Arc<VrmaLibrary>) {
         self.vrma_library = library;
-        self.prev_base_loop = None;
+        self.inertial.reset();
+        self.pending_transition_halflife = None;
+        self.active_action = None;
+        self.last_triggered_gesture = AvatarGesture::None;
         self.base_loop = self
             .vrma_library
             .get(REQUIRED_IDLE_CLIP)
-            .map(|clip| LoopVrmaSlot::new(REQUIRED_IDLE_CLIP, Arc::clone(clip), 1.0));
-        self.active_action = None;
-        self.prev_action = None;
-        self.last_triggered_gesture = AvatarGesture::None;
+            .map(|clip| LoopVrmaSlot {
+                key: REQUIRED_IDLE_CLIP,
+                clip: Arc::clone(clip),
+                elapsed: 0.0,
+            });
     }
 
     pub fn has_required_idle_vrma(&self) -> bool {
@@ -164,13 +311,19 @@ impl VrmPoseEngine {
             tracing::debug!(clip_name = name, "VRMA clip not found in library");
             return false;
         };
-        self.start_action_clip(Arc::clone(clip), looping, true);
+        self.active_action = Some(ActionVrmaSlot {
+            clip: Arc::clone(clip),
+            elapsed: 0.0,
+            looping,
+            is_explicit: true,
+        });
+        self.queue_transition(ACTION_INERTIAL_HALFLIFE_SEC);
         true
     }
 
     pub fn stop_vrma_clip(&mut self) {
-        if let Some(slot) = &mut self.active_action {
-            slot.fading_out = true;
+        if self.active_action.take().is_some() {
+            self.queue_transition(ACTION_INERTIAL_HALFLIFE_SEC);
         }
     }
 
@@ -182,20 +335,6 @@ impl VrmPoseEngine {
 
     pub fn active_base_loop_name(&self) -> Option<&str> {
         self.base_loop.as_ref().map(|slot| slot.key)
-    }
-
-    fn start_action_clip(&mut self, clip: Arc<VrmaClip>, looping: bool, is_explicit: bool) {
-        if let Some(mut old) = self.active_action.take() {
-            old.fading_out = true;
-            self.prev_action = Some(old);
-        }
-        self.active_action = Some(ActionVrmaSlot::new(
-            clip,
-            looping,
-            ACTION_FADE_IN_SEC,
-            ACTION_FADE_OUT_SEC,
-            is_explicit,
-        ));
     }
 
     fn select_base_loop_key(&self, pose: &AvatarPose) -> &'static str {
@@ -210,61 +349,61 @@ impl VrmPoseEngine {
         }
     }
 
-    fn step_base_loops(&mut self, pose: &AvatarPose, dt: f32) {
+    fn step_base_loop(&mut self, pose: &AvatarPose, dt: f32) {
         let target_key = self.select_base_loop_key(pose);
         let needs_switch = self
             .base_loop
             .as_ref()
             .is_none_or(|slot| slot.key != target_key);
 
-        if needs_switch && let Some(clip) = self.vrma_library.get(target_key) {
-            if let Some(old) = self.base_loop.take() {
-                self.prev_base_loop = Some(old);
-                self.base_loop = Some(LoopVrmaSlot::new(target_key, Arc::clone(clip), 0.0));
-            } else {
-                self.base_loop = Some(LoopVrmaSlot::new(target_key, Arc::clone(clip), 1.0));
-            }
-        }
-
-        if dt > 0.0 {
-            if let Some(prev) = &mut self.prev_base_loop {
-                prev.elapsed += dt;
-                prev.weight = (prev.weight - dt / BASE_LOOP_CROSSFADE_SEC).max(0.0);
-                if prev.weight <= 0.0 {
-                    self.prev_base_loop = None;
+        if needs_switch {
+            if let Some(clip) = self.vrma_library.get(target_key) {
+                let had_base = self.base_loop.is_some();
+                self.base_loop = Some(LoopVrmaSlot {
+                    key: target_key,
+                    clip: Arc::clone(clip),
+                    elapsed: 0.0,
+                });
+                if had_base {
+                    self.queue_transition(BASE_LOOP_INERTIAL_HALFLIFE_SEC);
                 }
             }
-            if let Some(base) = &mut self.base_loop {
-                base.elapsed += dt;
-                base.weight = (base.weight + dt / BASE_LOOP_CROSSFADE_SEC).min(1.0);
-            }
+        } else if dt > 0.0
+            && let Some(slot) = &mut self.base_loop
+        {
+            slot.elapsed += dt;
         }
     }
 
-    fn step_action_clips(&mut self, pose: &AvatarPose, dt: f32) {
+    fn step_action_clip(&mut self, pose: &AvatarPose, dt: f32) {
         if pose.gesture != self.last_triggered_gesture {
             self.last_triggered_gesture = pose.gesture;
             let can_auto_trigger = self
                 .active_action
                 .as_ref()
-                .is_none_or(|s| !s.is_explicit || s.fading_out);
+                .is_none_or(|s| !s.is_explicit);
             if can_auto_trigger
                 && pose.gesture != AvatarGesture::None
                 && let Some(clip) = self.vrma_library.get(pose.gesture.as_str())
             {
-                self.start_action_clip(Arc::clone(clip), false, false);
+                self.active_action = Some(ActionVrmaSlot {
+                    clip: Arc::clone(clip),
+                    elapsed: 0.0,
+                    looping: false,
+                    is_explicit: false,
+                });
+                self.queue_transition(ACTION_INERTIAL_HALFLIFE_SEC);
             }
         }
 
-        if let Some(slot) = &mut self.active_action
-            && !slot.step(dt)
-        {
-            self.active_action = None;
-        }
-        if let Some(slot) = &mut self.prev_action
-            && !slot.step(dt)
-        {
-            self.prev_action = None;
+        if let Some(slot) = &mut self.active_action {
+            if dt > 0.0 {
+                slot.elapsed += dt;
+            }
+            if !slot.looping && slot.elapsed >= slot.clip.duration_sec {
+                self.active_action = None;
+                self.queue_transition(ACTION_INERTIAL_HALFLIFE_SEC);
+            }
         }
     }
 
@@ -280,75 +419,36 @@ impl VrmPoseEngine {
             0.0
         };
 
-        self.step_base_loops(pose, dt);
-        self.step_action_clips(pose, dt);
+        self.step_base_loop(pose, dt);
+        self.step_action_clip(pose, dt);
 
         // Layer 1: 100% VRMA Body + VRMA Expressions
-        let mut out = NormalizedPose::default();
-        let mut vrma_expr = NormalizedPose::default();
+        let mut target_layer1 = NormalizedPose::default();
 
-        match (&self.prev_base_loop, &self.base_loop) {
-            (Some(prev), Some(base)) if prev.weight > 0.001 => {
-                let prev_s = prev.clip.sample(prev.elapsed, true, calibration.hips_rest_height);
-                let base_s = base.clip.sample(base.elapsed, true, calibration.hips_rest_height);
-
-                let shared_mask = prev_s.bone_mask.intersect(base_s.bone_mask);
-                let prev_only_mask = BoneMask(prev_s.bone_mask.0 & !base_s.bone_mask.0);
-                let base_only_mask = BoneMask(base_s.bone_mask.0 & !prev_s.bone_mask.0);
-
-                if !shared_mask.is_empty() {
-                    out.blend_override(&prev_s, 1.0, shared_mask);
-                }
-                if !prev_only_mask.is_empty() {
-                    out.blend_override(&prev_s, prev.weight, prev_only_mask);
-                }
-                let denom = (prev.weight + base.weight).max(1e-5);
-                let crossfade_t = (base.weight / denom).clamp(0.0, 1.0);
-                if !shared_mask.is_empty() && crossfade_t > 0.001 {
-                    out.blend_override(&base_s, crossfade_t, shared_mask);
-                }
-                if !base_only_mask.is_empty() && base.weight > 0.001 {
-                    out.blend_override(&base_s, base.weight, base_only_mask);
-                }
-
-                vrma_expr.blend_expressions_max(&prev_s, prev.weight);
-                vrma_expr.blend_expressions_max(&base_s, base.weight);
+        if let Some(base) = &self.base_loop {
+            let base_s = base
+                .clip
+                .sample_looping_smooth(base.elapsed, calibration.hips_rest_height);
+            target_layer1.blend_override(&base_s, 1.0, base_s.bone_mask);
+            if base.clip.hips_translation.is_some() {
+                target_layer1.hips_translation = base_s.hips_translation;
             }
-            (Some(prev), None) if prev.weight > 0.001 => {
-                let prev_s = prev.clip.sample(prev.elapsed, true, calibration.hips_rest_height);
-                out.blend_override(&prev_s, prev.weight, prev_s.bone_mask);
-                vrma_expr.blend_expressions_max(&prev_s, prev.weight);
-            }
-            (_, Some(base)) => {
-                let base_s = base.clip.sample(base.elapsed, true, calibration.hips_rest_height);
-                out.blend_override(&base_s, 1.0, base_s.bone_mask);
-                if base.weight > 0.001 {
-                    vrma_expr.blend_expressions_max(&base_s, base.weight);
-                }
-            }
-            _ => {}
+            target_layer1.blend_expressions_override(&base_s, 1.0);
         }
 
-        if let Some(prev_act) = &self.prev_action
-            && prev_act.weight > 0.001
-        {
-            let sampled = prev_act.clip.sample(
-                prev_act.elapsed,
-                prev_act.looping,
-                calibration.hips_rest_height,
-            );
-            out.blend_override(&sampled, prev_act.weight, sampled.bone_mask);
-            vrma_expr.blend_expressions_max(&sampled, prev_act.weight);
-        }
-
-        if let Some(act) = &self.active_action
-            && act.weight > 0.001
-        {
-            let sampled =
+        if let Some(act) = &self.active_action {
+            let act_s = if act.looping {
                 act.clip
-                    .sample(act.elapsed, act.looping, calibration.hips_rest_height);
-            out.blend_override(&sampled, act.weight, sampled.bone_mask);
-            vrma_expr.blend_expressions_max(&sampled, act.weight);
+                    .sample_looping_smooth(act.elapsed, calibration.hips_rest_height)
+            } else {
+                act.clip
+                    .sample(act.elapsed, false, calibration.hips_rest_height)
+            };
+            target_layer1.blend_override(&act_s, 1.0, act_s.bone_mask);
+            if act.clip.hips_translation.is_some() {
+                target_layer1.hips_translation = act_s.hips_translation;
+            }
+            target_layer1.blend_expressions_max(&act_s, 1.0);
         }
 
         if self.arm_clearance_rad > 1e-4 {
@@ -361,13 +461,20 @@ impl VrmPoseEngine {
                 HumanoidBone::RightUpperArm,
                 Quat::from_rotation_z(-self.arm_clearance_rad),
             );
-            out.blend_additive(
+            target_layer1.blend_additive(
                 &clearance,
                 1.0,
                 BoneMask::from_bone(HumanoidBone::LeftUpperArm)
                     .with(HumanoidBone::RightUpperArm),
             );
         }
+
+        if let Some(halflife) = self.pending_transition_halflife.take() {
+            self.inertial.trigger(&target_layer1, halflife);
+        }
+
+        let mut out = self.inertial.step_and_apply(&target_layer1, dt);
+        let vrma_expr_arr = out.expressions;
 
         // Layer 2: Real-Time Reactive Gaze, Head/Neck Follow, Jaw, Blink, Lip-Sync & Emotions
         let head_yaw = finite_or(pose.head_yaw, 0.0).clamp(-1.5, 1.5);
@@ -457,8 +564,35 @@ impl VrmPoseEngine {
             out.set_expression(ExpressionKey::LookDown, (-eye_y).max(0.0));
         }
 
-        out.blend_expressions_max(&vrma_expr, 1.0);
+        for k in 0..ExpressionKey::COUNT {
+            out.expressions[k] = out.expressions[k].max(vrma_expr_arr[k]).clamp(0.0, 1.0);
+        }
         out
+    }
+}
+
+#[inline]
+fn sanitize_quat(q: Quat) -> Quat {
+    if q.is_finite() && q.length_squared() > 1e-8 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+#[inline]
+fn sanitize_vec3(v: Vec3) -> Vec3 {
+    if v.is_finite() { v } else { Vec3::ZERO }
+}
+
+#[inline]
+fn clamp_vec3_len(v: Vec3, max_len: f32) -> Vec3 {
+    let v = sanitize_vec3(v);
+    let len_sq = v.length_squared();
+    if len_sq > max_len * max_len {
+        v * (max_len / len_sq.sqrt())
+    } else {
+        v
     }
 }
 
@@ -519,6 +653,7 @@ mod tests {
         VrmaClip {
             name: name.to_string(),
             duration_sec,
+            loop_seam_blend_sec: 0.0,
             bone_mask: BoneMask::from_bone(bone),
             bone_tracks: vec![VrmaBoneTrack {
                 bone,
@@ -625,14 +760,14 @@ mod tests {
         assert_eq!(engine.active_base_loop_name(), Some("idle"));
         assert!(p_think.bone_rotations[HumanoidBone::LeftUpperArm.index()].abs_diff_eq(q_idle, 1e-4));
 
-        // Switch to speaking -> smooth 0.30s crossfade
+        // Switch to speaking -> smooth critically-damped inertial transition
         let speaking_pose = AvatarPose {
             is_speaking: true,
             ..Default::default()
         };
         let mut prev_rot = p_think.bone_rotations[HumanoidBone::LeftUpperArm.index()];
         let mut max_step_delta = 0.0f32;
-        for _ in 0..18 {
+        for _ in 0..28 {
             let p = engine.evaluate(&speaking_pose, &cal, 1.0 / 60.0);
             let cur_rot = p.bone_rotations[HumanoidBone::LeftUpperArm.index()];
             max_step_delta = max_step_delta.max(prev_rot.angle_between(cur_rot));
@@ -641,12 +776,30 @@ mod tests {
         assert_eq!(engine.active_base_loop_name(), Some("speaking"));
         assert!(
             max_step_delta < 0.08,
-            "crossfade per-frame angular delta too large: {max_step_delta}"
+            "inertial transition per-frame angular delta too large: {max_step_delta}"
         );
-        // After 0.30s (18 frames at 60fps), should reach speaking pose
         assert!(
             prev_rot.abs_diff_eq(q_speak, 0.02),
-            "expected speaking pose after 0.30s crossfade"
+            "expected speaking pose after inertial transition"
+        );
+
+        // Switch back to idle -> smooth C1 return
+        let idle_pose = AvatarPose::default();
+        let mut max_return_delta = 0.0f32;
+        for _ in 0..28 {
+            let p = engine.evaluate(&idle_pose, &cal, 1.0 / 60.0);
+            let cur_rot = p.bone_rotations[HumanoidBone::LeftUpperArm.index()];
+            max_return_delta = max_return_delta.max(prev_rot.angle_between(cur_rot));
+            prev_rot = cur_rot;
+        }
+        assert_eq!(engine.active_base_loop_name(), Some("idle"));
+        assert!(
+            max_return_delta < 0.08,
+            "return per-frame angular delta too large: {max_return_delta}"
+        );
+        assert!(
+            prev_rot.abs_diff_eq(q_idle, 0.02),
+            "expected idle pose after return transition"
         );
     }
 
@@ -842,5 +995,311 @@ mod tests {
                 assert_eq!(expr, 0.0);
             }
         }
+    }
+
+    #[test]
+    fn non_seamless_idle_vrma_starts_at_full_weight_and_loops_without_snap() {
+        let cal = test_calibration();
+        let mut engine = VrmPoseEngine::new();
+        let mut lib = VrmaLibrary::new();
+
+        let q0 = Quat::from_rotation_z(-1.4);
+        let q1 = Quat::from_rotation_z(-0.5);
+        let idle = make_test_vrma_clip("idle", 1.0, HumanoidBone::LeftUpperArm, q0, q1)
+            .with_auto_loop_seam();
+        assert!(idle.loop_seam_blend_sec > 0.15);
+        lib.insert("idle", Arc::new(idle));
+        engine.set_vrma_library(Arc::new(lib));
+
+        let f0 = engine.evaluate(&AvatarPose::default(), &cal, 0.0);
+        assert!(
+            f0.bone_rotations[HumanoidBone::LeftUpperArm.index()].abs_diff_eq(q0, 1e-4),
+            "non-seamless idle must still start at full q0 on frame 0"
+        );
+
+        let dt = 1.0 / 60.0;
+        let mut prev = f0.bone_rotations[HumanoidBone::LeftUpperArm.index()];
+        let mut max_delta = 0.0f32;
+        for _ in 0..180 {
+            let p = engine.evaluate(&AvatarPose::default(), &cal, dt);
+            let cur = p.bone_rotations[HumanoidBone::LeftUpperArm.index()];
+            max_delta = max_delta.max(prev.angle_between(cur));
+            prev = cur;
+        }
+        assert!(
+            max_delta < 0.08,
+            "non-seamless idle loop produced snap: max_delta={max_delta}"
+        );
+    }
+
+    #[test]
+    fn rapid_multi_interrupt_stress_test_is_c1_continuous_without_snap_or_tpose_dip() {
+        let cal = test_calibration();
+        let mut engine = VrmPoseEngine::new();
+        let mut lib = VrmaLibrary::new();
+
+        let q_idle_l = Quat::from_rotation_z(-1.35);
+        let q_idle_r = Quat::from_rotation_z(1.35);
+        let q_a = Quat::from_rotation_z(0.45);
+        let q_b = Quat::from_rotation_y(0.80) * Quat::from_rotation_z(0.45);
+        let q_c = Quat::from_rotation_z(0.95);
+
+        let mut idle_clip = make_test_vrma_clip(
+            "idle",
+            1.0,
+            HumanoidBone::LeftUpperArm,
+            q_idle_l,
+            q_idle_l,
+        );
+        idle_clip.bone_mask = idle_clip.bone_mask.with(HumanoidBone::RightUpperArm);
+        idle_clip.bone_tracks.push(VrmaBoneTrack {
+            bone: HumanoidBone::RightUpperArm,
+            rotation: QuatTrack {
+                times: vec![0.0, 1.0],
+                values: vec![q_idle_r.into(), q_idle_r.into()],
+                interpolation: VrmaInterpolation::Linear,
+            },
+            parent_rest_world_rot: Quat::IDENTITY,
+            node_rest_world_rot_inv: Quat::IDENTITY,
+        });
+        lib.insert("idle", Arc::new(idle_clip));
+        lib.insert(
+            "action_a",
+            Arc::new(make_test_vrma_clip(
+                "action_a",
+                0.8,
+                HumanoidBone::RightUpperArm,
+                q_a,
+                q_a,
+            )),
+        );
+        lib.insert(
+            "action_b",
+            Arc::new(make_test_vrma_clip(
+                "action_b",
+                0.8,
+                HumanoidBone::RightUpperArm,
+                q_b,
+                q_b,
+            )),
+        );
+        lib.insert(
+            "action_c",
+            Arc::new(make_test_vrma_clip(
+                "action_c",
+                0.35,
+                HumanoidBone::RightUpperArm,
+                q_c,
+                q_c,
+            )),
+        );
+        engine.set_vrma_library(Arc::new(lib));
+
+        let dt = 1.0 / 60.0;
+        let pose = AvatarPose::default();
+        let mut prev = engine.evaluate(&pose, &cal, dt);
+        let mut max_delta_all_bones = 0.0f32;
+
+        let mut step_and_check = |eng: &mut VrmPoseEngine, frames: usize, check_no_tpose: bool| {
+            for _ in 0..frames {
+                let cur = eng.evaluate(&pose, &cal, dt);
+                for bone in HumanoidBone::ALL {
+                    let bi = bone.index();
+                    let d = prev.bone_rotations[bi].angle_between(cur.bone_rotations[bi]);
+                    assert!(d.is_finite());
+                    max_delta_all_bones = max_delta_all_bones.max(d);
+                }
+                // LeftUpperArm must remain steady in idle without dipping toward T-pose
+                assert!(
+                    cur.bone_rotations[HumanoidBone::LeftUpperArm.index()]
+                        .abs_diff_eq(q_idle_l, 1e-4)
+                );
+                if check_no_tpose {
+                    let r_angle_from_tpose = cur.bone_rotations[HumanoidBone::RightUpperArm.index()]
+                        .angle_between(Quat::IDENTITY);
+                    assert!(
+                        r_angle_from_tpose > 0.25,
+                        "RightUpperArm dipped toward T-pose during interrupt: {r_angle_from_tpose}"
+                    );
+                }
+                prev = cur;
+            }
+        };
+
+        // idle -> action_a (6 frames) -> action_b (5 frames) -> action_c (finish + settle to idle)
+        assert!(engine.play_vrma_clip("action_a", false));
+        step_and_check(&mut engine, 6, true);
+        assert!(engine.play_vrma_clip("action_b", false));
+        step_and_check(&mut engine, 5, true);
+        assert!(engine.play_vrma_clip("action_c", false));
+        step_and_check(&mut engine, 25, false);
+        step_and_check(&mut engine, 40, false);
+
+        assert_eq!(engine.active_vrma_clip_name(), None);
+        assert!(
+            max_delta_all_bones < 0.18,
+            "rapid multi-interrupt produced angular snap: {max_delta_all_bones}"
+        );
+        assert!(
+            prev.bone_rotations[HumanoidBone::RightUpperArm.index()]
+                .abs_diff_eq(q_idle_r, 0.02),
+            "expected RightUpperArm to settle back to idle rest"
+        );
+    }
+
+    #[test]
+    fn mismatched_bone_mask_glides_finger_smoothly_back_to_rest() {
+        let cal = test_calibration();
+        let mut engine = VrmPoseEngine::new();
+        let mut lib = VrmaLibrary::new();
+
+        lib.insert(
+            "idle",
+            Arc::new(make_test_vrma_clip(
+                "idle",
+                1.0,
+                HumanoidBone::Hips,
+                Quat::IDENTITY,
+                Quat::IDENTITY,
+            )),
+        );
+        let q_finger = Quat::from_rotation_z(0.85);
+        lib.insert(
+            "point",
+            Arc::new(make_test_vrma_clip(
+                "point",
+                0.25,
+                HumanoidBone::RightIndexProximal,
+                q_finger,
+                q_finger,
+            )),
+        );
+        engine.set_vrma_library(Arc::new(lib));
+
+        let dt = 1.0 / 60.0;
+        let pose = AvatarPose::default();
+        let _ = engine.evaluate(&pose, &cal, dt);
+        assert!(engine.play_vrma_clip("point", false));
+
+        // Run past 0.25s so action finishes (inertializes toward Quat::IDENTITY)
+        let mut prev_rot = Quat::IDENTITY;
+        for _ in 0..14 {
+            let p = engine.evaluate(&pose, &cal, dt);
+            prev_rot = p.bone_rotations[HumanoidBone::RightIndexProximal.index()];
+        }
+        assert!(prev_rot.angle_between(q_finger) < 0.25);
+
+        // Next frame finishes action -> must NOT snap to IDENTITY in 1 frame
+        let first_return = engine.evaluate(&pose, &cal, dt);
+        assert_eq!(engine.active_vrma_clip_name(), None);
+        let r_first = first_return.bone_rotations[HumanoidBone::RightIndexProximal.index()];
+        assert!(
+            r_first.angle_between(Quat::IDENTITY) > 0.4,
+            "finger snapped back to rest in 1 frame instead of gliding: {r_first:?}"
+        );
+        assert!(prev_rot.angle_between(r_first) < 0.10);
+
+        // Continue stepping -> smoothly settles to Quat::IDENTITY
+        let mut prev = r_first;
+        let mut max_return_delta = 0.0f32;
+        for _ in 0..35 {
+            let p = engine.evaluate(&pose, &cal, dt);
+            let cur = p.bone_rotations[HumanoidBone::RightIndexProximal.index()];
+            max_return_delta = max_return_delta.max(prev.angle_between(cur));
+            prev = cur;
+        }
+        assert!(max_return_delta < 0.12);
+        assert!(prev.abs_diff_eq(Quat::IDENTITY, 0.02));
+    }
+
+    #[test]
+    fn explicit_stop_vrma_clip_glides_smoothly_back_to_idle_and_handles_bad_dt() {
+        let cal = test_calibration();
+        let mut engine = VrmPoseEngine::new();
+        let mut lib = VrmaLibrary::new();
+
+        let q_idle = Quat::from_rotation_z(-1.3);
+        let q_pose = Quat::from_rotation_z(0.5);
+        lib.insert(
+            "idle",
+            Arc::new(make_test_vrma_clip(
+                "idle",
+                1.0,
+                HumanoidBone::RightUpperArm,
+                q_idle,
+                q_idle,
+            )),
+        );
+        let mut cheer = make_test_vrma_clip(
+            "cheer",
+            2.0,
+            HumanoidBone::RightUpperArm,
+            q_pose,
+            q_pose,
+        );
+        cheer.expression_tracks.push(VrmaExpressionTrack {
+            key: ExpressionKey::Happy,
+            weight_track: Vec3Track {
+                times: vec![0.0, 2.0],
+                values: vec![Vec3::new(0.8, 0.0, 0.0), Vec3::new(0.8, 0.0, 0.0)],
+                interpolation: VrmaInterpolation::Linear,
+            },
+        });
+        lib.insert("cheer", Arc::new(cheer));
+        engine.set_vrma_library(Arc::new(lib));
+
+        let dt = 1.0 / 60.0;
+        let pose = AvatarPose::default();
+        let _ = engine.evaluate(&pose, &cal, dt);
+        assert!(engine.play_vrma_clip("cheer", true));
+
+        for _ in 0..25 {
+            let _ = engine.evaluate(&pose, &cal, dt);
+        }
+        let before_stop = engine.evaluate(&pose, &cal, dt);
+        assert!(before_stop.bone_rotations[HumanoidBone::RightUpperArm.index()].abs_diff_eq(q_pose, 0.03));
+        assert!(before_stop.expression(ExpressionKey::Happy) > 0.70);
+
+        // Stop explicit looping action -> must glide smoothly back to idle, not snap
+        engine.stop_vrma_clip();
+        assert_eq!(engine.active_vrma_clip_name(), None);
+
+        let after_stop_1 = engine.evaluate(&pose, &cal, dt);
+        let first_step = before_stop.bone_rotations[HumanoidBone::RightUpperArm.index()]
+            .angle_between(after_stop_1.bone_rotations[HumanoidBone::RightUpperArm.index()]);
+        assert!(
+            first_step < 0.08,
+            "stop_vrma_clip snapped on first frame: {first_step}"
+        );
+        assert!(
+            after_stop_1.expression(ExpressionKey::Happy) > 0.60,
+            "expression should decay smoothly after stop_vrma_clip"
+        );
+
+        // Non-finite and zero dt must keep offsets intact and produce finite output
+        for bad_dt in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let frozen = engine.evaluate(&pose, &cal, bad_dt);
+            for bone in HumanoidBone::ALL {
+                assert!(frozen.bone_rotations[bone.index()].is_finite());
+            }
+            assert!(frozen.hips_translation.is_finite());
+            assert!(frozen.expressions.iter().all(|e| e.is_finite()));
+            assert!(
+                frozen.bone_rotations[HumanoidBone::RightUpperArm.index()]
+                    .abs_diff_eq(after_stop_1.bone_rotations[HumanoidBone::RightUpperArm.index()], 1e-6)
+            );
+        }
+
+        // Advance to settle back to idle
+        let mut prev = after_stop_1.bone_rotations[HumanoidBone::RightUpperArm.index()];
+        let mut max_delta = 0.0f32;
+        for _ in 0..40 {
+            let p = engine.evaluate(&pose, &cal, dt);
+            let cur = p.bone_rotations[HumanoidBone::RightUpperArm.index()];
+            max_delta = max_delta.max(prev.angle_between(cur));
+            prev = cur;
+        }
+        assert!(max_delta < 0.18, "unexpectedly large per-frame delta: {max_delta}");
+        assert!(prev.abs_diff_eq(q_idle, 0.02));
     }
 }

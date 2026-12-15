@@ -2194,6 +2194,7 @@ mod tests {
         VrmaClip {
             name: name.to_string(),
             duration_sec,
+            loop_seam_blend_sec: 0.0,
             bone_mask,
             bone_tracks,
             hips_translation: None,

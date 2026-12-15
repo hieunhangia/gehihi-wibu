@@ -76,10 +76,64 @@ pub struct VrmaExpressionTrack {
 pub struct VrmaClip {
     pub name: String,
     pub duration_sec: f32,
+    pub loop_seam_blend_sec: f32,
     pub bone_mask: BoneMask,
     pub bone_tracks: Vec<VrmaBoneTrack>,
     pub hips_translation: Option<VrmaHipsTranslationTrack>,
     pub expression_tracks: Vec<VrmaExpressionTrack>,
+}
+
+/// Compute an adaptive loop-seam overlap crossfade duration for `clip`.
+///
+/// Returns `0.0` if the clip is too short or already seamless at `t = 0` vs `t = duration`.
+pub fn compute_loop_seam_blend_sec(clip: &VrmaClip) -> f32 {
+    if !clip.duration_sec.is_finite() || clip.duration_sec < 0.15 {
+        return 0.0;
+    }
+
+    let start = clip.sample(0.0, false, 1.0);
+    let end = clip.sample(clip.duration_sec, false, 1.0);
+
+    let mut max_angle_rad = 0.0f32;
+    for bone in HumanoidBone::ALL {
+        if clip.bone_mask.contains(bone) {
+            let bi = bone.index();
+            let angle = start.bone_rotations[bi].angle_between(end.bone_rotations[bi]);
+            if angle.is_finite() {
+                max_angle_rad = max_angle_rad.max(angle);
+            }
+        }
+    }
+
+    let hips_dist = if clip.hips_translation.is_some() {
+        let d = (start.hips_translation - end.hips_translation).length();
+        if d.is_finite() { d } else { 0.0 }
+    } else {
+        0.0
+    };
+
+    let mut max_expr_diff = 0.0f32;
+    for k in 0..ExpressionKey::COUNT {
+        let d = (start.expressions[k] - end.expressions[k]).abs();
+        if d.is_finite() {
+            max_expr_diff = max_expr_diff.max(d);
+        }
+    }
+
+    if max_angle_rad <= 0.04 && hips_dist <= 0.005 && max_expr_diff <= 0.03 {
+        return 0.0;
+    }
+
+    let severity = (max_angle_rad / std::f32::consts::PI)
+        .max(hips_dist / 0.15)
+        .max(max_expr_diff)
+        .clamp(0.0, 1.0);
+    let desired = 0.24 + severity * 0.24;
+    let max_allowed = clip.duration_sec * 0.30;
+    if max_allowed < 0.04 {
+        return 0.0;
+    }
+    desired.min(max_allowed).max(0.0)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -431,11 +485,19 @@ impl VrmaClip {
         Ok(Self {
             name,
             duration_sec: duration_sec.max(0.0),
+            loop_seam_blend_sec: 0.0,
             bone_mask,
             bone_tracks,
             hips_translation,
             expression_tracks,
-        })
+        }
+        .with_auto_loop_seam())
+    }
+
+    /// Compute and store `loop_seam_blend_sec` from this clip's start/end discontinuity.
+    pub fn with_auto_loop_seam(mut self) -> Self {
+        self.loop_seam_blend_sec = compute_loop_seam_blend_sec(&self);
+        self
     }
 
     /// Sample this VRMA clip into Canonical Normalized Humanoid Space with zero heap allocations.
@@ -484,6 +546,48 @@ impl VrmaClip {
         }
 
         pose
+    }
+
+    /// Sample this VRMA clip for looping playback with C2 overlap crossfading across non-seamless
+    /// loop boundaries, using zero heap allocations.
+    pub fn sample_looping_smooth(&self, time_sec: f32, target_hips_height: f32) -> NormalizedPose {
+        if !time_sec.is_finite()
+            || !self.duration_sec.is_finite()
+            || self.duration_sec <= 1e-6
+            || !self.loop_seam_blend_sec.is_finite()
+            || self.loop_seam_blend_sec <= 1e-5
+        {
+            return self.sample(time_sec, true, target_hips_height);
+        }
+
+        let b = self.loop_seam_blend_sec.min(self.duration_sec * 0.35);
+        let period = self.duration_sec - b;
+        if period <= 1e-5 {
+            return self.sample(time_sec, true, target_hips_height);
+        }
+
+        // Cycle 0 plays cleanly from t = 0 without blending against a non-existent prior tail.
+        if (0.0..period).contains(&time_sec) {
+            return self.sample(time_sec, false, target_hips_height);
+        }
+
+        let t_eff = time_sec.rem_euclid(period);
+        if t_eff < b {
+            let u = (t_eff / b).clamp(0.0, 1.0);
+            let alpha = u * u * u * (u * (u * 6.0 - 15.0) + 10.0);
+            let mut tail_pose = self.sample(period + t_eff, false, target_hips_height);
+            let head_pose = self.sample(t_eff, false, target_hips_height);
+            let tail_hips = tail_pose.hips_translation;
+            let combined_mask = tail_pose.bone_mask.union(head_pose.bone_mask);
+            tail_pose.blend_override(&head_pose, alpha, combined_mask);
+            if self.hips_translation.is_some() {
+                tail_pose.hips_translation = tail_hips.lerp(head_pose.hips_translation, alpha);
+            }
+            tail_pose.blend_expressions_override(&head_pose, alpha);
+            tail_pose
+        } else {
+            self.sample(t_eff, false, target_hips_height)
+        }
     }
 }
 
@@ -1136,5 +1240,193 @@ mod tests {
         assert_eq!(loaded.action_clip_names(), vec!["wave_hello"]);
 
         let _ = std::fs::remove_dir_all(&avatar_dir);
+    }
+
+    #[test]
+    fn seamless_clip_has_zero_seam_blend_and_matches_raw_sample() {
+        let q_start = Quat::from_rotation_z(-1.2);
+        let q_mid = Quat::from_rotation_z(-0.4);
+        let clip = VrmaClip {
+            name: "seamless_idle".to_string(),
+            duration_sec: 1.0,
+            loop_seam_blend_sec: 0.0,
+            bone_mask: BoneMask::from_bone(HumanoidBone::LeftUpperArm),
+            bone_tracks: vec![VrmaBoneTrack {
+                bone: HumanoidBone::LeftUpperArm,
+                rotation: QuatTrack {
+                    times: vec![0.0, 0.5, 1.0],
+                    values: vec![q_start.into(), q_mid.into(), q_start.into()],
+                    interpolation: VrmaInterpolation::Linear,
+                },
+                parent_rest_world_rot: Quat::IDENTITY,
+                node_rest_world_rot_inv: Quat::IDENTITY,
+            }],
+            hips_translation: Some(VrmaHipsTranslationTrack {
+                track: Vec3Track {
+                    times: vec![0.0, 0.5, 1.0],
+                    values: vec![
+                        Vec3::new(0.0, 1.0, 0.0),
+                        Vec3::new(0.0, 1.02, 0.0),
+                        Vec3::new(0.0, 1.0, 0.0),
+                    ],
+                    interpolation: VrmaInterpolation::Linear,
+                },
+                rest_local_trans: Vec3::new(0.0, 1.0, 0.0),
+                parent_rest_world_rot: Quat::IDENTITY,
+                parent_rest_world_scale: Vec3::ONE,
+                source_hips_height: 1.0,
+            }),
+            expression_tracks: vec![VrmaExpressionTrack {
+                key: ExpressionKey::Relaxed,
+                weight_track: Vec3Track {
+                    times: vec![0.0, 0.5, 1.0],
+                    values: vec![
+                        Vec3::new(0.2, 0.0, 0.0),
+                        Vec3::new(0.4, 0.0, 0.0),
+                        Vec3::new(0.2, 0.0, 0.0),
+                    ],
+                    interpolation: VrmaInterpolation::Linear,
+                },
+            }],
+        }
+        .with_auto_loop_seam();
+
+        assert_eq!(clip.loop_seam_blend_sec, 0.0);
+
+        for step in 0..180 {
+            let t = step as f32 / 60.0;
+            let raw = clip.sample(t, true, 0.9);
+            let smooth = clip.sample_looping_smooth(t, 0.9);
+            assert!(
+                raw.bone_rotations[HumanoidBone::LeftUpperArm.index()]
+                    .abs_diff_eq(smooth.bone_rotations[HumanoidBone::LeftUpperArm.index()], 1e-6)
+            );
+            assert!((raw.hips_translation - smooth.hips_translation).length() < 1e-6);
+            assert!(
+                (raw.expression(ExpressionKey::Relaxed)
+                    - smooth.expression(ExpressionKey::Relaxed))
+                .abs()
+                    < 1e-6
+            );
+        }
+    }
+
+    #[test]
+    fn non_seamless_loop_seam_eliminates_snaps_across_cycles() {
+        let q0 = Quat::IDENTITY;
+        let q1 = Quat::from_rotation_y(FRAC_PI_2);
+        let clip = VrmaClip {
+            name: "jumpy_loop".to_string(),
+            duration_sec: 1.2,
+            loop_seam_blend_sec: 0.0,
+            bone_mask: BoneMask::from_bone(HumanoidBone::Head),
+            bone_tracks: vec![VrmaBoneTrack {
+                bone: HumanoidBone::Head,
+                rotation: QuatTrack {
+                    times: vec![0.0, 1.2],
+                    values: vec![q0.into(), q1.into()],
+                    interpolation: VrmaInterpolation::Linear,
+                },
+                parent_rest_world_rot: Quat::IDENTITY,
+                node_rest_world_rot_inv: Quat::IDENTITY,
+            }],
+            hips_translation: Some(VrmaHipsTranslationTrack {
+                track: Vec3Track {
+                    times: vec![0.0, 1.2],
+                    values: vec![Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 1.12, 0.0)],
+                    interpolation: VrmaInterpolation::Linear,
+                },
+                rest_local_trans: Vec3::new(0.0, 1.0, 0.0),
+                parent_rest_world_rot: Quat::IDENTITY,
+                parent_rest_world_scale: Vec3::ONE,
+                source_hips_height: 1.0,
+            }),
+            expression_tracks: vec![VrmaExpressionTrack {
+                key: ExpressionKey::Happy,
+                weight_track: Vec3Track {
+                    times: vec![0.0, 1.2],
+                    values: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.9, 0.0, 0.0)],
+                    interpolation: VrmaInterpolation::Linear,
+                },
+            }],
+        }
+        .with_auto_loop_seam();
+
+        assert!(
+            clip.loop_seam_blend_sec > 0.15,
+            "expected adaptive loop_seam_blend_sec > 0.15, got {}",
+            clip.loop_seam_blend_sec
+        );
+
+        // Cycle 0 starts cleanly at t = 0
+        let start_pose = clip.sample_looping_smooth(0.0, 1.0);
+        assert!(
+            start_pose.bone_rotations[HumanoidBone::Head.index()].abs_diff_eq(q0, 1e-5),
+            "cycle 0 frame t=0 must match clip start"
+        );
+        assert!(start_pose.hips_translation.length() < 1e-5);
+        assert!(start_pose.expression(ExpressionKey::Happy) < 1e-5);
+
+        // Step across 3 full cycles at 60 fps and verify zero snap on any frame
+        let dt = 1.0 / 60.0;
+        let total_frames = ((clip.duration_sec * 3.0) / dt).ceil() as usize;
+        let mut prev = start_pose;
+        let mut max_ang_delta = 0.0f32;
+        let mut max_hips_delta = 0.0f32;
+        let mut max_expr_delta = 0.0f32;
+
+        for frame in 1..=total_frames {
+            let t = frame as f32 * dt;
+            let cur = clip.sample_looping_smooth(t, 1.0);
+            let ang = prev.bone_rotations[HumanoidBone::Head.index()]
+                .angle_between(cur.bone_rotations[HumanoidBone::Head.index()]);
+            let hips = (cur.hips_translation - prev.hips_translation).length();
+            let expr = (cur.expression(ExpressionKey::Happy)
+                - prev.expression(ExpressionKey::Happy))
+            .abs();
+            max_ang_delta = max_ang_delta.max(ang);
+            max_hips_delta = max_hips_delta.max(hips);
+            max_expr_delta = max_expr_delta.max(expr);
+            prev = cur;
+        }
+
+        assert!(
+            max_ang_delta < 0.12,
+            "angular delta across loop seam too large: {max_ang_delta}"
+        );
+        assert!(
+            max_hips_delta < 0.02,
+            "hips translation delta across loop seam too large: {max_hips_delta}"
+        );
+        assert!(
+            max_expr_delta < 0.15,
+            "expression delta across loop seam too large: {max_expr_delta}"
+        );
+
+        // Short and 1-keyframe clips must stay safe with zero seam blend
+        let short_clip = VrmaClip {
+            name: "short".to_string(),
+            duration_sec: 0.10,
+            loop_seam_blend_sec: 0.0,
+            bone_mask: BoneMask::from_bone(HumanoidBone::Head),
+            bone_tracks: vec![VrmaBoneTrack {
+                bone: HumanoidBone::Head,
+                rotation: QuatTrack {
+                    times: vec![0.0, 0.10],
+                    values: vec![q0.into(), q1.into()],
+                    interpolation: VrmaInterpolation::Linear,
+                },
+                parent_rest_world_rot: Quat::IDENTITY,
+                node_rest_world_rot_inv: Quat::IDENTITY,
+            }],
+            hips_translation: None,
+            expression_tracks: Vec::new(),
+        }
+        .with_auto_loop_seam();
+        assert_eq!(short_clip.loop_seam_blend_sec, 0.0);
+        assert!(short_clip
+            .sample_looping_smooth(f32::NAN, 1.0)
+            .bone_rotations[HumanoidBone::Head.index()]
+            .is_finite());
     }
 }
