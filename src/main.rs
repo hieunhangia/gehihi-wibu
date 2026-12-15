@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 use gehihi_talking_desktop_wibu::audio::voice_fx::VoiceFxConfig;
-use gehihi_talking_desktop_wibu::avatar::AvatarConfig;
+use gehihi_talking_desktop_wibu::avatar::{AvatarConfig, VrmaLibrary};
 use gehihi_talking_desktop_wibu::config::AppConfig;
 use gehihi_talking_desktop_wibu::tools::ToolRegistry;
 use gehihi_talking_desktop_wibu::ui::controller::RuntimeConfig;
@@ -20,10 +20,13 @@ fn main() -> anyhow::Result<()> {
     let _gpu_report = gehihi_talking_desktop_wibu::ui::gpu::configure_preferred_gpu_from_env();
 
     let avatar_config = AvatarConfig::from_env();
+    let (_anim_dir, vrma_library) =
+        VrmaLibrary::ensure_and_load_from_avatar_dir(&avatar_config.avatar_dir);
+    let action_clips = vrma_library.action_clip_names();
     let voice_fx_config = VoiceFxConfig::from_env();
 
     let runtime_cfg = match AppConfig::from_env() {
-        Ok(cfg) => match ToolRegistry::from_config(&cfg) {
+        Ok(cfg) => match ToolRegistry::from_config_with_avatar_clips(&cfg, action_clips) {
             Ok(tools) => RuntimeConfig {
                 app_config: Some(cfg),
                 avatar_config,

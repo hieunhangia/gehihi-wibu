@@ -78,36 +78,16 @@ pub enum AvatarGesture {
     TiltHead,
     Wave,
     Shrug,
-    Bow,
-    Cheer,
-    Think,
-    Point,
-    Clap,
-    Stretch,
-    Shy,
-    Peace,
-    Salute,
-    ThumbsUp,
 }
 
 impl AvatarGesture {
-    pub const ALL: [AvatarGesture; 16] = [
+    pub const ALL: [AvatarGesture; 6] = [
         Self::None,
         Self::Nod,
         Self::ShakeHead,
         Self::TiltHead,
         Self::Wave,
         Self::Shrug,
-        Self::Bow,
-        Self::Cheer,
-        Self::Think,
-        Self::Point,
-        Self::Clap,
-        Self::Stretch,
-        Self::Shy,
-        Self::Peace,
-        Self::Salute,
-        Self::ThumbsUp,
     ];
 
     /// Returns the canonical snake_case string representation.
@@ -119,16 +99,6 @@ impl AvatarGesture {
             Self::TiltHead => "tilt_head",
             Self::Wave => "wave",
             Self::Shrug => "shrug",
-            Self::Bow => "bow",
-            Self::Cheer => "cheer",
-            Self::Think => "think",
-            Self::Point => "point",
-            Self::Clap => "clap",
-            Self::Stretch => "stretch",
-            Self::Shy => "shy",
-            Self::Peace => "peace",
-            Self::Salute => "salute",
-            Self::ThumbsUp => "thumbs_up",
         }
     }
 
@@ -148,16 +118,6 @@ impl AvatarGesture {
             Self::TiltHead => 1.40,
             Self::Wave => 1.20,
             Self::Shrug => 1.00,
-            Self::Bow => 1.60,
-            Self::Cheer => 1.50,
-            Self::Think => 2.00,
-            Self::Point => 1.30,
-            Self::Clap => 1.40,
-            Self::Stretch => 2.10,
-            Self::Shy => 1.60,
-            Self::Peace => 1.50,
-            Self::Salute => 1.40,
-            Self::ThumbsUp => 1.35,
         }
     }
 }
@@ -840,23 +800,6 @@ fn eval_gesture_slot(gesture: AvatarGesture, p: f32) -> (f32, f32, f32, f32, f32
             (0.0, 0.0, 0.06 * wave_env, wave_env, wave_phase, 0.0)
         }
         AvatarGesture::Shrug => (0.0, 0.06 * env, -0.10 * env, 0.0, 0.0, env.clamp(0.0, 1.0)),
-        AvatarGesture::Bow => (0.0, 0.10 * env, 0.0, 0.0, 0.0, 0.0),
-        AvatarGesture::Cheer => (0.0, -0.08 * env, 0.0, 0.0, 0.0, 0.0),
-        AvatarGesture::Think => (0.0, -0.04 * env, -0.10 * env, 0.0, 0.0, 0.0),
-        AvatarGesture::Point => (0.08 * env, 0.0, 0.0, 0.0, 0.0, 0.0),
-        AvatarGesture::Clap => (0.0, 0.03 * (p * 3.0 * PI).sin().abs() * env, 0.0, 0.0, 0.0, 0.0),
-        AvatarGesture::Stretch => (0.0, -0.10 * env, 0.0, 0.0, 0.0, 0.0),
-        AvatarGesture::Shy => (0.06 * env, 0.12 * env, 0.12 * env, 0.0, 0.0, 0.0),
-        AvatarGesture::Peace => (0.0, 0.0, 0.10 * env, 0.0, 0.0, 0.0),
-        AvatarGesture::Salute => (0.0, -0.03 * env, 0.0, 0.0, 0.0, 0.0),
-        AvatarGesture::ThumbsUp => (
-            0.0,
-            -0.08 * (p * 2.0 * PI).sin().max(0.0) * env,
-            0.04 * env,
-            0.0,
-            0.0,
-            0.0,
-        ),
     }
 }
 
@@ -1180,8 +1123,8 @@ mod tests {
     }
 
     #[test]
-    fn all_16_gestures_parse_and_have_valid_durations() {
-        assert_eq!(AvatarGesture::ALL.len(), 16);
+    fn all_6_gestures_parse_and_have_valid_durations() {
+        assert_eq!(AvatarGesture::ALL.len(), 6);
         assert_eq!(AvatarGesture::None.duration_sec(), 0.0);
         for g in AvatarGesture::ALL {
             let name = g.as_str();
@@ -1212,14 +1155,14 @@ mod tests {
         assert_eq!(before.gesture, AvatarGesture::Wave);
         assert!((before.gesture_weight - 1.0).abs() < 1e-4);
 
-        // Interrupt mid-way with Bow
+        // Interrupt mid-way with Shrug
         anim.apply_command(AvatarStateCommand {
-            gesture: AvatarGesture::Bow,
+            gesture: AvatarGesture::Shrug,
             ..Default::default()
         });
 
         let first = anim.step(dt);
-        assert_eq!(first.gesture, AvatarGesture::Bow);
+        assert_eq!(first.gesture, AvatarGesture::Shrug);
         assert_eq!(first.prev_gesture, AvatarGesture::Wave);
         assert!(first.gesture_weight > 0.0 && first.gesture_weight < 0.2);
         assert!(first.prev_gesture_weight > 0.8 && first.prev_gesture_weight < 1.0);

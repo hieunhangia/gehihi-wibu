@@ -401,6 +401,14 @@ pub fn format_avatar_load_error_vietnamese(label: &str, err: &anyhow::Error) -> 
     format!("Không thể tải model \"{label}\". Bạn thử lại với file .vrm hoặc pack 2D hợp lệ nhé.")
 }
 
+/// Formats an error message in Vietnamese when a 3D VRM avatar is missing its mandatory `idle.vrma`.
+pub fn format_missing_vrma_idle_error_vietnamese(animations_dir: &Path) -> String {
+    format!(
+        "Model 3D VRM bắt buộc phải có tệp hoạt ảnh \"idle.vrma\" trong thư mục \"{}\". Hãy đặt ít nhất tệp idle.vrma (chuẩn VRM Animation 1.0) vào thư mục này rồi khởi động lại ứng dụng.",
+        animations_dir.display()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

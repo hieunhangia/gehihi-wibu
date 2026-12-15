@@ -1093,6 +1093,13 @@ fn estimate_eye_world_pos(
     }
 }
 
+fn framing_reference_pose() -> NormalizedPose {
+    let mut pose = NormalizedPose::default();
+    pose.set_bone(HumanoidBone::LeftUpperArm, Quat::from_rotation_z(-1.35));
+    pose.set_bone(HumanoidBone::RightUpperArm, Quat::from_rotation_z(1.35));
+    pose
+}
+
 fn compute_framing(
     calibration: &RigCalibration,
     nodes: &[VrmNode],
@@ -1103,7 +1110,7 @@ fn compute_framing(
     primitives: &[VrmPrimitive],
 ) -> VrmCameraFraming {
     let fov_y_rad = 32.0_f32.to_radians();
-    let default_pose = VrmPoseEngine::build_default_standing_pose();
+    let default_pose = framing_reference_pose();
     let mut local_trans = vec![Vec3::ZERO; nodes.len()];
     let mut local_rots = vec![Quat::IDENTITY; nodes.len()];
     let mut world = vec![Mat4::IDENTITY; nodes.len()];
@@ -1631,6 +1638,14 @@ impl VrmRigState {
         self.pose_engine.active_vrma_clip_name()
     }
 
+    pub fn active_base_loop_name(&self) -> Option<&str> {
+        self.pose_engine.active_base_loop_name()
+    }
+
+    pub fn has_required_idle_vrma(&self) -> bool {
+        self.pose_engine.has_required_idle_vrma()
+    }
+
     fn sync_snapshot_for_model(&mut self, model: &VrmModel) {
         if self.latest.model_id != model.id
             || self.latest.morph_patches.len() != model.gpu_mesh.morph_spans.len()
@@ -2155,11 +2170,64 @@ mod tests {
         assert!(v1.framing.eye.z > v1.framing.target.z);
     }
 
+    fn make_synthetic_vrma_clip(
+        name: &str,
+        duration_sec: f32,
+        tracks: &[(HumanoidBone, &[f32], &[Quat])],
+    ) -> crate::avatar::vrma::VrmaClip {
+        use crate::avatar::vrma::{QuatTrack, VrmaBoneTrack, VrmaClip, VrmaInterpolation};
+        let mut bone_mask = BoneMask::NONE;
+        let mut bone_tracks = Vec::with_capacity(tracks.len());
+        for &(bone, times, quats) in tracks {
+            bone_mask = bone_mask.with(bone);
+            bone_tracks.push(VrmaBoneTrack {
+                bone,
+                rotation: QuatTrack {
+                    times: times.to_vec(),
+                    values: quats.iter().copied().map(Vec4::from).collect(),
+                    interpolation: VrmaInterpolation::Linear,
+                },
+                parent_rest_world_rot: Quat::IDENTITY,
+                node_rest_world_rot_inv: Quat::IDENTITY,
+            });
+        }
+        VrmaClip {
+            name: name.to_string(),
+            duration_sec,
+            bone_mask,
+            bone_tracks,
+            hips_translation: None,
+            expression_tracks: Vec::new(),
+        }
+    }
+
+    fn make_standing_idle_vrma_library() -> Arc<VrmaLibrary> {
+        let mut lib = VrmaLibrary::new();
+        let l_upper = Quat::from_rotation_z(-1.41);
+        let l_lower = Quat::from_rotation_y(-0.36);
+        let r_upper = Quat::from_rotation_z(1.41);
+        let r_lower = Quat::from_rotation_y(0.42);
+        let idle = make_synthetic_vrma_clip(
+            "idle",
+            1.0,
+            &[
+                (HumanoidBone::LeftUpperArm, &[0.0, 1.0], &[l_upper, l_upper]),
+                (HumanoidBone::LeftLowerArm, &[0.0, 1.0], &[l_lower, l_lower]),
+                (HumanoidBone::RightUpperArm, &[0.0, 1.0], &[r_upper, r_upper]),
+                (HumanoidBone::RightLowerArm, &[0.0, 1.0], &[r_lower, r_lower]),
+            ],
+        );
+        lib.insert("idle", Arc::new(idle));
+        Arc::new(lib)
+    }
+
     #[test]
     fn gaze_direction_sign_matches_viewer_right_and_up_for_both_vrm0_and_vrm1() {
+        let idle_lib = make_standing_idle_vrma_library();
         for version in [VrmVersion::Vrm0, VrmVersion::Vrm1] {
             let model = VrmModel::load_from_bytes(&build_synthetic_vrm_glb(version)).unwrap();
             let mut rig = VrmRigState::new(&model);
+            rig.set_vrma_library(Arc::clone(&idle_lib));
             let pose = AvatarPose {
                 head_yaw: 0.25,
                 head_pitch: 0.20,
@@ -2933,10 +3001,15 @@ mod tests {
 
     #[test]
     fn non_identity_and_apose_arm_chains_stand_naturally_for_both_vrm_versions() {
+        let idle_lib = make_standing_idle_vrma_library();
         for version in [VrmVersion::Vrm0, VrmVersion::Vrm1] {
             let model = VrmModel::load_from_bytes(&build_arm_chain_vrm_glb(version))
                 .expect("arm-chain VRM should load");
             let mut rig = VrmRigState::new(&model);
+            rig.set_vrma_library(Arc::clone(&idle_lib));
+            assert!(rig.has_required_idle_vrma());
+            assert_eq!(rig.active_base_loop_name(), Some("idle"));
+
             let world = rig.evaluate_pose_worlds(&model, &AvatarPose::default(), 1.0 / 60.0);
 
             let lua = model.humanoid[&HumanoidBone::LeftUpperArm];
@@ -2971,55 +3044,80 @@ mod tests {
     }
 
     #[test]
-    fn anatomical_wave_raises_arm_and_oscillates_symmetrically() {
+    fn wave_vrma_playback_retargets_onto_both_vrm_versions() {
+        let mut lib = (*make_standing_idle_vrma_library()).clone();
+        let wave_upper = Quat::from_rotation_y(0.35) * Quat::from_rotation_z(-0.45);
+        let wave_lower_center = Quat::from_rotation_z(-1.12);
+        let wave_lower_pos = Quat::from_rotation_z(-1.12) * Quat::from_rotation_y(0.45);
+        let wave_lower_neg = Quat::from_rotation_z(-1.12) * Quat::from_rotation_y(-0.45);
+        let wave = make_synthetic_vrma_clip(
+            "wave",
+            1.2,
+            &[
+                (
+                    HumanoidBone::RightUpperArm,
+                    &[0.0, 0.3, 0.6, 0.9, 1.2],
+                    &[wave_upper, wave_upper, wave_upper, wave_upper, wave_upper],
+                ),
+                (
+                    HumanoidBone::RightLowerArm,
+                    &[0.0, 0.3, 0.6, 0.9, 1.2],
+                    &[
+                        wave_lower_center,
+                        wave_lower_pos,
+                        wave_lower_center,
+                        wave_lower_neg,
+                        wave_lower_center,
+                    ],
+                ),
+            ],
+        );
+        lib.insert("wave", Arc::new(wave));
+        let lib = Arc::new(lib);
+
         for version in [VrmVersion::Vrm0, VrmVersion::Vrm1] {
             let model = VrmModel::load_from_bytes(&build_arm_chain_vrm_glb(version))
                 .expect("arm-chain VRM should load");
             let mut rig = VrmRigState::new(&model);
+            rig.set_vrma_library(Arc::clone(&lib));
+            assert!(rig.play_vrma_clip("wave", true));
 
             let rua = model.humanoid[&HumanoidBone::RightUpperArm];
             let rla = model.humanoid[&HumanoidBone::RightLowerArm];
             let rh = model.humanoid[&HumanoidBone::RightHand];
 
-            let eval_phase = |rig: &mut VrmRigState, phase: f32| -> (Vec3, Vec3) {
-                let pose = AvatarPose {
-                    gesture_wave: 1.0,
-                    gesture_wave_phase: phase,
-                    ..Default::default()
-                };
-                let world = rig.evaluate_pose_worlds(&model, &pose, 1.0 / 60.0);
-                let upper =
-                    (world[rla].w_axis.truncate() - world[rua].w_axis.truncate()).normalize();
-                let lower =
-                    (world[rh].w_axis.truncate() - world[rla].w_axis.truncate()).normalize();
-                (upper, lower)
-            };
-
-            let (upper_0, lower_0) = eval_phase(&mut rig, 0.0);
-            let (upper_pos, lower_pos) = eval_phase(&mut rig, PI * 0.5);
-            let (upper_neg, lower_neg) = eval_phase(&mut rig, PI * 1.5);
-
-            for (label, upper, lower) in [
-                ("0", upper_0, lower_0),
-                ("pi/2", upper_pos, lower_pos),
-                ("3pi/2", upper_neg, lower_neg),
-            ] {
-                assert!(
-                    upper.y > 0.20 && upper.x < -0.40 && upper.z > 0.10,
-                    "{version:?} phase {label}: right upper arm should be raised, got {upper:?}"
-                );
-                assert!(
-                    lower.y > 0.75,
-                    "{version:?} phase {label}: right lower arm should point upward, got {lower:?}"
-                );
+            // Advance 0.30s (to t=0.30s -> wave_lower_pos)
+            for _ in 0..18 {
+                let _ = rig.evaluate(&model, &AvatarPose::default(), 1.0 / 60.0, 1.0);
             }
-
-            let offset_pos = lower_pos.x - lower_0.x;
-            let offset_neg = lower_neg.x - lower_0.x;
+            let world_pos = rig.evaluate_pose_worlds(&model, &AvatarPose::default(), 1.0 / 60.0);
+            let upper_pos =
+                (world_pos[rla].w_axis.truncate() - world_pos[rua].w_axis.truncate()).normalize();
+            let lower_pos =
+                (world_pos[rh].w_axis.truncate() - world_pos[rla].w_axis.truncate()).normalize();
             assert!(
-                (lower_pos.x - lower_neg.x).abs() > 0.25 && offset_pos * offset_neg < 0.0,
-                "{version:?} waving forearm should oscillate symmetrically around center: x0={}, x_pos={}, x_neg={}",
-                lower_0.x,
+                upper_pos.y > 0.20 && upper_pos.x < -0.40 && upper_pos.z > 0.10,
+                "{version:?} wave.vrma right upper arm should be raised, got {upper_pos:?}"
+            );
+            assert!(
+                lower_pos.y > 0.70,
+                "{version:?} wave.vrma right lower arm should point upward, got {lower_pos:?}"
+            );
+
+            // Advance another 0.60s (to t=0.90s -> wave_lower_neg)
+            for _ in 0..36 {
+                let _ = rig.evaluate(&model, &AvatarPose::default(), 1.0 / 60.0, 1.0);
+            }
+            let world_neg = rig.evaluate_pose_worlds(&model, &AvatarPose::default(), 1.0 / 60.0);
+            let lower_neg =
+                (world_neg[rh].w_axis.truncate() - world_neg[rla].w_axis.truncate()).normalize();
+            assert!(
+                lower_neg.y > 0.70,
+                "{version:?} wave.vrma right lower arm should remain raised, got {lower_neg:?}"
+            );
+            assert!(
+                (lower_pos.x - lower_neg.x).abs() > 0.25,
+                "{version:?} wave.vrma forearm should oscillate horizontally: x_pos={}, x_neg={}",
                 lower_pos.x,
                 lower_neg.x
             );

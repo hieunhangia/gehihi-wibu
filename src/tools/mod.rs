@@ -101,6 +101,14 @@ impl ToolRegistry {
 
     /// Build a `ToolRegistry` from application configuration.
     pub fn from_config(config: &AppConfig) -> Result<Self> {
+        Self::from_config_with_avatar_clips(config, Vec::new())
+    }
+
+    /// Build a `ToolRegistry` from application configuration and discovered `.vrma` action clips.
+    pub fn from_config_with_avatar_clips(
+        config: &AppConfig,
+        available_animation_clips: Vec<String>,
+    ) -> Result<Self> {
         let mut registry = Self::new();
         if let Some(api_key) = config.tavily_api_key.as_deref() {
             let client = TavilyClient::new(api_key, &config.tavily_api_url)?;
@@ -109,7 +117,10 @@ impl ToolRegistry {
         registry.register(TypeTextTool::platform_default())?;
         let (avatar_tx, _avatar_rx) = tokio::sync::broadcast::channel(32);
         registry.avatar_state_tx = Some(avatar_tx.clone());
-        registry.register(SetAvatarStateTool::new(avatar_tx))?;
+        registry.register(SetAvatarStateTool::with_clips(
+            avatar_tx,
+            available_animation_clips,
+        ))?;
         Ok(registry)
     }
 

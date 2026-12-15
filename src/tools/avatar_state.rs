@@ -5,6 +5,7 @@ use crate::avatar::state::{
     AvatarEmotion, AvatarGesture, AvatarStateCommand, DEFAULT_EMOTION_DURATION_SEC,
     DEFAULT_EMOTION_INTENSITY, MAX_EMOTION_DURATION_SEC, MIN_EMOTION_DURATION_SEC,
 };
+use crate::avatar::vrma::normalize_clip_key;
 use crate::gemini::protocol::{
     FunctionBehavior, FunctionDeclaration, FunctionResponseScheduling,
 };
@@ -16,7 +17,7 @@ pub const AVATAR_STATE_SYSTEM_INSTRUCTION: &str = "\
 Em có một avatar 2D/3D sống động hiển thị trực tiếp trên màn hình máy tính của senpai. \
 Hãy gọi công cụ set_avatar_state một cách tự nhiên khi cảm xúc, tâm trạng hoặc trạng thái hoạt động của em thực sự thay đổi \
 (ví dụ: happy, excited, thinking, focused, playful, surprised, concerned, confused, sad, neutral) \
-hoặc khi một cử chỉ ngắn (nod, shake_head, tilt_head, wave, shrug, bow, cheer, think, point, clap, stretch, shy, peace, salute, thumbs_up) phù hợp với câu nói. \
+hoặc khi một cử chỉ đầu ngắn (nod, shake_head, tilt_head) phù hợp với câu nói. \
 Không gọi dồn dập ở mọi câu ngắn; hãy chọn mức intensity tự nhiên (0.3-0.6 cho trò chuyện thường ngày, 0.7-1.0 khi phản ứng mạnh). \
 Tuyệt đối không đọc tên công cụ, tên cảm xúc tiếng Anh, hay nói thành lời rằng em đang đổi biểu cảm.";
 
@@ -56,7 +57,7 @@ pub fn parse_avatar_state_args(args: &Value) -> Result<AvatarStateCommand, Strin
             };
             let Some(parsed) = AvatarGesture::from_str_loose(gesture_raw) else {
                 return Err(format!(
-                    "Unknown 'gesture' value '{gesture_raw}'. Expected one of: none, nod, shake_head, tilt_head, wave, shrug, bow, cheer, think, point, clap, stretch, shy, peace, salute, thumbs_up."
+                    "Unknown 'gesture' value '{gesture_raw}'. Expected one of: none, nod, shake_head, tilt_head, wave, shrug."
                 ));
             };
             parsed
@@ -109,18 +110,59 @@ pub fn parse_avatar_state_args(args: &Value) -> Result<AvatarStateCommand, Strin
 #[derive(Debug, Clone)]
 pub struct SetAvatarStateTool {
     tx: broadcast::Sender<AvatarStateCommand>,
+    available_clips: Vec<String>,
+    system_instruction: String,
 }
 
 impl SetAvatarStateTool {
     /// Creates a `SetAvatarStateTool` publishing commands to an existing broadcast sender.
     pub fn new(tx: broadcast::Sender<AvatarStateCommand>) -> Self {
-        Self { tx }
+        Self::with_clips(tx, Vec::new())
+    }
+
+    /// Creates a `SetAvatarStateTool` with dynamically discovered action `.vrma` clip names.
+    pub fn with_clips(
+        tx: broadcast::Sender<AvatarStateCommand>,
+        available_clips: Vec<String>,
+    ) -> Self {
+        let mut normalized: Vec<String> = available_clips
+            .into_iter()
+            .map(|c| normalize_clip_key(&c))
+            .filter(|c| !c.is_empty())
+            .collect();
+        normalized.sort_unstable();
+        normalized.dedup();
+
+        let system_instruction = if normalized.is_empty() {
+            format!(
+                "{AVATAR_STATE_SYSTEM_INSTRUCTION} Tham số animation_clip chỉ dùng khi có sẵn các clip .vrma hành động trong thư mục animations."
+            )
+        } else {
+            format!(
+                "{AVATAR_STATE_SYSTEM_INSTRUCTION} Các clip hoạt ảnh cơ thể (.vrma) hiện có để gọi qua tham số animation_clip: {}.",
+                normalized.join(", ")
+            )
+        };
+
+        Self {
+            tx,
+            available_clips: normalized,
+            system_instruction,
+        }
     }
 
     /// Creates a `SetAvatarStateTool` along with an initial broadcast receiver.
     pub fn with_channel(capacity: usize) -> (Self, broadcast::Receiver<AvatarStateCommand>) {
+        Self::with_channel_and_clips(capacity, Vec::new())
+    }
+
+    /// Creates a `SetAvatarStateTool` with known clips along with an initial broadcast receiver.
+    pub fn with_channel_and_clips(
+        capacity: usize,
+        available_clips: Vec<String>,
+    ) -> (Self, broadcast::Receiver<AvatarStateCommand>) {
         let (tx, rx) = broadcast::channel(capacity.max(1));
-        (Self { tx }, rx)
+        (Self::with_clips(tx, available_clips), rx)
     }
 
     /// Subscribes a new receiver to avatar state commands emitted by this tool.
@@ -139,6 +181,19 @@ impl Tool for SetAvatarStateTool {
             AvatarEmotion::ALL.iter().map(|e| e.as_str()).collect();
         let gesture_values: Vec<&'static str> =
             AvatarGesture::ALL.iter().map(|g| g.as_str()).collect();
+
+        let animation_clip_prop = if self.available_clips.is_empty() {
+            json!({
+                "type": "string",
+                "description": "Optional custom .vrma clip name (from avatars/animations/) to play once."
+            })
+        } else {
+            json!({
+                "type": "string",
+                "enum": self.available_clips,
+                "description": "Optional custom .vrma clip name (from avatars/animations/) to play once."
+            })
+        };
 
         FunctionDeclaration {
             name: SET_AVATAR_STATE_TOOL_NAME.to_string(),
@@ -168,10 +223,7 @@ impl Tool for SetAvatarStateTool {
                         "maximum": 15.0,
                         "description": "Hold duration in seconds in [1.0, 15.0] before relaxing toward neutral (default 5.0)."
                     },
-                    "animation_clip": {
-                        "type": "string",
-                        "description": "Optional custom .vrma clip name (from avatars/animations/) to play once."
-                    }
+                    "animation_clip": animation_clip_prop
                 },
                 "required": ["emotion"]
             }),
@@ -180,7 +232,7 @@ impl Tool for SetAvatarStateTool {
     }
 
     fn system_instruction(&self) -> Option<&str> {
-        Some(AVATAR_STATE_SYSTEM_INSTRUCTION)
+        Some(&self.system_instruction)
     }
 
     fn busy_status_text(&self) -> &str {
@@ -197,10 +249,25 @@ impl Tool for SetAvatarStateTool {
 
     fn execute<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
         Box::pin(async move {
-            let cmd = match parse_avatar_state_args(args) {
+            let mut cmd = match parse_avatar_state_args(args) {
                 Ok(cmd) => cmd,
                 Err(msg) => return ToolOutcome::err(msg),
             };
+
+            cmd.animation_clip = cmd
+                .animation_clip
+                .map(|clip| normalize_clip_key(&clip))
+                .filter(|clip| !clip.is_empty());
+
+            if !self.available_clips.is_empty()
+                && let Some(clip) = &cmd.animation_clip
+                && !self.available_clips.iter().any(|c| c == clip)
+            {
+                return ToolOutcome::err(format!(
+                    "Unknown 'animation_clip' value '{clip}'. Available clips: {}.",
+                    self.available_clips.join(", ")
+                ));
+            }
 
             let _ = self.tx.send(cmd.clone());
             let mut resp = json!({
@@ -240,8 +307,9 @@ mod tests {
 
         let props = decl.parameters["properties"].as_object().unwrap();
         assert_eq!(props["emotion"]["enum"].as_array().unwrap().len(), 10);
-        assert_eq!(props["gesture"]["enum"].as_array().unwrap().len(), 16);
+        assert_eq!(props["gesture"]["enum"].as_array().unwrap().len(), 6);
         assert!(props.contains_key("animation_clip"));
+        assert!(props["animation_clip"].get("enum").is_none());
     }
 
     #[tokio::test]
@@ -346,18 +414,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn new_gestures_and_animation_clip_parse_cleanly() {
+    async fn gestures_and_animation_clip_parse_cleanly() {
         let (tool, mut rx) = SetAvatarStateTool::with_channel(8);
         for (raw, expected) in [
-            ("bow", AvatarGesture::Bow),
-            ("peace", AvatarGesture::Peace),
-            ("thumbs_up", AvatarGesture::ThumbsUp),
+            ("nod", AvatarGesture::Nod),
+            ("shake_head", AvatarGesture::ShakeHead),
+            ("tilt_head", AvatarGesture::TiltHead),
+            ("wave", AvatarGesture::Wave),
+            ("shrug", AvatarGesture::Shrug),
         ] {
             let outcome = tool
                 .execute(&json!({
                     "emotion": "happy",
                     "gesture": raw,
-                    "animation_clip": "  custom_dance  "
+                    "animation_clip": "  Custom-Dance  "
                 }))
                 .await;
             assert!(!outcome.failed);
@@ -378,5 +448,50 @@ mod tests {
         assert!(empty_clip.response.get("animation_clip").is_none());
         let cmd = rx.try_recv().unwrap();
         assert_eq!(cmd.animation_clip, None);
+    }
+
+    #[tokio::test]
+    async fn with_clips_emits_dynamic_enum_updates_instruction_and_validates() {
+        let (tool, mut rx) = SetAvatarStateTool::with_channel_and_clips(
+            8,
+            vec![
+                "Wave".to_string(),
+                "  bow  ".to_string(),
+                "dance-01".to_string(),
+                "wave".to_string(),
+                "".to_string(),
+            ],
+        );
+
+        let decl = tool.declaration();
+        let props = decl.parameters["properties"].as_object().unwrap();
+        assert_eq!(
+            props["animation_clip"]["enum"],
+            json!(["bow", "dance_01", "wave"])
+        );
+
+        let instr = tool.system_instruction().unwrap();
+        assert!(instr.contains("bow, dance_01, wave"));
+
+        let ok = tool
+            .execute(&json!({
+                "emotion": "happy",
+                "animation_clip": "DANCE 01"
+            }))
+            .await;
+        assert!(!ok.failed);
+        assert_eq!(ok.response["animation_clip"], "dance_01");
+        let cmd = rx.try_recv().unwrap();
+        assert_eq!(cmd.animation_clip.as_deref(), Some("dance_01"));
+
+        let err = tool
+            .execute(&json!({
+                "emotion": "happy",
+                "animation_clip": "backflip"
+            }))
+            .await;
+        assert!(err.failed);
+        assert!(err.response["error"].as_str().unwrap().contains("backflip"));
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -6,7 +6,8 @@ use tokio::sync::mpsc;
 use crate::avatar::{
     AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarPose, GazeTarget, LipSyncSample,
     LoadedAvatarAsset, LoadedAvatarPack2D, VrmModel, VrmRigState, VrmaLibrary,
-    format_avatar_load_error_vietnamese, load_avatar_entry,
+    format_avatar_load_error_vietnamese, format_missing_vrma_idle_error_vietnamese,
+    load_avatar_entry,
 };
 use crate::cursor::{
     AvatarAnchor, DEFAULT_EYE_VIEWPORT_UV, GlobalCursorSample, cursor_to_gaze_with_eye_uv,
@@ -62,16 +63,39 @@ impl AvatarAppState {
 
         match AvatarCatalog::ensure_and_discover(&runtime_cfg.avatar_config.avatar_dir) {
             Ok(catalog) => {
-                let animations_dir = runtime_cfg.avatar_config.avatar_dir.join("animations");
-                let _ = std::fs::create_dir_all(&animations_dir);
-                vrma_library = Arc::new(VrmaLibrary::load_from_dir(&animations_dir));
+                let (animations_dir, loaded_vrma) = VrmaLibrary::ensure_and_load_from_avatar_dir(
+                    &runtime_cfg.avatar_config.avatar_dir,
+                );
+                vrma_library = Arc::new(loaded_vrma);
 
                 match catalog.resolve_selected_entry(
                     runtime_cfg.avatar_config.avatar_model.as_deref(),
                     &runtime_cfg.avatar_config.avatar_dir,
                 ) {
                     Ok(entry) => match load_avatar_entry(entry) {
-                        Ok(asset) => {
+                        Ok(LoadedAvatarAsset::Vrm3D(model)) => {
+                            if !vrma_library.has_required_idle() {
+                                tracing::warn!(
+                                    animations_dir = %animations_dir.display(),
+                                    "3D VRM avatar requires idle.vrma in animations directory"
+                                );
+                                if notice.is_none() {
+                                    notice = Some(NoticeBanner {
+                                        kind: NoticeKind::Error,
+                                        message: format_missing_vrma_idle_error_vietnamese(
+                                            &animations_dir,
+                                        ),
+                                    });
+                                }
+                            } else {
+                                avatar_backend = Some(build_avatar_backend_from_asset(
+                                    LoadedAvatarAsset::Vrm3D(model),
+                                    &avatar_pose,
+                                    &vrma_library,
+                                ));
+                            }
+                        }
+                        Ok(asset @ LoadedAvatarAsset::Pack2D(_)) => {
                             avatar_backend = Some(build_avatar_backend_from_asset(
                                 asset,
                                 &avatar_pose,
@@ -1002,5 +1026,175 @@ mod tests {
                 app.avatar_pose().eye_y
             );
         }
+    }
+
+    fn build_minimal_vrm_bytes_for_startup() -> Vec<u8> {
+        let mut json_bytes = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["VRMC_vrm"],
+            "extensions": {
+                "VRMC_vrm": {
+                    "specVersion": "1.0",
+                    "meta": { "name": "StartupTestVrm" },
+                    "humanoid": { "humanBones": { "head": { "node": 0 } } }
+                }
+            },
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "translation": [0.0, 1.5, 0.0], "mesh": 0 }],
+            "buffers": [{ "byteLength": 36 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 36 }],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [0.0, 0.0, 0.0],
+                "max": [0.1, 0.1, 0.0]
+            }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }]
+        }))
+        .unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let bin: Vec<u8> = [0.0f32, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.1, 0.0]
+            .into_iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    fn build_minimal_idle_vrma_bytes_for_startup() -> Vec<u8> {
+        let mut bin = Vec::new();
+        for t in [0.0f32, 1.0f32] {
+            bin.extend_from_slice(&t.to_le_bytes());
+        }
+        for _ in 0..2 {
+            for f in [0.0f32, 0.0, 0.0, 1.0] {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut json_bytes = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["VRMC_vrm_animation"],
+            "extensions": {
+                "VRMC_vrm_animation": {
+                    "specVersion": "1.0",
+                    "humanoid": {
+                        "humanBones": {
+                            "head": { "node": 0 }
+                        }
+                    }
+                }
+            },
+            "nodes": [{}],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 8 },
+                { "buffer": 0, "byteOffset": 8, "byteLength": 32 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC4" }
+            ],
+            "animations": [{
+                "name": "idle",
+                "samplers": [{ "input": 0, "output": 1, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 0, "path": "rotation" } }]
+            }]
+        }))
+        .unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn startup_vrm_without_idle_vrma_refuses_to_mount_and_shows_error_notice() {
+        let tmp = TempDirGuard::new("vrm_missing_idle_vrma");
+        fs::write(tmp.path.join("sample.vrm"), build_minimal_vrm_bytes_for_startup()).unwrap();
+
+        let app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        assert!(
+            app.render_input().is_none(),
+            "3D VRM without idle.vrma must refuse to mount backend"
+        );
+        let notice = app.notice.expect("expected missing idle.vrma error notice");
+        assert_eq!(notice.kind, NoticeKind::Error);
+        assert!(notice.message.contains("idle.vrma"));
+    }
+
+    #[test]
+    fn startup_vrm_with_valid_idle_vrma_mounts_3d_backend_cleanly() {
+        let tmp = TempDirGuard::new("vrm_with_idle_vrma");
+        fs::write(tmp.path.join("sample.vrm"), build_minimal_vrm_bytes_for_startup()).unwrap();
+        let anim_dir = tmp.path.join("animations");
+        fs::create_dir_all(&anim_dir).unwrap();
+        fs::write(
+            anim_dir.join("idle.vrma"),
+            build_minimal_idle_vrma_bytes_for_startup(),
+        )
+        .unwrap();
+
+        let app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        assert!(
+            matches!(
+                app.render_input(),
+                Some(AvatarRenderInput::ThreeDVrm { .. })
+            ),
+            "expected ThreeDVrm backend when idle.vrma is present"
+        );
+        assert!(app.notice.is_none(), "expected no error notice");
+    }
+
+    #[test]
+    fn startup_pack2d_without_idle_vrma_mounts_2d_backend_cleanly() {
+        let tmp = TempDirGuard::new("pack2d_no_vrma");
+        let pack_dir = tmp.path.join("my_pack");
+        fs::create_dir_all(&pack_dir).unwrap();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 200, 180, 255]));
+        img.save(pack_dir.join("head.png")).unwrap();
+        let manifest = serde_json::json!({
+            "version": 1,
+            "name": "Test2D",
+            "canvas_width": 64.0,
+            "canvas_height": 64.0,
+            "layers": [{ "id": "head", "file": "head.png", "role": "head" }]
+        });
+        fs::write(
+            pack_dir.join("avatar.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        assert!(
+            matches!(app.render_input(), Some(AvatarRenderInput::TwoD { .. })),
+            "expected TwoD backend without requiring idle.vrma"
+        );
+        assert!(app.notice.is_none(), "expected no error notice");
     }
 }

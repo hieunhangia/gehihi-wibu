@@ -1,6 +1,10 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub const DEFAULT_ANIMATIONS_SUBDIR: &str = "animations";
+pub const REQUIRED_IDLE_CLIP: &str = "idle";
+pub const RESERVED_LOOP_CLIPS: [&str; 4] = ["idle", "listening", "thinking", "speaking"];
 
 use anyhow::{Context, Result, anyhow, bail};
 use glam::{Mat4, Quat, Vec3, Vec4};
@@ -563,6 +567,19 @@ pub fn normalize_clip_key(name: &str) -> String {
     out
 }
 
+#[inline]
+fn is_already_normalized_key(name: &str) -> bool {
+    let mut prev_underscore = false;
+    for b in name.bytes() {
+        match b {
+            b'a'..=b'z' | b'0'..=b'9' => prev_underscore = false,
+            b'_' if !prev_underscore => prev_underscore = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Library of loaded `.vrma` animation clips keyed by normalized clip name.
 #[derive(Debug, Clone, Default)]
 pub struct VrmaLibrary {
@@ -634,11 +651,19 @@ impl VrmaLibrary {
     }
 
     pub fn get(&self, name: &str) -> Option<&Arc<VrmaClip>> {
-        self.clips.get(&normalize_clip_key(name))
+        if is_already_normalized_key(name) {
+            self.clips.get(name)
+        } else {
+            self.clips.get(&normalize_clip_key(name))
+        }
     }
 
     pub fn contains(&self, name: &str) -> bool {
-        self.clips.contains_key(&normalize_clip_key(name))
+        if is_already_normalized_key(name) {
+            self.clips.contains_key(name)
+        } else {
+            self.clips.contains_key(&normalize_clip_key(name))
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -653,6 +678,28 @@ impl VrmaLibrary {
         let mut names: Vec<&str> = self.clips.keys().map(String::as_str).collect();
         names.sort_unstable();
         names
+    }
+
+    pub fn has_required_idle(&self) -> bool {
+        self.contains(REQUIRED_IDLE_CLIP)
+    }
+
+    pub fn action_clip_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .clips
+            .keys()
+            .filter(|k| !RESERVED_LOOP_CLIPS.contains(&k.as_str()))
+            .cloned()
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    pub fn ensure_and_load_from_avatar_dir(avatar_dir: &Path) -> (PathBuf, Self) {
+        let anim_dir = avatar_dir.join(DEFAULT_ANIMATIONS_SUBDIR);
+        let _ = std::fs::create_dir_all(&anim_dir);
+        let lib = Self::load_from_dir(&anim_dir);
+        (anim_dir, lib)
     }
 }
 
@@ -1049,5 +1096,45 @@ mod tests {
         assert_eq!(lib.clip_names(), vec!["wave_hand_01"]);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn has_required_idle_action_clip_names_and_ensure_from_avatar_dir() {
+        let mut lib = VrmaLibrary::new();
+        assert!(!lib.has_required_idle());
+        assert!(lib.action_clip_names().is_empty());
+
+        let clip = Arc::new(
+            VrmaClip::load_from_bytes(&build_standard_test_vrma_glb(Some("Sample")), "sample")
+                .unwrap(),
+        );
+        for name in ["idle", "listening", "thinking", "speaking", "wave", "dance", "bow"] {
+            lib.insert(name, Arc::clone(&clip));
+        }
+        assert!(lib.has_required_idle());
+        assert_eq!(lib.action_clip_names(), vec!["bow", "dance", "wave"]);
+
+        let avatar_dir = std::env::temp_dir().join(format!(
+            "gehihi_vrma_ensure_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&avatar_dir);
+        std::fs::create_dir_all(&avatar_dir).unwrap();
+
+        let (anim_dir, loaded_empty) = VrmaLibrary::ensure_and_load_from_avatar_dir(&avatar_dir);
+        assert_eq!(anim_dir, avatar_dir.join(DEFAULT_ANIMATIONS_SUBDIR));
+        assert!(anim_dir.is_dir());
+        assert!(!loaded_empty.has_required_idle());
+
+        let valid_bytes = build_standard_test_vrma_glb(Some("Idle"));
+        std::fs::write(anim_dir.join("idle.vrma"), &valid_bytes).unwrap();
+        std::fs::write(anim_dir.join("speaking.vrma"), &valid_bytes).unwrap();
+        std::fs::write(anim_dir.join("Wave-Hello.vrma"), &valid_bytes).unwrap();
+
+        let (_, loaded) = VrmaLibrary::ensure_and_load_from_avatar_dir(&avatar_dir);
+        assert!(loaded.has_required_idle());
+        assert_eq!(loaded.action_clip_names(), vec!["wave_hello"]);
+
+        let _ = std::fs::remove_dir_all(&avatar_dir);
     }
 }
