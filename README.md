@@ -18,9 +18,9 @@ Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết
 - **Lớp phủ trong suốt native (`wgpu` + `egui`):**
   - Render trực tiếp bằng **`wgpu` + `egui` (`egui-wgpu` / `egui-winit`)**, kích thước cơ sở **`260×320`** với các mức phóng nhanh (`0.5x`, `1x`, `1.3x`, `1.6x`, `2x`) và bảng điều khiển HUD phong cách *Warm Porcelain* rõ nét.
   - Hiển thị chính xác từng trạng thái của trợ lý: *Sẵn sàng*, *Kết nối...*, *Đang nghe*, *Suy nghĩ...*, *Đang xử lý*, *Đang nói*, *Tắt mic*, *Kết nối lại*, *Đang dừng*...
-- **Hệ thống hoạt ảnh 3D VRM 0.0 / 1.0 & `.vrma` sống động:**
-  - Bộ xương humanoid chuẩn hóa **55 xương** (bao gồm 30 xương ngón tay & `Jaw`), tư thế đứng thả lỏng tự nhiên, hô hấp đa khớp trễ pha và ngôn ngữ cơ thể theo trạng thái (`Listening`, `Thinking`, `Speaking`).
-  - Hỗ trợ **10 cảm xúc**, **15 cử chỉ** crossfade mượt 2 khe, vật lý **SpringBone có va chạm** (Sphere & Capsule colliders), và phát trực tiếp file hoạt ảnh ngoài **`.vrma`** (VRM Animation 1.0).
+- **Hệ thống hoạt ảnh 3D VRM 0.0 / 1.0 & `.vrma` (100% VRMA-driven):**
+  - Cơ thể nhân vật 3D được điều khiển hoàn toàn từ hoạt ảnh **`.vrma`** (VRM Animation 1.0) qua bộ retarget chuẩn hóa **55 xương** (gồm 30 xương ngón tay & `Jaw`): **bắt buộc có `idle.vrma`**, hỗ trợ tùy chọn vòng lặp trạng thái (`listening.vrma`, `thinking.vrma`, `speaking.vrma`) và tự động nhận diện mọi clip hành động `.vrma` để Gemini Live chủ động kích hoạt.
+  - Kết hợp tầng phản xạ thời gian thực (ánh mắt & đầu/cổ dõi theo con trỏ chuột, chớp mắt, lip-sync 5 nguyên âm + `Jaw`, **10 cảm xúc khuôn mặt**, cử chỉ đầu) và vật lý **SpringBone có va chạm** (Sphere & Capsule colliders).
 - **Thích ứng luôn nổi (`Always-on-Top`) trên mọi môi trường:**
   - **Windows:** Cửa sổ `winit` trong suốt luôn nổi trên cùng (`AlwaysOnTop`), bản release ẩn cửa sổ console đen.
   - **Linux Wayland có `zwlr_layer_shell_v1` (KDE Plasma, Hyprland, Sway, COSMIC, River, LabWC...):** Tự động dùng **`smithay-client-toolkit`** (`wlr-layer-shell`, `Layer::Top`), tích hợp sẵn nút **`Góc`** (chuyển qua lại 4 góc màn hình), nút đổi tỷ lệ cửa sổ và nút **`×`** (đóng).
@@ -38,17 +38,15 @@ Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết
 - `src/lib.rs`: Khai báo các module dùng chung của crate.
 - `src/config.rs`: Đọc và kiểm tra tính hợp lệ của toàn bộ biến cấu hình từ `.env` / môi trường.
 - `src/tavily.rs`: HTTP client gọi Tavily Search API.
-- `src/avatar/`: Hệ thống avatar 2D/3D và hoạt ảnh gồm 12 module:
+- `src/avatar/`: Hệ thống avatar 2D/3D và hoạt ảnh gồm 10 module:
   - `mod.rs`: Export các kiểu dùng chung và `AvatarBackend` (`TwoD` / `ThreeDVrm`).
-  - `catalog.rs`: Đọc `GEHIHI_AVATAR_DIR`, `GEHIHI_AVATAR_MODEL`, tự động tạo thư mục `avatars/` và chọn model lúc khởi động.
+  - `catalog.rs`: Đọc `GEHIHI_AVATAR_DIR`, `GEHIHI_AVATAR_MODEL`, tự động tạo thư mục `avatars/`, chọn model lúc khởi động và định dạng thông báo lỗi tiếng Việt (bao gồm lỗi thiếu `idle.vrma`).
   - `humanoid.rs`: Chuẩn hóa 55 xương `HumanoidBone`, 18 `ExpressionKey` (gồm `BlinkLeft`/`BlinkRight`), hiệu chuẩn T-pose `RigCalibration` và `NormalizedPose`.
-  - `hands.rs`: Mô hình ngón tay `FingerPose` / `ThumbPose` và 10 preset `HandPose` giải phẫu học.
-  - `gestures.rs`: Bộ sinh 15 cử chỉ procedural chi tiết cho đầu, thân, tay và ngón tay.
-  - `pose_engine.rs`: `VrmPoseEngine` 6 tầng phối trộn dáng đứng tự nhiên, hoạt ảnh `.vrma`, ngôn ngữ cơ thể, cử chỉ crossfade, ánh mắt và lip-sync.
+  - `pose_engine.rs`: `VrmPoseEngine` kiến trúc **2 tầng** — Tầng 1: 100% VRMA cho cơ thể + `GEHIHI_VRM_ARM_CLEARANCE`; Tầng 2: ánh mắt, đầu/cổ, chớp mắt, lip-sync 5 nguyên âm + `Jaw` và 10 cảm xúc thời gian thực.
   - `spring.rs`: Mô phỏng vật lý `SpringBoneSystem` / `SpringBoneRuntime` có va chạm Sphere & Capsule colliders.
-  - `vrma.rs`: Bộ giải mã & retarget hoạt ảnh VRM Animation 1.0 (`.vrma`) với nội suy `STEP` / `LINEAR` / `CUBICSPLINE` và `VrmaLibrary`.
+  - `vrma.rs`: Bộ giải mã & retarget hoạt ảnh VRM Animation 1.0 (`.vrma`) với nội suy `STEP` / `LINEAR` / `CUBICSPLINE`, `REQUIRED_IDLE_CLIP`, `RESERVED_LOOP_CLIPS`, `VrmaLibrary` và quét động danh sách clip hành động.
   - `vrm.rs`: Giải mã glTF/VRM 0.0 & 1.0, `SparseMorphTarget`, skinning, camera framing và dữ liệu render GPU.
-  - `state.rs`: `AvatarAnimator`, 10 `AvatarEmotion`, 15 `AvatarGesture` (`+ None`), crossfade 2 khe, chớp mắt và lò xo ánh mắt.
+  - `state.rs`: `AvatarAnimator`, 10 `AvatarEmotion`, 6 biến thể `AvatarGesture` (`none`, `nod`, `shake_head`, `tilt_head`, `wave`, `shrug`), crossfade cử chỉ, chớp mắt và lò xo ánh mắt.
   - `lipsync.rs`: Phân tích năng lượng giọng nói thành 5 nguyên âm (`aa`, `ih`, `ou`, `ee`, `oh`) và độ mở miệng.
   - `pack2d.rs`: Nạp và hiển thị Custom Layered 2D PNG Pack (`avatar.json`).
 - `src/cursor/`: Theo dõi vị trí con trỏ chuột toàn màn hình (`mod.rs`, `linux.rs` cho Hyprland/X11/Wayland-PipeWire, `windows.rs` dùng `GetCursorPos`).
@@ -110,7 +108,7 @@ Sao chép `.env.example` thành `.env` và điền thông tin phù hợp:
 cp .env.example .env
 ```
 
-Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `src/config.rs`, `src/avatar/catalog.rs`, `src/audio/voice_fx.rs`, `src/ui/shell.rs`, `src/ui/winit_window.rs`, `src/ui/gpu.rs`, `src/ui/renderer.rs` và `src/main.rs`:
+Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `src/config.rs`, `src/avatar/catalog.rs`, `src/avatar/pose_engine.rs`, `src/audio/voice_fx.rs`, `src/ui/shell.rs`, `src/ui/winit_window.rs`, `src/ui/gpu.rs`, `src/ui/renderer.rs` và `src/main.rs`:
 
 | Biến | Bắt buộc | Mặc định | Mô tả |
 | :--- | :---: | :--- | :--- |
@@ -129,7 +127,8 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 | `GEHIHI_HIDE_FROM_CAPTURE` | Không | `false` | *(Chỉ Windows)* Ẩn cửa sổ trợ lý khỏi ảnh chụp màn hình, quay màn hình và chia sẻ màn hình (`true`/`false`). |
 | `GEHIHI_GPU_MODE` | Không | `auto` | Ưu tiên chọn adapter GPU trên `wgpu`: `auto` (ưu tiên GPU rời hoạt động tốt, fallback iGPU), `discrete` (`high`/`dedicated`), hoặc `integrated` (`low`/`igpu`). |
 | `GEHIHI_VRM_SSAA` | Không | *(thích ứng)* | Ghi đè siêu lấy mẫu offscreen cho VRM 3D (`1` hoặc `2`). Mặc định thích ứng tự động: `2×` SSAA khi cửa sổ nhỏ DPI thấp, `1×` sắc nét khi HiDPI `>= 1.5` hoặc kích thước cạnh `>= 900 px`. |
-| `GEHIHI_AVATAR_DIR` | Không | `<app_dir>/avatars` | Thư mục chứa các model `.vrm` (3D), thư mục pack 2D (chứa `avatar.json`) và thư mục con `animations/` (`.vrma`); tự động tạo nếu chưa có. |
+| `GEHIHI_VRM_ARM_CLEARANCE` | Không | `0.0` | Góc mở rộng vai ra ngoài cộng thêm theo độ (`0.0` .. `30.0`) lên lớp `.vrma` để hạn chế tay chạm vào váy xòe hoặc tay áo rộng trên một số model VRM. |
+| `GEHIHI_AVATAR_DIR` | Không | `<app_dir>/avatars` | Thư mục chứa các model `.vrm` (3D), thư mục pack 2D (chứa `avatar.json`) và thư mục con `animations/` (`.vrma`); tự động tạo nếu chưa có. **Lưu ý:** Khi dùng model 3D `.vrm`, thư mục `animations/` bắt buộc phải có `idle.vrma`. |
 | `GEHIHI_AVATAR_MODEL` | Tùy số lượng | *(trống)* | Tên model mặc định (tên hiển thị, tên file `.vrm` hoặc tên thư mục pack 2D). Tự chọn nếu chỉ có 1 model; bắt buộc nếu có từ 2 model trở lên. |
 | `GEHIHI_VOICE_FX_PRESET` | Không | `off` | Preset biến đổi giọng anime thời gian thực (`off`, `anime_soft`, `anime_cute`, `anime_bright`, `custom`). |
 | `GEHIHI_VOICE_PITCH_SEMITONES` | Không | `0.0` | Dịch cao độ giọng theo nửa cung (`-12.0` .. `12.0`), không làm thay đổi tốc độ nói. |
@@ -179,37 +178,46 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 - **Theo dõi ánh mắt toàn màn hình (Global Cursor Eye-Tracking):**
   - Nhân vật tự động liếc mắt và xoay nhẹ đầu theo vị trí con trỏ chuột toàn hệ thống trên **Windows** (`GetCursorPos`), **Linux Hyprland / X11**, và **Wayland** (`PipeWire` `MetaCursor`).
 
-### Kiến trúc Hoạt ảnh Đa Tầng & 55 Xương Humanoid
+### Yêu cầu bắt buộc đối với model 3D VRM (`avatars/animations/idle.vrma`)
 
-- Tự động hiệu chuẩn T-pose 1 lần khi nạp model (`RigCalibration`) để đồng nhất trục tọa độ giữa VRM 0.0 và VRM 1.0; hỗ trợ đầy đủ **55 xương `HumanoidBone`** (gồm toàn bộ **30 xương ngón tay** và `Jaw`) cùng **18 biểu cảm `ExpressionKey`** (bao gồm `BlinkLeft` / `BlinkRight`).
-- **Tư thế mặc định thả lỏng tự nhiên:** Thay thế dáng A-pose cứng bằng tư thế contrapposto nhẹ ở hông và gối, vai/khuỷu tay cong mềm, và **30 ngón tay** mở tự nhiên thông qua **10 preset `HandPose`** giải phẫu học.
-- **Đứng chờ sống động & Ngôn ngữ cơ thể:** Hô hấp trễ pha đa khớp kết hợp đổi trọng tâm nhẹ khi đứng chờ; tự động chuyển ngôn ngữ cơ thể mượt mà theo trạng thái (`Listening`, `Thinking`, `Speaking` với cử chỉ tay bất đối xứng đồng bộ năng lượng giọng nói) và **10 cảm xúc**:
-  - `neutral`, `happy`, `excited`, `thinking`, `confused`, `surprised`, `concerned`, `sad`, `playful`, `focused`.
+- Khi sử dụng model **3D `.vrm`**, thư mục `<avatar_dir>/animations/` (mặc định `avatars/animations/`, tự động tạo khi khởi động) **bắt buộc phải có tệp `idle.vrma`** hợp lệ chuẩn VRM Animation 1.0 (`VRMC_vrm_animation`).
+- Nếu thiếu hoặc tệp `idle.vrma` bị hỏng, ứng dụng sẽ **không nạp model 3D VRM** và hiển thị thông báo lỗi tiếng Việt chỉ rõ đường dẫn thư mục `animations/` cần đặt tệp. *(Pack 2D PNG không yêu cầu file `.vrma`.)*
+- Cấu trúc thư mục mẫu:
+  ```text
+  avatars/
+  ├── MyAvatar.vrm
+  └── animations/
+      ├── idle.vrma          # BẮT BUỘC cho model 3D VRM (dáng đứng chờ lặp mượt)
+      ├── listening.vrma     # Tùy chọn: vòng lặp khi đang nghe
+      ├── thinking.vrma      # Tùy chọn: vòng lặp khi đang suy nghĩ / chạy tool
+      ├── speaking.vrma      # Tùy chọn: vòng lặp khi đang nói chuyện
+      ├── wave.vrma          # Tùy chọn: hành động 1 lần (AI tự nhận diện qua tên file)
+      └── bow.vrma           # Tùy chọn: thêm bất kỳ file .vrma nào, AI tự thấy khi khởi động
+  ```
 
-### 15 Cử chỉ Chi tiết & Crossfade 2 Khe
+### Kiến trúc 2 Tầng (100% VRMA Cơ thể + Phản xạ Thời gian thực)
 
-- Hỗ trợ **15 cử chỉ** toàn thân và bàn tay:
-  - `nod`, `shake_head`, `tilt_head`, `wave`, `shrug`, `bow`, `cheer`, `think`, `point`, `clap`, `stretch`, `shy`, `peace`, `salute`, `thumbs_up`.
-- Hệ thống chuyển tiếp **crossfade 2 khe (`0.22s`)** giúp chuyển mượt giữa các cử chỉ mà không giật khựng khi ngắt giữa chừng; được AI chủ động kích hoạt tự nhiên qua tool `set_avatar_state` ở chế độ `NonBlocking` / `Silent` (không ngắt lời nói).
+- **Tầng 1 (Cơ thể hoàn toàn từ `.vrma`):**
+  - Tự động hiệu chuẩn T-pose 1 lần khi nạp model (`RigCalibration`) để đồng nhất trục tọa độ giữa VRM 0.0 và VRM 1.0; chuẩn hóa **55 xương `HumanoidBone`** (gồm toàn bộ **30 xương ngón tay** và `Jaw`) cùng **18 biểu cảm `ExpressionKey`** (gồm `BlinkLeft` / `BlinkRight`).
+  - Hỗ trợ đầy đủ 3 chế độ nội suy glTF 2.0 (`STEP`, `LINEAR`, `CUBICSPLINE`), retarget góc xoay sang bộ xương model đích, co giãn dịch chuyển hông theo tỷ lệ chiều cao nhân vật và nạp expression tracks từ `.vrma`.
+  - Chuyển tiếp crossfade mượt **`0.30s`** giữa các vòng lặp trạng thái (`idle` / `listening` / `thinking` / `speaking`, tự động giữ `idle.vrma` nếu thiếu clip trạng thái tùy chọn), và crossfade **`0.18s`** fade-in / **`0.22s`** fade-out khi phát clip hành động 1 lần.
+  - Hỗ trợ biến môi trường `GEHIHI_VRM_ARM_CLEARANCE` (`0.0` .. `30.0` độ, mặc định `0.0`) để nới nhẹ góc mở vai ra ngoài nếu trang phục hoặc tay áo quá rộng.
+- **Tầng 2 (Phản xạ thời gian thực):**
+  - Luôn hoạt động sống động trên mọi clip `.vrma`: ánh mắt & xoay nhẹ đầu/cổ dõi theo con trỏ chuột toàn màn hình, chớp mắt tự động, lip-sync 5 nguyên âm (`aa`, `ih`, `ou`, `ee`, `oh`) + xương `Jaw`.
+  - Hỗ trợ **10 cảm xúc khuôn mặt**: `neutral`, `happy`, `excited`, `thinking`, `confused`, `surprised`, `concerned`, `sad`, `playful`, `focused`.
+  - Hỗ trợ **6 biến thể `AvatarGesture`**: `none`, `nod`, `shake_head`, `tilt_head`, `wave`, `shrug` — trong đó các cử chỉ đầu (`nod`, `shake_head`, `tilt_head`) hoạt động cộng thêm trên cả 3D & 2D; `wave` và `shrug` điều khiển lớp 2D hoặc tự động kích hoạt `wave.vrma` / `shrug.vrma` trên 3D nếu có trong thư mục `animations/`.
+  - **Vật lý SpringBone có va chạm:** Hỗ trợ đầy đủ **Sphere** và **Capsule** colliders, bán kính `hitRadius`, không gian `center` node, truyền lực trực tiếp theo chuỗi cha-con và sub-stepping cố định `1/60s` trên cả VRM 0.0 và VRM 1.0 — giúp tóc, tai, phụ kiện và quần áo chuyển động tự nhiên, hạn chế xuyên thân.
 
-### Vật lý SpringBone có Va chạm (Colliders)
+### Tự động nhận diện clip `.vrma` cho Gemini Live (`set_avatar_state`)
 
-- Hỗ trợ đầy đủ **Sphere** và **Capsule** colliders, bán kính `hitRadius`, không gian `center` node, truyền lực trực tiếp theo chuỗi cha-con và sub-stepping cố định `1/60s` trên cả VRM 0.0 và VRM 1.0 — giúp tóc, tai, phụ kiện và quần áo chuyển động tự nhiên, hạn chế xuyên thân.
-
-### Hỗ trợ Nạp File Hoạt ảnh Ngoài `.vrma` (VRM Animation 1.0)
-
-- Hệ thống tự động tạo và quét thư mục `<avatar_dir>/animations/` (mặc định `avatars/animations/`) khi khởi động.
-- Hỗ trợ đầy đủ 3 chế độ nội suy glTF 2.0 (`STEP`, `LINEAR`, `CUBICSPLINE`), retarget góc xoay chuẩn hóa sang bộ xương model đích, co giãn dịch chuyển hông theo tỷ lệ chiều cao nhân vật và nạp expression tracks.
-- **Quy ước đặt tên file `.vrma`** (không phân biệt hoa/thường; khoảng trắng và `-` được chuẩn hóa thành `_`):
-  - `idle.vrma`: Tự động thay thế tư thế đứng chờ mặc định (lặp mượt).
-  - `<ten_cu_chi>.vrma` (ví dụ `wave.vrma`, `bow.vrma`, `cheer.vrma`): Tự động ưu tiên phát clip `.vrma` thay cho cử chỉ procedural tương ứng.
-  - Clip tùy chọn (ví dụ `dance.vrma`): AI có thể gọi phát trực tiếp qua tham số `animation_clip` của tool `set_avatar_state`.
-- Trong khi phát `.vrma`, **lip-sync 5 nguyên âm**, **chớp mắt** và **theo dõi ánh mắt theo con trỏ chuột** vẫn hoạt động sống động ở tầng trên cùng.
+- Khi khởi động, ứng dụng tự quét toàn bộ file `.vrma` trong `<avatar_dir>/animations/`, chuẩn hóa tên file (bỏ phân biệt hoa/thường, đổi khoảng trắng và `-` thành `_`), loại trừ 4 clip vòng lặp nền (`idle`, `listening`, `thinking`, `speaking`).
+- Danh sách clip hành động còn lại được nạp thẳng vào `enum` của tham số `animation_clip` và `system_instruction` của tool `set_avatar_state` (chế độ `NonBlocking` / `Silent`, không ngắt lời nói).
+- Chỉ cần thả thêm file `.vrma` vào thư mục `animations/` rồi khởi động lại là Gemini Live tự biết gọi qua `animation_clip` mà không cần sửa mã nguồn Rust.
 
 ### Tối ưu Hiệu năng CPU / GPU
 
 - Đánh giá khung xương 1-pass không cấp phát heap trong vòng lặp 60 Hz (`VrmPoseEngine`).
-- Nén **`SparseMorphTarget`** chỉ tính toán và upload đúng dải đỉnh biến dạng của từng primitive thay đổi.
+- Nén **`SparseMorphTarget`** chỉ tính toán và upload đúng dải đỉnh biến dạng bị bẩn (per-span dirty upload) của từng primitive thay đổi.
 - Cache camera uniforms trên GPU, dùng **SSAA thích ứng (`GEHIHI_VRM_SSAA=1|2`)** kết hợp **4× MSAA** và khử các lần chuyển trạng thái pipeline/material thừa trên `wgpu`.
 
 ---
@@ -280,5 +288,7 @@ Tạo ra 1 file `.exe` duy nhất liên kết tĩnh CRT (không cần cài VC++ 
   - Nếu gặp vấn đề hiển thị hoặc muốn ép dùng cửa sổ chuẩn trên Wayland, hãy đặt `GEHIHI_WINDOW_MODE=standard` trong `.env`.
 - **Tối ưu GPU / hiệu năng hiển thị 3D VRM:**
   - Trên máy có GPU yếu hoặc laptop dùng iGPU muốn giảm tải render, đặt `GEHIHI_VRM_SSAA=1` trong `.env` (hoặc chọn `GEHIHI_GPU_MODE=discrete` / `integrated` để ép loại GPU sử dụng).
-- **Nạp hoạt ảnh `.vrma` không có tác dụng:**
-  - Kiểm tra lại file `.vrma` đã đặt đúng trong thư mục `<avatar_dir>/animations/` (mặc định `avatars/animations/`) và tên file khớp quy ước (`idle.vrma`, `<ten_cu_chi>.vrma`, hoặc tên truyền vào `animation_clip` — hệ thống tự bỏ qua hoa/thường và đổi khoảng trắng/`-` thành `_`).
+- **Lỗi thiếu `idle.vrma` hoặc nạp hoạt ảnh `.vrma` trên model 3D VRM:**
+  - Nếu mở ứng dụng với model `.vrm` và nhận thông báo lỗi thiếu `idle.vrma`, hãy đặt tối thiểu 1 file `idle.vrma` chuẩn VRM Animation 1.0 vào `<avatar_dir>/animations/` (mặc định `avatars/animations/`) rồi mở lại ứng dụng.
+  - Nếu tay nhân vật bị chạm nhẹ vào váy xòe hoặc tay áo rộng khi phát clip `.vrma`, hãy tăng dần `GEHIHI_VRM_ARM_CLEARANCE` (ví dụ `5` .. `12` độ) trong `.env`.
+  - Khi mới thêm hoặc đổi tên file `.vrma` trong `avatars/animations/`, cần khởi động lại ứng dụng để cả bộ render và tool `set_avatar_state` của AI nhận danh sách clip mới.
