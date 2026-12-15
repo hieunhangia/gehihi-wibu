@@ -339,7 +339,7 @@ fn build_expr_morph_targets(
     table
 }
 
-fn extract_buffers(gltf: &gltf::Gltf) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn extract_buffers(gltf: &gltf::Gltf) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::with_capacity(gltf.document.buffers().len());
     for buffer in gltf.document.buffers() {
         match buffer.source() {
@@ -387,7 +387,7 @@ fn parse_model_name(extensions: &serde_json::Map<String, Value>, version: VrmVer
         .to_string()
 }
 
-fn parse_nodes(gltf: &gltf::Gltf) -> Result<(Vec<VrmNode>, Vec<usize>)> {
+pub(crate) fn parse_nodes(gltf: &gltf::Gltf) -> Result<(Vec<VrmNode>, Vec<usize>)> {
     let count = gltf.document.nodes().len();
     let mut nodes: Vec<VrmNode> = gltf
         .document

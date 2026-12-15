@@ -7,6 +7,7 @@ pub mod pack2d;
 pub mod spring;
 pub mod state;
 pub mod vrm;
+pub mod vrma;
 
 pub use catalog::{
     AvatarCatalog, AvatarConfig, AvatarEntry, AvatarEntryKind, DEFAULT_AVATAR_DIR,
@@ -31,6 +32,7 @@ pub use vrm::{
     VrmGpuVertex, VrmMaterial, VrmModel, VrmNode, VrmPrimitive, VrmRigState, VrmSkin, VrmTexture,
     VrmVersion,
 };
+pub use vrma::{VrmaClip, VrmaInterpolation, VrmaLibrary};
 
 #[derive(Debug)]
 pub enum AvatarBackend {
