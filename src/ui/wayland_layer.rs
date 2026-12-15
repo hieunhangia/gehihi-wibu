@@ -142,11 +142,10 @@ struct WaylandLayerRunner {
 }
 
 impl WaylandLayerRunner {
-    fn drain_runtime_and_loads(&mut self) {
+    fn drain_runtime_events(&mut self) {
         for ev in self.bridge.drain_events() {
             self.state.handle_runtime_event(ev);
         }
-        self.state.poll_avatar_loads();
     }
 
     fn render_if_ready(&mut self) {
@@ -154,7 +153,7 @@ impl WaylandLayerRunner {
             return;
         }
 
-        self.drain_runtime_and_loads();
+        self.drain_runtime_events();
         self.state.tick(Instant::now());
 
         let scale = self.scale_factor.max(1) as f32;
@@ -585,7 +584,7 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
     loop_handle
         .insert_source(wake_rx, |event, _, runner| {
             if matches!(event, calloop_channel::Event::Msg(())) {
-                runner.drain_runtime_and_loads();
+                runner.drain_runtime_events();
                 runner.needs_redraw = true;
             }
         })

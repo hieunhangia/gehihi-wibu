@@ -94,7 +94,6 @@ enum UserEvent {
 struct WinitDesktopRunner {
     state: AvatarAppState,
     bridge: RuntimeBridge,
-    wake: WakeCallback,
     window: Option<Arc<Window>>,
     egui_ctx: Option<egui::Context>,
     egui_state: Option<egui_winit::State>,
@@ -104,11 +103,10 @@ struct WinitDesktopRunner {
 }
 
 impl WinitDesktopRunner {
-    fn drain_runtime_and_loads(&mut self) {
+    fn drain_runtime_events(&mut self) {
         for ev in self.bridge.drain_events() {
             self.state.handle_runtime_event(ev);
         }
-        self.state.poll_avatar_loads();
     }
 }
 
@@ -138,6 +136,7 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
         {
             use winit::platform::windows::WindowAttributesExtWindows;
             attrs = attrs
+                .with_drag_and_drop(false)
                 .with_no_redirection_bitmap(true)
                 .with_undecorated_shadow(false);
         }
@@ -200,7 +199,7 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::RuntimeWake => {
-                self.drain_runtime_and_loads();
+                self.drain_runtime_events();
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
@@ -244,10 +243,6 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                 self.state.set_display_scale(scale_factor as f32);
                 window.request_redraw();
             }
-            WindowEvent::DroppedFile(path) => {
-                self.state.on_file_dropped(path, Some(Arc::clone(&self.wake)));
-                window.request_redraw();
-            }
             WindowEvent::CursorMoved { position, .. } => {
                 let sf = window.scale_factor() as f32;
                 let safe_sf = if sf.is_finite() && sf > 0.0 { sf } else { 1.0 };
@@ -275,7 +270,7 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.drain_runtime_and_loads();
+                self.drain_runtime_events();
                 let sf = window.scale_factor() as f32;
                 self.state.set_display_scale(sf);
                 self.state.tick(Instant::now());
@@ -345,7 +340,7 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        self.drain_runtime_and_loads();
+        self.drain_runtime_events();
         let now = Instant::now();
         if now >= self.next_frame_at {
             self.next_frame_at = now + FRAME_INTERVAL;
@@ -367,7 +362,7 @@ pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
         let _ = proxy.send_event(UserEvent::RuntimeWake);
     });
 
-    let bridge = RuntimeBridge::start(runtime_cfg.clone(), Some(Arc::clone(&wake)))?;
+    let bridge = RuntimeBridge::start(runtime_cfg.clone(), Some(wake))?;
     let mut state = AvatarAppState::new(runtime_cfg);
     if let Some(tx) = bridge.command_sender() {
         state.set_controller_sender(tx);
@@ -376,7 +371,6 @@ pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
     let mut runner = WinitDesktopRunner {
         state,
         bridge,
-        wake,
         window: None,
         egui_ctx: None,
         egui_state: None,

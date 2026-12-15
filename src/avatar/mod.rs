@@ -8,8 +8,7 @@ pub mod vrm;
 
 pub use catalog::{
     AvatarCatalog, AvatarConfig, AvatarEntry, AvatarEntryKind, DEFAULT_AVATAR_DIR,
-    LoadedAvatarAsset, classify_avatar_path, default_avatar_dir,
-    format_avatar_load_error_vietnamese, load_avatar_entry,
+    LoadedAvatarAsset, default_avatar_dir, format_avatar_load_error_vietnamese, load_avatar_entry,
 };
 pub use lipsync::{LipSyncAnalyzer, LipSyncSample, VowelWeights};
 pub use pack2d::{

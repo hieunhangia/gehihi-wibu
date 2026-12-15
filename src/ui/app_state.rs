@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -7,26 +6,20 @@ use tokio::sync::mpsc;
 use crate::avatar::{
     AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarPose, GazeTarget, LipSyncSample,
     LoadedAvatarAsset, LoadedAvatarPack2D, VrmFrameSnapshot, VrmModel, VrmRigState,
-    classify_avatar_path, format_avatar_load_error_vietnamese, load_avatar_entry,
+    format_avatar_load_error_vietnamese, load_avatar_entry,
 };
 use crate::cursor::{
     AvatarAnchor, DEFAULT_EYE_VIEWPORT_UV, GlobalCursorSample, cursor_to_gaze_with_eye_uv,
 };
 use crate::session::ui_state::{ConnectionPhase, DesktopUiState, UiStatusKind};
 use crate::ui::controller::{
-    ControllerCommand, NoticeBanner, NoticeKind, RuntimeConfig, UiRuntimeEvent, WakeCallback,
+    ControllerCommand, NoticeBanner, NoticeKind, RuntimeConfig, UiRuntimeEvent,
 };
 use crate::ui::hud::HudViewState;
 use crate::ui::renderer::AvatarRenderInput;
 use crate::ui::theme;
 
-struct AvatarLoadResult {
-    load_seq: u64,
-    result: Result<LoadedAvatarAsset, String>,
-}
-
 pub struct AvatarAppState {
-    runtime_cfg: RuntimeConfig,
     controller_tx: Option<mpsc::UnboundedSender<ControllerCommand>>,
     current_run_id: u64,
     ui_state: DesktopUiState,
@@ -38,10 +31,6 @@ pub struct AvatarAppState {
     avatar_anchor: AvatarAnchor,
     avatar_backend: Option<AvatarBackend>,
     latest_vrm_snapshot: Option<Arc<VrmFrameSnapshot>>,
-    avatar_load_seq: u64,
-    avatar_loading: bool,
-    avatar_load_tx: std::sync::mpsc::Sender<AvatarLoadResult>,
-    avatar_load_rx: std::sync::mpsc::Receiver<AvatarLoadResult>,
     window_scale: theme::WindowScalePreset,
     display_scale: f32,
     last_tick: Option<Instant>,
@@ -130,10 +119,7 @@ impl AvatarAppState {
             }
         }
 
-        let (avatar_load_tx, avatar_load_rx) = std::sync::mpsc::channel();
-
         Self {
-            runtime_cfg,
             controller_tx: None,
             current_run_id: 0,
             ui_state: DesktopUiState::default(),
@@ -145,10 +131,6 @@ impl AvatarAppState {
             avatar_anchor: AvatarAnchor::TopRight,
             avatar_backend,
             latest_vrm_snapshot,
-            avatar_load_seq: 0,
-            avatar_loading: false,
-            avatar_load_tx,
-            avatar_load_rx,
             window_scale: theme::WindowScalePreset::OneX,
             display_scale: 1.0,
             last_tick: None,
@@ -336,72 +318,6 @@ impl AvatarAppState {
             ConnectionPhase::Connecting | ConnectionPhase::Active
         ) {
             self.toggle_session();
-        }
-    }
-
-    pub fn on_file_dropped(&mut self, path: PathBuf, wake: Option<WakeCallback>) {
-        match classify_avatar_path(&path) {
-            Ok(entry) => {
-                self.avatar_load_seq = self.avatar_load_seq.wrapping_add(1);
-                let load_seq = self.avatar_load_seq;
-                self.avatar_loading = true;
-                let tx = self.avatar_load_tx.clone();
-                if let Err(err) = std::thread::Builder::new()
-                    .name("avatar-loader".to_string())
-                    .spawn(move || {
-                        let label = entry.label.clone();
-                        let result = load_avatar_entry(&entry)
-                            .map_err(|e| format_avatar_load_error_vietnamese(&label, &e));
-                        let _ = tx.send(AvatarLoadResult { load_seq, result });
-                        if let Some(cb) = wake {
-                            cb();
-                        }
-                    })
-                {
-                    self.avatar_loading = false;
-                    self.notice = Some(NoticeBanner {
-                        kind: NoticeKind::Warning,
-                        message: format!("Không thể khởi chạy tác vụ tải model: {err}"),
-                    });
-                }
-            }
-            Err(err) => {
-                self.notice = Some(NoticeBanner {
-                    kind: NoticeKind::Warning,
-                    message: format_avatar_load_error_vietnamese(
-                        &path.display().to_string(),
-                        &err,
-                    ),
-                });
-            }
-        }
-    }
-
-    pub fn poll_avatar_loads(&mut self) {
-        while let Ok(msg) = self.avatar_load_rx.try_recv() {
-            if msg.load_seq != self.avatar_load_seq {
-                continue;
-            }
-            self.avatar_loading = false;
-            match msg.result {
-                Ok(asset) => {
-                    self.apply_loaded_avatar_asset(asset);
-                    if self.runtime_cfg.startup_error.is_none()
-                        || self
-                            .notice
-                            .as_ref()
-                            .is_some_and(|n| n.kind != NoticeKind::Error)
-                    {
-                        self.notice = None;
-                    }
-                }
-                Err(message) => {
-                    self.notice = Some(NoticeBanner {
-                        kind: NoticeKind::Warning,
-                        message,
-                    });
-                }
-            }
         }
     }
 
@@ -602,17 +518,6 @@ impl AvatarAppState {
         self.avatar_animator.set_gaze_target(gaze);
     }
 
-    fn apply_loaded_avatar_asset(&mut self, asset: LoadedAvatarAsset) {
-        let (backend, snap) = build_avatar_backend_from_asset(asset, &self.avatar_pose);
-        self.avatar_backend = Some(backend);
-        self.latest_vrm_snapshot = snap;
-        if self.ui_state.connection == ConnectionPhase::Active
-            && let Some(sample) = self.last_global_cursor_sample
-        {
-            self.apply_global_cursor_sample(sample);
-        }
-    }
-
     fn sync_animator_activity(&mut self) {
         if self.ui_state.connection != ConnectionPhase::Active {
             self.last_global_cursor_at = None;
@@ -664,7 +569,7 @@ fn build_avatar_backend_from_asset(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 

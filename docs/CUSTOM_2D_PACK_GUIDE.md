@@ -41,12 +41,9 @@ avatars/
 > **Lưu ý:** Bạn có thể đặt ảnh `.png` cùng cấp với `avatar.json` hoặc trong thư mục con (ví dụ `layers/...`), miễn là đường dẫn trong `avatar.json` là đường dẫn tương đối hợp lệ.
 
 ### Cách sử dụng pack
-1. **Đặt vào thư mục `avatars/`:**
-   - Mặc định ứng dụng đọc từ thư mục `avatars/` nằm cùng cấp với tệp thực thi (hoặc thư mục cấu hình qua biến `GEHIHI_AVATAR_DIR`).
-   - Nếu `avatars/` chỉ có **1 model duy nhất**, ứng dụng tự động nạp model đó khi khởi động.
-   - Nếu `avatars/` có **từ 2 model trở lên**, hãy đặt `GEHIHI_AVATAR_MODEL` trong `.env` khớp với tên thư mục (ví dụ `mika_2d`) hoặc trường `name` trong `avatar.json` (không phân biệt hoa/thường ASCII).
-2. **Kéo thả trực tiếp (Drag & Drop):**
-   - Khi ứng dụng đang chạy, bạn có thể kéo thả trực tiếp **thư mục pack** hoặc tệp **`avatar.json`** vào cửa sổ nhân vật để nạp ngay lập tức.
+- Mặc định ứng dụng đọc từ thư mục `avatars/` nằm cùng cấp với tệp thực thi (hoặc thư mục cấu hình qua biến `GEHIHI_AVATAR_DIR`).
+- Nếu `avatars/` chỉ có **1 model duy nhất**, ứng dụng tự động nạp model đó khi khởi động.
+- Nếu `avatars/` có **từ 2 model trở lên**, hãy đặt `GEHIHI_AVATAR_MODEL` trong `.env` khớp với tên thư mục (ví dụ `mika_2d`) hoặc trường `name` trong `avatar.json` (không phân biệt hoa/thường ASCII).
 
 ---
 
