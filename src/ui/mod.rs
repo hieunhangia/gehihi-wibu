@@ -4,6 +4,7 @@ pub mod avatar_vrm;
 pub mod controller;
 pub mod gpu;
 pub mod icons;
+pub mod renderer;
 pub mod shell;
 pub mod theme;
 #[cfg(target_os = "linux")]

@@ -1,4 +1,4 @@
-use iced::wgpu;
+use wgpu;
 
 /// User preference for GPU adapter selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -73,7 +73,7 @@ impl GpuBackendKind {
     /// Return the `WGPU_BACKEND` environment value for primary native backends.
     ///
     /// Returns `None` for OpenGL, WebGPU, and Noop so we never force `WGPU_BACKEND=gl`,
-    /// which breaks transparent window backgrounds in `iced`.
+    /// which breaks transparent window backgrounds in `wgpu`.
     pub fn primary_env_name(self) -> Option<&'static str> {
         match self {
             Self::Dx12 => Some("dx12"),
@@ -180,11 +180,11 @@ fn device_tier_score(device_type: GpuDeviceKind, mode: GpuPreferenceMode) -> u8 
 
 fn backend_score(backend: GpuBackendKind, target_os: &str) -> u8 {
     match target_os {
-        // DX12 defaults to DxgiFromHwnd (Opaque only) in iced_wgpu 0.14, breaking window
-        // transparency on Windows, so Vulkan is preferred.
+        // Windows uses DX12 DirectComposition (`DxgiFromVisual` + `PreMultiplied`) for
+        // reliable per-pixel window transparency across NVIDIA/AMD/Intel GPUs.
         "windows" => match backend {
-            GpuBackendKind::Vulkan => 4,
-            GpuBackendKind::Dx12 => 3,
+            GpuBackendKind::Dx12 => 4,
+            GpuBackendKind::Vulkan => 3,
             GpuBackendKind::Gl => 1,
             _ => 0,
         },
@@ -246,7 +246,7 @@ pub struct GpuEnvPlan {
 pub fn build_env_plan_for_os<F>(
     selected: Option<&GpuAdapterCandidate>,
     mode: GpuPreferenceMode,
-    target_os: &str,
+    _target_os: &str,
     lookup_env: F,
 ) -> GpuEnvPlan
 where
@@ -278,16 +278,6 @@ where
         push_adapter_hints(&mut vars, "high");
     } else if mode == GpuPreferenceMode::Integrated && !adapter.is_software_renderer() {
         push_adapter_hints(&mut vars, "low");
-    } else if target_os == "windows"
-        && !adapter.is_software_renderer()
-        && adapter.backend == GpuBackendKind::Vulkan
-    {
-        if !adapter.name.trim().is_empty() && is_unset("WGPU_ADAPTER_NAME") {
-            vars.push(("WGPU_ADAPTER_NAME", adapter.name.clone()));
-        }
-        if is_unset("WGPU_BACKEND") {
-            vars.push(("WGPU_BACKEND", "vulkan".to_string()));
-        }
     }
 
     GpuEnvPlan { vars }
@@ -316,7 +306,7 @@ pub struct GpuProbeReport {
 }
 
 /// Probe available `wgpu` adapters on a temporary single-threaded runtime, verify driver
-/// usability, and apply `WGPU_*` environment hints before `iced` initializes.
+/// usability, and apply `WGPU_*` environment hints before `wgpu` initializes.
 pub fn configure_preferred_gpu_from_env() -> GpuProbeReport {
     let mode = GpuPreferenceMode::from_env();
 
@@ -423,20 +413,12 @@ pub fn configure_preferred_gpu_from_env() -> GpuProbeReport {
                 "Verified fallback GPU adapter"
             );
         }
-
-        if std::env::consts::OS == "windows" && adapter.backend == GpuBackendKind::Dx12 {
-            tracing::warn!(
-                name = %adapter.name,
-                device_type = ?adapter.device_type,
-                "No usable Vulkan adapter was verified on Windows; falling back to DX12 may render an opaque black window background under iced_wgpu"
-            );
-        }
     } else if mode == GpuPreferenceMode::Discrete {
         tracing::warn!(
-            "GEHIHI_GPU_MODE=discrete requested, but no GPU adapter passed verification; leaving iced defaults"
+            "GEHIHI_GPU_MODE=discrete requested, but no GPU adapter passed verification; leaving wgpu defaults"
         );
     } else {
-        tracing::warn!("No GPU adapter passed verification; leaving iced defaults");
+        tracing::warn!("No GPU adapter passed verification; leaving wgpu defaults");
     }
 
     let env_plan = build_env_plan_for_os(
@@ -585,7 +567,7 @@ mod tests {
         ];
         assert_eq!(
             rank_candidates_indices(&win_candidates, GpuPreferenceMode::Auto, "windows"),
-            vec![1, 2, 0]
+            vec![2, 1, 0]
         );
 
         let linux_candidates = vec![
@@ -779,50 +761,72 @@ mod tests {
     }
 
     #[test]
-    fn build_env_plan_for_os_windows_pins_vulkan_for_hardware_igpu_in_auto_mode() {
-        let integrated = make_candidate(
-            "Intel UHD Graphics",
-            GpuBackendKind::Vulkan,
-            GpuDeviceKind::IntegratedGpu,
-            "Intel",
-        );
+    fn build_env_plan_for_os_windows_leaves_auto_igpu_empty_for_dx12_default() {
+        for backend in [GpuBackendKind::Dx12, GpuBackendKind::Vulkan] {
+            let integrated = make_candidate(
+                "Intel UHD Graphics",
+                backend,
+                GpuDeviceKind::IntegratedGpu,
+                "Intel",
+            );
 
-        let plan = build_env_plan_for_os(
-            Some(&integrated),
-            GpuPreferenceMode::Auto,
+            let plan = build_env_plan_for_os(
+                Some(&integrated),
+                GpuPreferenceMode::Auto,
+                "windows",
+                |_| None,
+            );
+            assert!(plan.vars.is_empty());
+        }
+    }
+
+    #[test]
+    fn build_env_plan_for_os_windows_pins_dx12_for_discrete_and_integrated_modes() {
+        let discrete = make_candidate(
+            "NVIDIA GeForce RTX 4060",
+            GpuBackendKind::Dx12,
+            GpuDeviceKind::DiscreteGpu,
+            "NVIDIA",
+        );
+        let plan_discrete = build_env_plan_for_os(
+            Some(&discrete),
+            GpuPreferenceMode::Discrete,
             "windows",
             |_| None,
         );
         assert_eq!(
-            plan.vars,
+            plan_discrete.vars,
             vec![
-                ("WGPU_ADAPTER_NAME", "Intel UHD Graphics".to_string()),
-                ("WGPU_BACKEND", "vulkan".to_string()),
+                ("WGPU_POWER_PREF", "high".to_string()),
+                ("WGPU_ADAPTER_NAME", "NVIDIA GeForce RTX 4060".to_string()),
+                ("WGPU_BACKEND", "dx12".to_string()),
             ]
         );
-        assert!(!plan.vars.iter().any(|(k, _)| *k == "WGPU_POWER_PREF"));
-    }
 
-    #[test]
-    fn build_env_plan_for_os_windows_does_not_pin_dx12_for_igpu_in_auto_mode() {
-        let integrated_dx12 = make_candidate(
+        let integrated = make_candidate(
             "Intel UHD Graphics",
             GpuBackendKind::Dx12,
             GpuDeviceKind::IntegratedGpu,
             "Intel",
         );
-
-        let plan = build_env_plan_for_os(
-            Some(&integrated_dx12),
-            GpuPreferenceMode::Auto,
+        let plan_integrated = build_env_plan_for_os(
+            Some(&integrated),
+            GpuPreferenceMode::Integrated,
             "windows",
             |_| None,
         );
-        assert!(plan.vars.is_empty());
+        assert_eq!(
+            plan_integrated.vars,
+            vec![
+                ("WGPU_POWER_PREF", "low".to_string()),
+                ("WGPU_ADAPTER_NAME", "Intel UHD Graphics".to_string()),
+                ("WGPU_BACKEND", "dx12".to_string()),
+            ]
+        );
     }
 
     #[test]
-    fn build_env_plan_for_os_windows_does_not_pin_vulkan_for_software_renderer() {
+    fn build_env_plan_for_os_windows_does_not_pin_for_software_renderer() {
         let software_vulkan = make_candidate(
             "lavapipe",
             GpuBackendKind::Vulkan,
@@ -840,20 +844,21 @@ mod tests {
     }
 
     #[test]
-    fn build_env_plan_for_os_windows_respects_user_overrides_for_vulkan_igpu() {
-        let integrated = make_candidate(
-            "Intel UHD Graphics",
-            GpuBackendKind::Vulkan,
-            GpuDeviceKind::IntegratedGpu,
-            "Intel",
+    fn build_env_plan_for_os_windows_respects_user_overrides_for_dx12() {
+        let discrete = make_candidate(
+            "NVIDIA GeForce RTX 4060",
+            GpuBackendKind::Dx12,
+            GpuDeviceKind::DiscreteGpu,
+            "NVIDIA",
         );
 
         let plan = build_env_plan_for_os(
-            Some(&integrated),
-            GpuPreferenceMode::Auto,
+            Some(&discrete),
+            GpuPreferenceMode::Discrete,
             "windows",
             map_lookup(&[
-                ("WGPU_BACKEND", "dx12"),
+                ("WGPU_POWER_PREF", "low"),
+                ("WGPU_BACKEND", "vulkan"),
                 ("WGPU_ADAPTER_NAME", "CustomAdapter"),
             ]),
         );
