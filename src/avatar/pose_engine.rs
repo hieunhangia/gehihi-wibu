@@ -1,10 +1,144 @@
 use std::f32::consts::PI;
+use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 
+use crate::avatar::gestures::{GestureSample, sample_procedural_gesture};
 use crate::avatar::hands::{HandPose, HandSide, apply_hand_pose};
 use crate::avatar::humanoid::{BoneMask, ExpressionKey, HumanoidBone, NormalizedPose, RigCalibration};
-use crate::avatar::state::AvatarPose;
+use crate::avatar::state::{AvatarGesture, AvatarPose};
+use crate::avatar::vrma::{VrmaClip, VrmaLibrary};
+
+#[derive(Debug, Clone)]
+struct ActiveVrmaSlot {
+    clip: Arc<VrmaClip>,
+    elapsed: f32,
+    looping: bool,
+    weight: f32,
+    fade_in_sec: f32,
+    fade_out_sec: f32,
+    fading_out: bool,
+    is_explicit: bool,
+}
+
+impl ActiveVrmaSlot {
+    fn new(
+        clip: Arc<VrmaClip>,
+        looping: bool,
+        fade_in_sec: f32,
+        fade_out_sec: f32,
+        is_explicit: bool,
+    ) -> Self {
+        let initial_weight = if fade_in_sec <= 1e-4 { 1.0 } else { 0.0 };
+        Self {
+            clip,
+            elapsed: 0.0,
+            looping,
+            weight: initial_weight,
+            fade_in_sec,
+            fade_out_sec,
+            fading_out: false,
+            is_explicit,
+        }
+    }
+
+    fn step(&mut self, dt: f32) -> bool {
+        if dt > 0.0 {
+            self.elapsed += dt;
+            if self.fading_out {
+                let rate = 1.0 / self.fade_out_sec.max(0.001);
+                self.weight = (self.weight - dt * rate).max(0.0);
+            } else if !self.looping && self.clip.duration_sec > 0.0 {
+                let fade_in = if self.fade_in_sec > 1e-4 {
+                    (self.elapsed / self.fade_in_sec).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let remaining = (self.clip.duration_sec - self.elapsed).max(0.0);
+                let fade_out = if self.fade_out_sec > 1e-4 {
+                    (remaining / self.fade_out_sec).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                self.weight = fade_in.min(fade_out);
+            } else if self.fade_in_sec > 1e-4 {
+                self.weight = (self.weight + dt / self.fade_in_sec).clamp(0.0, 1.0);
+            } else {
+                self.weight = 1.0;
+            }
+        }
+
+        let finished_fade = self.fading_out && self.weight <= 0.0;
+        let finished_oneshot = !self.looping && self.elapsed >= self.clip.duration_sec;
+        !(finished_fade || finished_oneshot)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VrmaPlayer {
+    vrma_library: Arc<VrmaLibrary>,
+    idle_clip_time: f32,
+    active_clip: Option<ActiveVrmaSlot>,
+    prev_clip: Option<ActiveVrmaSlot>,
+    last_triggered_gesture: AvatarGesture,
+}
+
+impl Default for VrmaPlayer {
+    fn default() -> Self {
+        Self {
+            vrma_library: Arc::new(VrmaLibrary::new()),
+            idle_clip_time: 0.0,
+            active_clip: None,
+            prev_clip: None,
+            last_triggered_gesture: AvatarGesture::None,
+        }
+    }
+}
+
+impl VrmaPlayer {
+    fn start_clip(
+        &mut self,
+        clip: Arc<VrmaClip>,
+        looping: bool,
+        fade_in_sec: f32,
+        fade_out_sec: f32,
+        is_explicit: bool,
+    ) {
+        if let Some(mut old) = self.active_clip.take() {
+            old.fading_out = true;
+            self.prev_clip = Some(old);
+        }
+        self.active_clip = Some(ActiveVrmaSlot::new(
+            clip,
+            looping,
+            fade_in_sec,
+            fade_out_sec,
+            is_explicit,
+        ));
+    }
+
+    fn step(&mut self, dt: f32) {
+        if dt > 0.0 && self.vrma_library.get("idle").is_some() {
+            self.idle_clip_time += dt;
+        }
+        if let Some(slot) = &mut self.active_clip
+            && !slot.step(dt)
+        {
+            self.active_clip = None;
+        }
+        if let Some(slot) = &mut self.prev_clip
+            && !slot.step(dt)
+        {
+            self.prev_clip = None;
+        }
+    }
+
+    fn overlay_weight(&self) -> f32 {
+        let a = self.active_clip.as_ref().map_or(0.0, |s| s.weight);
+        let p = self.prev_clip.as_ref().map_or(0.0, |s| s.weight);
+        a.max(p).clamp(0.0, 1.0)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct VrmPoseEngine {
@@ -15,6 +149,7 @@ pub struct VrmPoseEngine {
     speech_energy: f32,
     speech_gesture_phase: f32,
     weight_shift_phase: f32,
+    vrma: VrmaPlayer,
 }
 
 impl Default for VrmPoseEngine {
@@ -33,7 +168,34 @@ impl VrmPoseEngine {
             speech_energy: 0.0,
             speech_gesture_phase: 0.0,
             weight_shift_phase: 0.0,
+            vrma: VrmaPlayer::default(),
         }
+    }
+
+    pub fn set_vrma_library(&mut self, library: Arc<VrmaLibrary>) {
+        self.vrma.vrma_library = library;
+    }
+
+    pub fn play_vrma_clip(&mut self, name: &str, looping: bool) -> bool {
+        let Some(clip) = self.vrma.vrma_library.get(name) else {
+            tracing::debug!(clip_name = name, "VRMA clip not found in library");
+            return false;
+        };
+        self.vrma.start_clip(Arc::clone(clip), looping, 0.18, 0.22, true);
+        true
+    }
+
+    pub fn stop_vrma_clip(&mut self) {
+        if let Some(slot) = &mut self.vrma.active_clip {
+            slot.fading_out = true;
+        }
+    }
+
+    pub fn active_vrma_clip_name(&self) -> Option<&str> {
+        self.vrma
+            .active_clip
+            .as_ref()
+            .map(|slot| slot.clip.name.as_str())
     }
 
     /// Deterministic static natural relaxed standing pose (Layer 0 baseline).
@@ -180,18 +342,48 @@ impl VrmPoseEngine {
             }
         }
 
-        // Layer 0: Natural relaxed default stance
+        // Auto-trigger matching <gesture>.vrma if present in library (without clobbering active explicit clip)
+        if pose.gesture != self.vrma.last_triggered_gesture {
+            self.vrma.last_triggered_gesture = pose.gesture;
+            let can_auto_trigger = self
+                .vrma
+                .active_clip
+                .as_ref()
+                .is_none_or(|s| !s.is_explicit || s.fading_out);
+            if can_auto_trigger
+                && pose.gesture != AvatarGesture::None
+                && let Some(clip) = self.vrma.vrma_library.get(pose.gesture.as_str())
+            {
+                self.vrma
+                    .start_clip(Arc::clone(clip), false, 0.18, 0.22, false);
+            }
+        }
+        self.vrma.step(dt);
+        let vrma_overlay_weight = self.vrma.overlay_weight();
+        let mut vrma_expr = NormalizedPose::default();
+
+        // Layer 0: Natural relaxed default stance (or idle.vrma if present)
         let mut out = Self::build_default_standing_pose();
         if has_chest && !has_upper_chest {
             out.set_bone(HumanoidBone::Chest, Quat::from_rotation_x(-0.016));
         } else if !has_chest && has_upper_chest {
             out.set_bone(HumanoidBone::UpperChest, Quat::from_rotation_x(-0.016));
         }
+        let has_idle_vrma = if let Some(idle_clip) = self.vrma.vrma_library.get("idle") {
+            let idle_vrma =
+                idle_clip.sample(self.vrma.idle_clip_time, true, calibration.hips_rest_height);
+            out.blend_override(&idle_vrma, 1.0, idle_vrma.bone_mask);
+            vrma_expr.blend_expressions_max(&idle_vrma, 1.0);
+            true
+        } else {
+            false
+        };
 
         let focused_w = sanitize_unit(pose.emotion_weights.focused);
 
         // Layer 1: Living idle & multi-phase organic micro-motion (additive)
         {
+            let idle_scale = if has_idle_vrma { 0.35 } else { 1.0 };
             let mut idle = NormalizedPose::default();
             let breath_delta = breath - 0.5;
             let breath_lag =
@@ -265,23 +457,53 @@ impl VrmPoseEngine {
                 Quat::from_rotation_z(-micro_wrist * 0.85),
             );
 
-            out.blend_additive(&idle, 1.0, BoneMask::ALL);
+            out.blend_additive(&idle, idle_scale, BoneMask::ALL);
 
-            // Subtle breath-coupled finger curl modulation
-            let finger_mod = breath_delta * 0.04;
-            let mut l_hand = HandPose::relaxed();
-            l_hand.index.proximal_curl += finger_mod;
-            l_hand.middle.proximal_curl += finger_mod;
-            l_hand.ring.proximal_curl += finger_mod;
-            l_hand.little.proximal_curl += finger_mod;
-            let mut r_hand = l_hand;
-            r_hand.index.proximal_curl += 0.02;
-            r_hand.middle.intermediate_curl += 0.02;
-            apply_hand_pose(&mut out, HandSide::Left, &l_hand);
-            apply_hand_pose(&mut out, HandSide::Right, &r_hand);
+            if !has_idle_vrma {
+                // Subtle breath-coupled finger curl modulation
+                let finger_mod = breath_delta * 0.04;
+                let mut l_hand = HandPose::relaxed();
+                l_hand.index.proximal_curl += finger_mod;
+                l_hand.middle.proximal_curl += finger_mod;
+                l_hand.ring.proximal_curl += finger_mod;
+                l_hand.little.proximal_curl += finger_mod;
+                let mut r_hand = l_hand;
+                r_hand.index.proximal_curl += 0.02;
+                r_hand.middle.intermediate_curl += 0.02;
+                apply_hand_pose(&mut out, HandSide::Left, &l_hand);
+                apply_hand_pose(&mut out, HandSide::Right, &r_hand);
+            }
         }
 
-        let activity_arm_atten = (1.0 - wave) * (1.0 - shrug);
+        let active_gesture_arm_w = if !matches!(
+            pose.gesture,
+            AvatarGesture::None
+                | AvatarGesture::Nod
+                | AvatarGesture::ShakeHead
+                | AvatarGesture::TiltHead
+        ) {
+            sanitize_unit(pose.gesture_weight)
+        } else {
+            0.0
+        };
+        let prev_gesture_arm_w = if !matches!(
+            pose.prev_gesture,
+            AvatarGesture::None
+                | AvatarGesture::Nod
+                | AvatarGesture::ShakeHead
+                | AvatarGesture::TiltHead
+        ) {
+            sanitize_unit(pose.prev_gesture_weight)
+        } else {
+            0.0
+        };
+        let max_gesture_arm_weight = active_gesture_arm_w
+            .max(prev_gesture_arm_w)
+            .max(wave)
+            .max(shrug)
+            .clamp(0.0, 1.0);
+        let activity_arm_atten =
+            ((1.0 - max_gesture_arm_weight) * (1.0 - vrma_overlay_weight)).clamp(0.0, 1.0);
 
         // Layer 2: Activity body language (Listening, Thinking, Speaking)
         let listening_w = self.listening_weight.clamp(0.0, 1.0);
@@ -499,99 +721,78 @@ impl VrmPoseEngine {
 
             if surprised > 0.2 {
                 let s_hand = HandPose::relaxed().lerp(HandPose::open_palm(), surprised);
-                apply_hand_pose(&mut out, HandSide::Left, &s_hand);
-                if wave < 0.2 {
+                if max_gesture_arm_weight < 0.2 && vrma_overlay_weight < 0.2 {
+                    apply_hand_pose(&mut out, HandSide::Left, &s_hand);
                     apply_hand_pose(&mut out, HandSide::Right, &s_hand);
                 }
             } else if happy_exc > 0.35 {
                 let h_hand = HandPose::relaxed().lerp(HandPose::open_palm(), happy_exc * 0.6);
-                apply_hand_pose(&mut out, HandSide::Left, &h_hand);
-                if wave < 0.2 && thinking_w < 0.2 {
-                    apply_hand_pose(&mut out, HandSide::Right, &h_hand);
+                if max_gesture_arm_weight < 0.2 && vrma_overlay_weight < 0.2 {
+                    apply_hand_pose(&mut out, HandSide::Left, &h_hand);
+                    if thinking_w < 0.2 {
+                        apply_hand_pose(&mut out, HandSide::Right, &h_hand);
+                    }
                 }
             }
         }
 
-        // Layer 4: One-shot gestures (Shrug, Wave)
-        if shrug > 0.001 {
-            let mut shrug_pose = NormalizedPose {
-                hips_translation: Vec3::new(0.0, -0.010, 0.0),
-                ..Default::default()
-            };
-            shrug_pose.set_bone(HumanoidBone::LeftShoulder, Quat::from_rotation_z(0.18));
-            shrug_pose.set_bone(HumanoidBone::RightShoulder, Quat::from_rotation_z(-0.18));
-            shrug_pose.set_bone(
-                HumanoidBone::LeftUpperArm,
-                Quat::from_rotation_z(-1.14) * Quat::from_rotation_y(-0.18),
-            );
-            shrug_pose.set_bone(
-                HumanoidBone::RightUpperArm,
-                Quat::from_rotation_z(1.14) * Quat::from_rotation_y(0.18),
-            );
-            shrug_pose.set_bone(
-                HumanoidBone::LeftLowerArm,
-                Quat::from_rotation_y(-1.05) * Quat::from_rotation_z(0.15),
-            );
-            shrug_pose.set_bone(
-                HumanoidBone::RightLowerArm,
-                Quat::from_rotation_y(1.05) * Quat::from_rotation_z(-0.15),
-            );
-            // Supinate palms upward
-            shrug_pose.set_bone(
-                HumanoidBone::LeftHand,
-                Quat::from_rotation_x(-0.65) * Quat::from_rotation_z(-0.12),
-            );
-            shrug_pose.set_bone(
-                HumanoidBone::RightHand,
-                Quat::from_rotation_x(0.65) * Quat::from_rotation_z(0.12),
-            );
-            apply_hand_pose(&mut shrug_pose, HandSide::Left, &HandPose::open_palm());
-            apply_hand_pose(&mut shrug_pose, HandSide::Right, &HandPose::open_palm());
-
-            out.blend_override(
-                &shrug_pose,
-                shrug,
-                BoneMask::LEFT_ARM
-                    .union(BoneMask::RIGHT_ARM)
-                    .union(BoneMask::LEFT_FINGERS)
-                    .union(BoneMask::RIGHT_FINGERS),
-            );
-        }
-
-        if wave > 0.001 {
-            let mut wave_pose = NormalizedPose::default();
-            let wave_osc = wave_phase.sin() * 0.34 * wave;
-            let wrist_lag = (wave_phase - 0.55).sin() * 0.24 * wave;
-
-            wave_pose.set_bone(
-                HumanoidBone::RightUpperArm,
-                Quat::from_rotation_y(0.42) * Quat::from_rotation_z(-0.48),
-            );
-            wave_pose.set_bone(
-                HumanoidBone::RightLowerArm,
-                Quat::from_rotation_z(-1.15 + wave_osc) * Quat::from_rotation_y(0.18),
-            );
-            wave_pose.set_bone(
-                HumanoidBone::RightHand,
-                Quat::from_rotation_z(wrist_lag) * Quat::from_rotation_y(0.12),
-            );
-            apply_hand_pose(&mut wave_pose, HandSide::Right, &HandPose::wave_open());
-
-            out.blend_override(
-                &wave_pose,
-                wave,
-                BoneMask::RIGHT_ARM.union(BoneMask::RIGHT_FINGERS),
-            );
-
-            // Subtle counter-lean in Chest & LeftUpperArm for natural balance
-            let mut wave_balance = NormalizedPose::default();
-            wave_balance.set_bone(HumanoidBone::Chest, Quat::from_rotation_z(0.04));
-            wave_balance.set_bone(HumanoidBone::LeftUpperArm, Quat::from_rotation_z(-0.04));
-            out.blend_additive(
-                &wave_balance,
-                wave,
-                BoneMask::TORSO.union(BoneMask::LEFT_ARM),
-            );
+        // Layer 4: Dual-slot Gestures & VRMA Overlay
+        if self.vrma.active_clip.is_some() || self.vrma.prev_clip.is_some() {
+            if let Some(prev_slot) = &self.vrma.prev_clip
+                && prev_slot.weight > 0.001
+            {
+                let sampled = prev_slot.clip.sample(
+                    prev_slot.elapsed,
+                    prev_slot.looping,
+                    calibration.hips_rest_height,
+                );
+                out.blend_override(&sampled, prev_slot.weight, sampled.bone_mask);
+                vrma_expr.blend_expressions_max(&sampled, prev_slot.weight);
+            }
+            if let Some(active_slot) = &self.vrma.active_clip
+                && active_slot.weight > 0.001
+            {
+                let sampled = active_slot.clip.sample(
+                    active_slot.elapsed,
+                    active_slot.looping,
+                    calibration.hips_rest_height,
+                );
+                out.blend_override(&sampled, active_slot.weight, sampled.bone_mask);
+                vrma_expr.blend_expressions_max(&sampled, active_slot.weight);
+            }
+        } else {
+            if pose.prev_gesture != AvatarGesture::None
+                && pose.prev_gesture_weight > 0.001
+                && let Some(sample) = sample_procedural_gesture(
+                    pose.prev_gesture,
+                    pose.prev_gesture_progress,
+                    None,
+                )
+            {
+                apply_gesture_sample(&mut out, &sample, sanitize_unit(pose.prev_gesture_weight));
+            }
+            if pose.gesture != AvatarGesture::None
+                && pose.gesture_weight > 0.001
+                && let Some(sample) =
+                    sample_procedural_gesture(pose.gesture, pose.gesture_progress, None)
+            {
+                apply_gesture_sample(&mut out, &sample, sanitize_unit(pose.gesture_weight));
+            }
+            // Legacy direct test inputs (when AvatarPose is constructed directly without AvatarAnimator)
+            if pose.gesture == AvatarGesture::None {
+                if wave > 0.001
+                    && let Some(sample) =
+                        sample_procedural_gesture(AvatarGesture::Wave, 0.5, Some(wave_phase))
+                {
+                    apply_gesture_sample(&mut out, &sample, wave);
+                }
+                if shrug > 0.001
+                    && let Some(sample) =
+                        sample_procedural_gesture(AvatarGesture::Shrug, 0.5, None)
+                {
+                    apply_gesture_sample(&mut out, &sample, shrug);
+                }
+            }
         }
 
         // Layer 5: Gaze, Head/Neck/Chest coupling, Jaw & Facial Expressions
@@ -674,7 +875,25 @@ impl VrmPoseEngine {
             out.set_expression(ExpressionKey::LookDown, (-eye_y).max(0.0));
         }
 
+        // Merge any VRMA expression tracks on top via max so they are never wiped by Layer 5
+        // while live lip-sync, blink, and AvatarEmotion remain active.
+        out.blend_expressions_max(&vrma_expr, 1.0);
+
         out
+    }
+}
+
+#[inline]
+fn apply_gesture_sample(out: &mut NormalizedPose, sample: &GestureSample, weight: f32) {
+    let w = (weight * sample.blend_weight).clamp(0.0, 1.0);
+    if w <= 0.001 {
+        return;
+    }
+    if !sample.override_mask.is_empty() {
+        out.blend_override(&sample.pose, w, sample.override_mask);
+    }
+    if !sample.additive_mask.is_empty() {
+        out.blend_additive(&sample.additive_delta, w, sample.additive_mask);
     }
 }
 
@@ -907,5 +1126,213 @@ mod tests {
             (max_hips_x - min_hips_x) > 0.005,
             "expected continuous weight shift across 10s idle"
         );
+    }
+
+    fn make_test_vrma_clip(name: &str, duration_sec: f32, angle_z: f32) -> VrmaClip {
+        use crate::avatar::vrma::{QuatTrack, VrmaBoneTrack, VrmaInterpolation};
+        let q = Quat::from_rotation_z(angle_z);
+        VrmaClip {
+            name: name.to_string(),
+            duration_sec,
+            bone_mask: BoneMask::from_bone(HumanoidBone::RightUpperArm),
+            bone_tracks: vec![VrmaBoneTrack {
+                bone: HumanoidBone::RightUpperArm,
+                rotation: QuatTrack {
+                    times: vec![0.0, duration_sec],
+                    values: vec![q.into(), q.into()],
+                    interpolation: VrmaInterpolation::Linear,
+                },
+                parent_rest_world_rot: Quat::IDENTITY,
+                node_rest_world_rot_inv: Quat::IDENTITY,
+            }],
+            hips_translation: None,
+            expression_tracks: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mid_gesture_crossfade_has_bounded_per_frame_angular_delta() {
+        use crate::avatar::state::{AvatarAnimator, AvatarEmotion, AvatarStateCommand};
+        let cal = test_calibration();
+        let mut anim = AvatarAnimator::with_seed(11);
+        let mut engine = VrmPoseEngine::new();
+        let dt = 1.0 / 60.0;
+
+        anim.apply_command(AvatarStateCommand {
+            emotion: AvatarEmotion::Neutral,
+            gesture: AvatarGesture::Wave,
+            ..Default::default()
+        });
+        let mut prev_pose = engine.evaluate(&anim.step(dt), &cal, dt);
+        for _ in 0..25 {
+            prev_pose = engine.evaluate(&anim.step(dt), &cal, dt);
+        }
+
+        // Interrupt Wave with Cheer mid-way
+        anim.apply_command(AvatarStateCommand {
+            emotion: AvatarEmotion::Neutral,
+            gesture: AvatarGesture::Cheer,
+            ..Default::default()
+        });
+
+        let arm_bones = [
+            HumanoidBone::LeftUpperArm,
+            HumanoidBone::LeftLowerArm,
+            HumanoidBone::RightUpperArm,
+            HumanoidBone::RightLowerArm,
+        ];
+        let mut max_delta = 0.0f32;
+        for _ in 0..30 {
+            let cur_pose = engine.evaluate(&anim.step(dt), &cal, dt);
+            for bone in arm_bones {
+                let d = prev_pose.bone_rotations[bone.index()]
+                    .angle_between(cur_pose.bone_rotations[bone.index()]);
+                max_delta = max_delta.max(d);
+            }
+            prev_pose = cur_pose;
+        }
+        assert!(
+            max_delta < 0.35,
+            "expected smooth crossfade without single-frame snap, max_delta={max_delta}"
+        );
+    }
+
+    #[test]
+    fn vrma_auto_override_plays_clip_and_preserves_unmasked_bones_and_lipsync() {
+        use crate::avatar::lipsync::VowelWeights;
+        use crate::avatar::vrma::{Vec3Track, VrmaExpressionTrack, VrmaInterpolation};
+        let cal = test_calibration();
+        let mut engine = VrmPoseEngine::new();
+        let mut lib = VrmaLibrary::new();
+        let mut clip = make_test_vrma_clip("wave", 1.0, -0.4);
+        clip.expression_tracks.push(VrmaExpressionTrack {
+            key: ExpressionKey::Happy,
+            weight_track: Vec3Track {
+                times: vec![0.0, 1.0],
+                values: vec![Vec3::new(0.85, 0.0, 0.0), Vec3::new(0.85, 0.0, 0.0)],
+                interpolation: VrmaInterpolation::Linear,
+            },
+        });
+        lib.insert("wave", Arc::new(clip));
+        engine.set_vrma_library(Arc::new(lib));
+
+        let dt = 1.0 / 60.0;
+        let base = engine.evaluate(&AvatarPose::default(), &cal, dt);
+        let base_left_arm = base.bone_rotations[HumanoidBone::LeftUpperArm.index()];
+
+        let wave_pose = AvatarPose {
+            gesture: AvatarGesture::Wave,
+            gesture_progress: 0.3,
+            gesture_weight: 1.0,
+            vowels: VowelWeights {
+                aa: 0.85,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut mid = base;
+        for _ in 0..20 {
+            mid = engine.evaluate(&wave_pose, &cal, dt);
+        }
+        assert_eq!(engine.active_vrma_clip_name(), Some("wave"));
+        // Unmasked left upper arm stays near natural standing pose
+        assert!(
+            mid.bone_rotations[HumanoidBone::LeftUpperArm.index()].angle_between(base_left_arm)
+                < 0.15
+        );
+        // VRMA expression track (Happy) is preserved alongside live lip-sync (Aa)
+        assert!(
+            mid.expression(ExpressionKey::Happy) > 0.75,
+            "expected VRMA Happy expression > 0.75, got {}",
+            mid.expression(ExpressionKey::Happy)
+        );
+        assert!((mid.expression(ExpressionKey::Aa) - 0.85).abs() < 1e-4);
+    }
+
+    #[test]
+    fn explicit_play_vrma_clip_is_not_clobbered_by_auto_gesture() {
+        let cal = test_calibration();
+        let mut engine = VrmPoseEngine::new();
+        let mut lib = VrmaLibrary::new();
+        lib.insert("custom_dance", Arc::new(make_test_vrma_clip("custom_dance", 1.2, 0.5)));
+        lib.insert("wave", Arc::new(make_test_vrma_clip("wave", 1.0, -0.4)));
+        engine.set_vrma_library(Arc::new(lib));
+
+        assert!(engine.play_vrma_clip("custom_dance", false));
+        let wave_pose = AvatarPose {
+            gesture: AvatarGesture::Wave,
+            gesture_progress: 0.3,
+            gesture_weight: 1.0,
+            ..Default::default()
+        };
+        let dt = 1.0 / 60.0;
+        for _ in 0..15 {
+            let _ = engine.evaluate(&wave_pose, &cal, dt);
+        }
+        assert_eq!(engine.active_vrma_clip_name(), Some("custom_dance"));
+    }
+
+    #[test]
+    fn bow_and_cheer_shift_hips_translation_y() {
+        let cal = test_calibration();
+        let mut engine = VrmPoseEngine::new();
+        let dt = 1.0 / 60.0;
+        let baseline = engine.evaluate(&AvatarPose::default(), &cal, dt);
+
+        let bow_pose = AvatarPose {
+            gesture: AvatarGesture::Bow,
+            gesture_progress: 0.5,
+            gesture_weight: 1.0,
+            ..Default::default()
+        };
+        let bow_eval = engine.evaluate(&bow_pose, &cal, 0.0);
+        assert!(
+            bow_eval.hips_translation.y < baseline.hips_translation.y - 0.01,
+            "expected Bow to lower hips_translation.y: bow={} vs base={}",
+            bow_eval.hips_translation.y,
+            baseline.hips_translation.y
+        );
+
+        let cheer_pose = AvatarPose {
+            gesture: AvatarGesture::Cheer,
+            gesture_progress: 0.375, // sin(1.5*PI).abs() == 1.0 peak bounce
+            gesture_weight: 1.0,
+            ..Default::default()
+        };
+        let cheer_eval = engine.evaluate(&cheer_pose, &cal, 0.0);
+        assert!(
+            cheer_eval.hips_translation.y > baseline.hips_translation.y + 0.01,
+            "expected Cheer to raise hips_translation.y: cheer={} vs base={}",
+            cheer_eval.hips_translation.y,
+            baseline.hips_translation.y
+        );
+    }
+
+    #[test]
+    fn explicit_play_vrma_clip_blends_and_unknown_clip_returns_false() {
+        let cal = test_calibration();
+        let mut engine = VrmPoseEngine::new();
+        let mut lib = VrmaLibrary::new();
+        lib.insert("custom_dance", Arc::new(make_test_vrma_clip("custom_dance", 0.6, 0.5)));
+        engine.set_vrma_library(Arc::new(lib));
+
+        assert!(!engine.play_vrma_clip("nonexistent", false));
+        assert_eq!(engine.active_vrma_clip_name(), None);
+
+        assert!(engine.play_vrma_clip("custom_dance", false));
+        assert_eq!(engine.active_vrma_clip_name(), Some("custom_dance"));
+
+        let dt = 1.0 / 60.0;
+        for _ in 0..20 {
+            let _ = engine.evaluate(&AvatarPose::default(), &cal, dt);
+        }
+        assert_eq!(engine.active_vrma_clip_name(), Some("custom_dance"));
+
+        // Run past 0.6s duration so one-shot clip fades out and clears
+        for _ in 0..30 {
+            let _ = engine.evaluate(&AvatarPose::default(), &cal, dt);
+        }
+        assert_eq!(engine.active_vrma_clip_name(), None);
     }
 }

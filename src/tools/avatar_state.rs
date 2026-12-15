@@ -16,7 +16,7 @@ pub const AVATAR_STATE_SYSTEM_INSTRUCTION: &str = "\
 Em có một avatar 2D/3D sống động hiển thị trực tiếp trên màn hình máy tính của senpai. \
 Hãy gọi công cụ set_avatar_state một cách tự nhiên khi cảm xúc, tâm trạng hoặc trạng thái hoạt động của em thực sự thay đổi \
 (ví dụ: happy, excited, thinking, focused, playful, surprised, concerned, confused, sad, neutral) \
-hoặc khi một cử chỉ ngắn (nod, shake_head, tilt_head, wave, shrug) phù hợp với câu nói. \
+hoặc khi một cử chỉ ngắn (nod, shake_head, tilt_head, wave, shrug, bow, cheer, think, point, clap, stretch, shy, peace, salute, thumbs_up) phù hợp với câu nói. \
 Không gọi dồn dập ở mọi câu ngắn; hãy chọn mức intensity tự nhiên (0.3-0.6 cho trò chuyện thường ngày, 0.7-1.0 khi phản ứng mạnh). \
 Tuyệt đối không đọc tên công cụ, tên cảm xúc tiếng Anh, hay nói thành lời rằng em đang đổi biểu cảm.";
 
@@ -56,7 +56,7 @@ pub fn parse_avatar_state_args(args: &Value) -> Result<AvatarStateCommand, Strin
             };
             let Some(parsed) = AvatarGesture::from_str_loose(gesture_raw) else {
                 return Err(format!(
-                    "Unknown 'gesture' value '{gesture_raw}'. Expected one of: none, nod, shake_head, tilt_head, wave, shrug."
+                    "Unknown 'gesture' value '{gesture_raw}'. Expected one of: none, nod, shake_head, tilt_head, wave, shrug, bow, cheer, think, point, clap, stretch, shy, peace, salute, thumbs_up."
                 ));
             };
             parsed
@@ -80,11 +80,29 @@ pub fn parse_avatar_state_args(args: &Value) -> Result<AvatarStateCommand, Strin
         }
     };
 
+    let animation_clip = match obj.get("animation_clip") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let Some(raw) = v.as_str() else {
+                return Err(
+                    "Invalid 'animation_clip' argument: expected a string.".to_string()
+                );
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    };
+
     Ok(AvatarStateCommand {
         emotion,
         intensity,
         gesture,
         duration_sec,
+        animation_clip,
     })
 }
 
@@ -149,6 +167,10 @@ impl Tool for SetAvatarStateTool {
                         "minimum": 1.0,
                         "maximum": 15.0,
                         "description": "Hold duration in seconds in [1.0, 15.0] before relaxing toward neutral (default 5.0)."
+                    },
+                    "animation_clip": {
+                        "type": "string",
+                        "description": "Optional custom .vrma clip name (from avatars/animations/) to play once."
                     }
                 },
                 "required": ["emotion"]
@@ -180,14 +202,18 @@ impl Tool for SetAvatarStateTool {
                 Err(msg) => return ToolOutcome::err(msg),
             };
 
-            let _ = self.tx.send(cmd);
-            ToolOutcome::ok(json!({
+            let _ = self.tx.send(cmd.clone());
+            let mut resp = json!({
                 "ok": true,
                 "emotion": cmd.emotion.as_str(),
                 "intensity": cmd.intensity,
                 "gesture": cmd.gesture.as_str(),
                 "duration_sec": cmd.duration_sec,
-            }))
+            });
+            if let Some(clip) = cmd.animation_clip {
+                resp["animation_clip"] = json!(clip);
+            }
+            ToolOutcome::ok(resp)
         })
     }
 }
@@ -214,7 +240,8 @@ mod tests {
 
         let props = decl.parameters["properties"].as_object().unwrap();
         assert_eq!(props["emotion"]["enum"].as_array().unwrap().len(), 10);
-        assert_eq!(props["gesture"]["enum"].as_array().unwrap().len(), 6);
+        assert_eq!(props["gesture"]["enum"].as_array().unwrap().len(), 16);
+        assert!(props.contains_key("animation_clip"));
     }
 
     #[tokio::test]
@@ -293,6 +320,8 @@ mod tests {
             json!({ "emotion": "happy", "gesture": 123 }),
             json!({ "emotion": "happy", "intensity": "high" }),
             json!({ "emotion": "happy", "duration_sec": "5" }),
+            json!({ "emotion": "happy", "animation_clip": 42 }),
+            json!({ "emotion": "happy", "animation_clip": true }),
         ];
 
         for args in invalid_cases {
@@ -314,5 +343,40 @@ mod tests {
             .await;
         assert!(!outcome.failed);
         assert_eq!(outcome.response["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn new_gestures_and_animation_clip_parse_cleanly() {
+        let (tool, mut rx) = SetAvatarStateTool::with_channel(8);
+        for (raw, expected) in [
+            ("bow", AvatarGesture::Bow),
+            ("peace", AvatarGesture::Peace),
+            ("thumbs_up", AvatarGesture::ThumbsUp),
+        ] {
+            let outcome = tool
+                .execute(&json!({
+                    "emotion": "happy",
+                    "gesture": raw,
+                    "animation_clip": "  custom_dance  "
+                }))
+                .await;
+            assert!(!outcome.failed);
+            assert_eq!(outcome.response["gesture"], raw);
+            assert_eq!(outcome.response["animation_clip"], "custom_dance");
+            let cmd = rx.try_recv().unwrap();
+            assert_eq!(cmd.gesture, expected);
+            assert_eq!(cmd.animation_clip.as_deref(), Some("custom_dance"));
+        }
+
+        let empty_clip = tool
+            .execute(&json!({
+                "emotion": "neutral",
+                "animation_clip": "   "
+            }))
+            .await;
+        assert!(!empty_clip.failed);
+        assert!(empty_clip.response.get("animation_clip").is_none());
+        let cmd = rx.try_recv().unwrap();
+        assert_eq!(cmd.animation_clip, None);
     }
 }

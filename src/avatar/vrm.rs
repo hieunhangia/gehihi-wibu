@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::avatar::pose_engine::VrmPoseEngine;
 use crate::avatar::spring::{SpringBoneRuntime, SpringBoneSystem, parse_spring_system};
 use crate::avatar::state::AvatarPose;
+use crate::avatar::vrma::VrmaLibrary;
 
 pub use crate::avatar::humanoid::{
     BoneMask, ExpressionKey, HumanoidBone, NormalizedPose, RigCalibration,
@@ -1561,6 +1562,22 @@ impl VrmRigState {
 
     pub fn latest_snapshot(&self) -> Arc<VrmFrameSnapshot> {
         Arc::clone(&self.latest)
+    }
+
+    pub fn set_vrma_library(&mut self, library: Arc<VrmaLibrary>) {
+        self.pose_engine.set_vrma_library(library);
+    }
+
+    pub fn play_vrma_clip(&mut self, name: &str, looping: bool) -> bool {
+        self.pose_engine.play_vrma_clip(name, looping)
+    }
+
+    pub fn stop_vrma_clip(&mut self) {
+        self.pose_engine.stop_vrma_clip();
+    }
+
+    pub fn active_vrma_clip_name(&self) -> Option<&str> {
+        self.pose_engine.active_vrma_clip_name()
     }
 
     fn ensure_scratch_buffers(&mut self, model: &VrmModel) {

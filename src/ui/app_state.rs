@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 
 use crate::avatar::{
     AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarPose, GazeTarget, LipSyncSample,
-    LoadedAvatarAsset, LoadedAvatarPack2D, VrmFrameSnapshot, VrmModel, VrmRigState,
+    LoadedAvatarAsset, LoadedAvatarPack2D, VrmFrameSnapshot, VrmModel, VrmRigState, VrmaLibrary,
     format_avatar_load_error_vietnamese, load_avatar_entry,
 };
 use crate::cursor::{
@@ -30,6 +30,7 @@ pub struct AvatarAppState {
     avatar_pose: AvatarPose,
     avatar_anchor: AvatarAnchor,
     avatar_backend: Option<AvatarBackend>,
+    vrma_library: Arc<VrmaLibrary>,
     latest_vrm_snapshot: Option<Arc<VrmFrameSnapshot>>,
     window_scale: theme::WindowScalePreset,
     display_scale: f32,
@@ -57,19 +58,27 @@ impl AvatarAppState {
             active: true,
         });
         let avatar_pose = avatar_animator.pose();
+        let mut vrma_library = Arc::new(VrmaLibrary::new());
         let mut avatar_backend = None;
         let mut latest_vrm_snapshot = None;
 
         match AvatarCatalog::ensure_and_discover(&runtime_cfg.avatar_config.avatar_dir) {
             Ok(catalog) => {
+                let animations_dir = runtime_cfg.avatar_config.avatar_dir.join("animations");
+                let _ = std::fs::create_dir_all(&animations_dir);
+                vrma_library = Arc::new(VrmaLibrary::load_from_dir(&animations_dir));
+
                 match catalog.resolve_selected_entry(
                     runtime_cfg.avatar_config.avatar_model.as_deref(),
                     &runtime_cfg.avatar_config.avatar_dir,
                 ) {
                     Ok(entry) => match load_avatar_entry(entry) {
                         Ok(asset) => {
-                            let (backend, snap) =
-                                build_avatar_backend_from_asset(asset, &avatar_pose);
+                            let (backend, snap) = build_avatar_backend_from_asset(
+                                asset,
+                                &avatar_pose,
+                                &vrma_library,
+                            );
                             avatar_backend = Some(backend);
                             latest_vrm_snapshot = snap;
                         }
@@ -130,6 +139,7 @@ impl AvatarAppState {
             avatar_pose,
             avatar_anchor: AvatarAnchor::TopRight,
             avatar_backend,
+            vrma_library,
             latest_vrm_snapshot,
             window_scale: theme::WindowScalePreset::OneX,
             display_scale: 1.0,
@@ -201,6 +211,7 @@ impl AvatarAppState {
 
     pub fn set_avatar_vrm_model(&mut self, model: Arc<VrmModel>) {
         let mut rig = VrmRigState::new(&model);
+        rig.set_vrma_library(Arc::clone(&self.vrma_library));
         let (w, h) = self.window_size_logical();
         let aspect = if h > 0.0 {
             w / h
@@ -452,6 +463,11 @@ impl AvatarAppState {
                 if run_id != self.current_run_id {
                     return;
                 }
+                if let Some(clip_name) = command.animation_clip.as_deref()
+                    && let Some(AvatarBackend::ThreeDVrm { rig, .. }) = &mut self.avatar_backend
+                {
+                    rig.play_vrma_clip(clip_name, false);
+                }
                 self.avatar_animator.apply_command(command);
             }
             UiRuntimeEvent::CursorSample(sample) => {
@@ -543,11 +559,13 @@ impl AvatarAppState {
 fn build_avatar_backend_from_asset(
     asset: LoadedAvatarAsset,
     pose: &AvatarPose,
+    vrma_library: &Arc<VrmaLibrary>,
 ) -> (AvatarBackend, Option<Arc<VrmFrameSnapshot>>) {
     match asset {
         LoadedAvatarAsset::Pack2D(pack) => (AvatarBackend::TwoD(pack), None),
         LoadedAvatarAsset::Vrm3D(model) => {
             let mut rig = VrmRigState::new(&model);
+            rig.set_vrma_library(Arc::clone(vrma_library));
             let _ = rig.evaluate(
                 &model,
                 pose,

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 pub mod catalog;
+pub mod gestures;
 pub mod hands;
 pub mod humanoid;
 pub mod lipsync;
