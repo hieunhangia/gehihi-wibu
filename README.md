@@ -106,6 +106,7 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 | `TAVILY_API_KEY` | Không | *(trống)* | API key Tavily; khi cấu hình sẽ tự động kích hoạt tool `web_search`. |
 | `TAVILY_API_URL` | Không | `https://api.tavily.com/search` | Endpoint của Tavily Search API. |
 | `GEHIHI_WINDOW_MODE` | Không | `auto` | Chế độ cửa sổ: `auto` (tự động), `standard` (cửa sổ chuẩn `AlwaysOnTop`), hoặc `layershell` (ưu tiên `wlr-layer-shell` trên Wayland). |
+| `GEHIHI_HIDE_FROM_CAPTURE` | Không | `false` | *(Chỉ Windows)* Ẩn cửa sổ trợ lý khỏi ảnh chụp màn hình, quay màn hình và chia sẻ màn hình (`true`/`false`). |
 | `GEHIHI_AVATAR_DIR` | Không | `<app_dir>/avatars` | Thư mục chứa các model `.vrm` (3D) và thư mục pack 2D (chứa `avatar.json`); tự động tạo nếu chưa có. |
 | `GEHIHI_AVATAR_MODEL` | Tùy số lượng | *(trống)* | Tên model mặc định (tên hiển thị, tên file `.vrm` hoặc tên thư mục pack 2D). Tự chọn nếu chỉ có 1 model; bắt buộc nếu có từ 2 model trở lên. |
 | `GEHIHI_VOICE_FX_PRESET` | Không | `off` | Preset biến đổi giọng anime thời gian thực (`off`, `anime_soft`, `anime_cute`, `anime_bright`, `custom`). |

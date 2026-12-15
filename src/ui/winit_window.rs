@@ -15,6 +15,76 @@ use crate::ui::renderer::NativeRenderer;
 use crate::ui::theme;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+pub const HIDE_FROM_CAPTURE_ENV: &str = "GEHIHI_HIDE_FROM_CAPTURE";
+
+/// Parse `GEHIHI_HIDE_FROM_CAPTURE` using a custom lookup function.
+/// Defaults to `false` when unset, empty, or invalid (logging a warning on invalid values).
+pub fn parse_hide_from_capture_with<F>(lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = lookup(HIDE_FROM_CAPTURE_ENV) else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => {
+            tracing::warn!(
+                env = HIDE_FROM_CAPTURE_ENV,
+                value = trimmed,
+                "Unrecognized boolean value for GEHIHI_HIDE_FROM_CAPTURE; defaulting to false"
+            );
+            false
+        }
+    }
+}
+
+pub fn hide_from_capture_from_env() -> bool {
+    parse_hide_from_capture_with(|k| std::env::var(k).ok())
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_capture_exclusion(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
+
+    let handle = match window.window_handle() {
+        Ok(handle) => handle,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Failed to retrieve Win32 window handle for GEHIHI_HIDE_FROM_CAPTURE"
+            );
+            return;
+        }
+    };
+
+    let RawWindowHandle::Win32(win32_handle) = handle.as_raw() else {
+        tracing::warn!("Unexpected non-Win32 raw window handle; skipping GEHIHI_HIDE_FROM_CAPTURE");
+        return;
+    };
+
+    let hwnd = win32_handle.hwnd.get() as HWND;
+    // SAFETY: `hwnd` is a valid Win32 window handle owned by `window` on the creating UI thread.
+    let ok = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
+    if ok != 0 {
+        tracing::info!("Enabled Windows screen-capture exclusion (WDA_EXCLUDEFROMCAPTURE)");
+    } else {
+        let os_err = std::io::Error::last_os_error();
+        tracing::warn!(
+            error = %os_err,
+            "SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed (requires Windows 10 2004+ / Windows 11); window will remain visible in captures"
+        );
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
@@ -80,6 +150,20 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                 return;
             }
         };
+
+        if hide_from_capture_from_env() {
+            #[cfg(target_os = "windows")]
+            {
+                apply_windows_capture_exclusion(&window);
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                tracing::info!(
+                    env = HIDE_FROM_CAPTURE_ENV,
+                    "GEHIHI_HIDE_FROM_CAPTURE=true is only supported on Windows; ignoring on this platform"
+                );
+            }
+        }
 
         let egui_ctx = egui::Context::default();
         configure_hud_fonts(&egui_ctx);
@@ -310,4 +394,46 @@ pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
 
     run_result.context("winit event loop exited with error")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hide_from_capture_defaults_to_false_when_unset_or_blank() {
+        assert!(!parse_hide_from_capture_with(|_| None));
+        assert!(!parse_hide_from_capture_with(|_| Some(String::new())));
+        assert!(!parse_hide_from_capture_with(|_| Some("   ".to_string())));
+    }
+
+    #[test]
+    fn parse_hide_from_capture_accepts_truthy_variants() {
+        for val in ["true", "TRUE", " 1 ", "yes", "On"] {
+            assert!(
+                parse_hide_from_capture_with(|_| Some(val.to_string())),
+                "expected {val:?} to parse as true"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_hide_from_capture_accepts_falsy_variants() {
+        for val in ["false", "FALSE", "0", "no", "Off"] {
+            assert!(
+                !parse_hide_from_capture_with(|_| Some(val.to_string())),
+                "expected {val:?} to parse as false"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_hide_from_capture_falls_back_to_false_on_invalid_values() {
+        for val in ["maybe", "2", "enabled"] {
+            assert!(
+                !parse_hide_from_capture_with(|_| Some(val.to_string())),
+                "expected invalid value {val:?} to fall back to false"
+            );
+        }
+    }
 }
