@@ -32,8 +32,8 @@ pub use state::{
     GazeTarget,
 };
 pub use vrm::{
-    AlphaMode, BoneMask, ExpressionKey, HumanoidBone, MorphBinding, MorphTargetDelta,
-    NormalizedPose, RigCalibration, VrmCameraFraming, VrmDrawChunk, VrmFrameSnapshot,
+    AlphaMode, BoneMask, ExpressionKey, HumanoidBone, MorphBinding, NormalizedPose, RigCalibration,
+    SparseMorphDelta, SparseMorphTarget, VrmCameraFraming, VrmDrawChunk, VrmFrameSnapshot,
     VrmGpuVertex, VrmMaterial, VrmModel, VrmNode, VrmPrimitive, VrmRigState, VrmSkin, VrmTexture,
     VrmVersion,
 };

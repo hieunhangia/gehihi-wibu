@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 
 use crate::avatar::{
     AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarPose, GazeTarget, LipSyncSample,
-    LoadedAvatarAsset, LoadedAvatarPack2D, VrmFrameSnapshot, VrmModel, VrmRigState, VrmaLibrary,
+    LoadedAvatarAsset, LoadedAvatarPack2D, VrmModel, VrmRigState, VrmaLibrary,
     format_avatar_load_error_vietnamese, load_avatar_entry,
 };
 use crate::cursor::{
@@ -31,7 +31,6 @@ pub struct AvatarAppState {
     avatar_anchor: AvatarAnchor,
     avatar_backend: Option<AvatarBackend>,
     vrma_library: Arc<VrmaLibrary>,
-    latest_vrm_snapshot: Option<Arc<VrmFrameSnapshot>>,
     window_scale: theme::WindowScalePreset,
     display_scale: f32,
     last_tick: Option<Instant>,
@@ -60,7 +59,6 @@ impl AvatarAppState {
         let avatar_pose = avatar_animator.pose();
         let mut vrma_library = Arc::new(VrmaLibrary::new());
         let mut avatar_backend = None;
-        let mut latest_vrm_snapshot = None;
 
         match AvatarCatalog::ensure_and_discover(&runtime_cfg.avatar_config.avatar_dir) {
             Ok(catalog) => {
@@ -74,13 +72,11 @@ impl AvatarAppState {
                 ) {
                     Ok(entry) => match load_avatar_entry(entry) {
                         Ok(asset) => {
-                            let (backend, snap) = build_avatar_backend_from_asset(
+                            avatar_backend = Some(build_avatar_backend_from_asset(
                                 asset,
                                 &avatar_pose,
                                 &vrma_library,
-                            );
-                            avatar_backend = Some(backend);
-                            latest_vrm_snapshot = snap;
+                            ));
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -140,7 +136,6 @@ impl AvatarAppState {
             avatar_anchor: AvatarAnchor::TopRight,
             avatar_backend,
             vrma_library,
-            latest_vrm_snapshot,
             window_scale: theme::WindowScalePreset::OneX,
             display_scale: 1.0,
             last_tick: None,
@@ -205,7 +200,6 @@ impl AvatarAppState {
     }
 
     pub fn set_avatar_2d_model(&mut self, pack: Arc<LoadedAvatarPack2D>) {
-        self.latest_vrm_snapshot = None;
         self.avatar_backend = Some(AvatarBackend::TwoD(pack));
     }
 
@@ -219,7 +213,6 @@ impl AvatarAppState {
             theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT
         };
         let _ = rig.evaluate(&model, &self.avatar_pose, 1.0 / 60.0, aspect);
-        self.latest_vrm_snapshot = Some(rig.latest_snapshot());
         self.avatar_backend = Some(AvatarBackend::ThreeDVrm {
             model,
             rig: Box::new(rig),
@@ -249,10 +242,10 @@ impl AvatarAppState {
                 pack,
                 pose: self.avatar_pose,
             }),
-            Some(AvatarBackend::ThreeDVrm { model, .. }) => {
-                let snapshot = self.latest_vrm_snapshot.as_deref()?;
-                Some(AvatarRenderInput::ThreeDVrm { model, snapshot })
-            }
+            Some(AvatarBackend::ThreeDVrm { model, rig }) => Some(AvatarRenderInput::ThreeDVrm {
+                model,
+                snapshot: rig.latest_snapshot(),
+            }),
             None => None,
         }
     }
@@ -346,7 +339,6 @@ impl AvatarAppState {
         };
         if let Some(AvatarBackend::ThreeDVrm { model, rig }) = &mut self.avatar_backend {
             let _ = rig.evaluate(model, &self.avatar_pose, dt, aspect);
-            self.latest_vrm_snapshot = Some(rig.latest_snapshot());
         }
     }
 
@@ -560,9 +552,9 @@ fn build_avatar_backend_from_asset(
     asset: LoadedAvatarAsset,
     pose: &AvatarPose,
     vrma_library: &Arc<VrmaLibrary>,
-) -> (AvatarBackend, Option<Arc<VrmFrameSnapshot>>) {
+) -> AvatarBackend {
     match asset {
-        LoadedAvatarAsset::Pack2D(pack) => (AvatarBackend::TwoD(pack), None),
+        LoadedAvatarAsset::Pack2D(pack) => AvatarBackend::TwoD(pack),
         LoadedAvatarAsset::Vrm3D(model) => {
             let mut rig = VrmRigState::new(&model);
             rig.set_vrma_library(Arc::clone(vrma_library));
@@ -572,14 +564,10 @@ fn build_avatar_backend_from_asset(
                 1.0 / 60.0,
                 theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT,
             );
-            let snap = rig.latest_snapshot();
-            (
-                AvatarBackend::ThreeDVrm {
-                    model,
-                    rig: Box::new(rig),
-                },
-                Some(snap),
-            )
+            AvatarBackend::ThreeDVrm {
+                model,
+                rig: Box::new(rig),
+            }
         }
     }
 }

@@ -34,10 +34,16 @@ pub enum AlphaMode {
     Blend,
 }
 
-#[derive(Debug, Clone)]
-pub struct MorphTargetDelta {
-    pub positions: Vec<[f32; 3]>,
-    pub normals: Vec<[f32; 3]>,
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SparseMorphDelta {
+    pub local_vert: u32,
+    pub pos_delta: [f32; 3],
+    pub norm_delta: [f32; 3],
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SparseMorphTarget {
+    pub deltas: Vec<SparseMorphDelta>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -98,7 +104,7 @@ pub struct VrmPrimitive {
     pub joints: Vec<[u16; 4]>,
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
-    pub morph_targets: Vec<MorphTargetDelta>,
+    pub morph_targets: Vec<SparseMorphTarget>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,8 +298,7 @@ impl VrmModel {
             &primitives,
         );
         let gpu_mesh = build_gpu_static_mesh(&nodes, &skins, &materials, &primitives);
-        let expr_morph_targets =
-            build_expr_morph_targets(&expressions, &gpu_mesh.morph_spans, &primitives);
+        let expr_morph_targets = build_expr_morph_targets(&expressions, &gpu_mesh.morph_spans);
 
         Ok(Self {
             id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed),
@@ -319,7 +324,6 @@ impl VrmModel {
 fn build_expr_morph_targets(
     expressions: &HashMap<ExpressionKey, Vec<MorphBinding>>,
     morph_spans: &[VrmMorphPrimSpan],
-    primitives: &[VrmPrimitive],
 ) -> [Vec<ResolvedMorphBinding>; ExpressionKey::COUNT] {
     let mut table: [Vec<ResolvedMorphBinding>; ExpressionKey::COUNT] =
         std::array::from_fn(|_| Vec::new());
@@ -327,8 +331,7 @@ fn build_expr_morph_targets(
         let slot = &mut table[key.index()];
         for b in bindings {
             for (span_idx, span) in morph_spans.iter().enumerate() {
-                let prim = &primitives[span.prim_index];
-                if prim.mesh_index == b.mesh_index && b.morph_index < prim.morph_targets.len() {
+                if span.mesh_index == b.mesh_index && b.morph_index < span.sparse_targets.len() {
                     slot.push(ResolvedMorphBinding {
                         span_idx,
                         morph_idx: b.morph_index,
@@ -878,23 +881,48 @@ fn parse_primitives(
                 Vec::new()
             };
 
-            let morph_targets: Vec<MorphTargetDelta> = reader
+            let morph_targets: Vec<SparseMorphTarget> = reader
                 .read_morph_targets()
-                .map(|(pos_iter, norm_iter, _)| {
-                    let mut pos_deltas: Vec<[f32; 3]> = pos_iter
-                        .map(|it| it.collect())
-                        .unwrap_or_else(|| vec![[0.0, 0.0, 0.0]; vert_count]);
-                    pos_deltas.resize(vert_count, [0.0, 0.0, 0.0]);
+                .map(|(mut pos_iter, mut norm_iter, _)| {
+                    let sanitize = |x: f32| if x.is_finite() { x } else { 0.0 };
+                    let mut deltas = Vec::new();
+                    for v_idx in 0..vert_count {
+                        let raw_pos = pos_iter
+                            .as_mut()
+                            .and_then(|it| it.next())
+                            .unwrap_or([0.0, 0.0, 0.0]);
+                        let raw_norm = norm_iter
+                            .as_mut()
+                            .and_then(|it| it.next())
+                            .unwrap_or([0.0, 0.0, 0.0]);
 
-                    let mut norm_deltas: Vec<[f32; 3]> = norm_iter
-                        .map(|it| it.collect())
-                        .unwrap_or_else(|| vec![[0.0, 0.0, 0.0]; vert_count]);
-                    norm_deltas.resize(vert_count, [0.0, 0.0, 0.0]);
+                        let pos_delta = [
+                            sanitize(raw_pos[0]),
+                            sanitize(raw_pos[1]),
+                            sanitize(raw_pos[2]),
+                        ];
+                        let norm_delta = [
+                            sanitize(raw_norm[0]),
+                            sanitize(raw_norm[1]),
+                            sanitize(raw_norm[2]),
+                        ];
 
-                    MorphTargetDelta {
-                        positions: pos_deltas,
-                        normals: norm_deltas,
+                        let pos_sq = pos_delta[0] * pos_delta[0]
+                            + pos_delta[1] * pos_delta[1]
+                            + pos_delta[2] * pos_delta[2];
+                        let norm_sq = norm_delta[0] * norm_delta[0]
+                            + norm_delta[1] * norm_delta[1]
+                            + norm_delta[2] * norm_delta[2];
+
+                        if pos_sq > 1e-10 || norm_sq > 1e-10 {
+                            deltas.push(SparseMorphDelta {
+                                local_vert: v_idx as u32,
+                                pos_delta,
+                                norm_delta,
+                            });
+                        }
                     }
+                    SparseMorphTarget { deltas }
                 })
                 .collect();
 
@@ -1251,8 +1279,12 @@ pub struct VrmDrawChunk {
 #[derive(Debug, Clone)]
 pub struct VrmMorphPrimSpan {
     pub prim_index: usize,
+    pub mesh_index: usize,
     pub vertex_offset: u32,
     pub vertex_count: u32,
+    pub affected_start: u32,
+    pub affected_count: u32,
+    pub sparse_targets: Vec<SparseMorphTarget>,
 }
 
 #[derive(Debug, Clone)]
@@ -1270,7 +1302,11 @@ pub struct VrmGpuStaticMesh {
 
 #[derive(Debug, Clone)]
 pub struct VrmMorphPatch {
+    /// Global vertex offset in `VrmGpuStaticMesh::base_vertices` (`span.vertex_offset + span.affected_start`).
     pub vertex_offset: u32,
+    /// Monotonically incremented only when THIS span's morph weights change.
+    pub revision: u64,
+    /// Contiguous morphed vertices of length `span.affected_count`.
     pub vertices: Vec<VrmGpuVertex>,
 }
 
@@ -1280,7 +1316,7 @@ pub struct VrmFrameSnapshot {
     pub view_proj: [[f32; 4]; 4],
     pub camera_pos: [f32; 4],
     pub skin_matrices: Vec<[[f32; 4]; 4]>,
-    pub morph_patches: Arc<Vec<VrmMorphPatch>>,
+    pub morph_patches: Vec<VrmMorphPatch>,
     pub morph_revision: u64,
     pub total_vertex_count: usize,
     pub total_index_count: usize,
@@ -1383,14 +1419,37 @@ fn build_gpu_static_mesh(
             opaque_chunks.push(chunk);
         }
 
-        if !prim.morph_targets.is_empty() {
-            morph_spans.push(VrmMorphPrimSpan {
-                prim_index,
-                vertex_offset,
-                vertex_count: vert_count as u32,
-            });
+        if !prim.morph_targets.is_empty() && vert_count > 0 {
+            let mut min_v = u32::MAX;
+            let mut max_v = 0u32;
+            let mut has_delta = false;
+            for target in &prim.morph_targets {
+                for delta in &target.deltas {
+                    min_v = min_v.min(delta.local_vert);
+                    max_v = max_v.max(delta.local_vert);
+                    has_delta = true;
+                }
+            }
+            if has_delta && min_v <= max_v && (max_v as usize) < vert_count {
+                morph_spans.push(VrmMorphPrimSpan {
+                    prim_index,
+                    mesh_index: prim.mesh_index,
+                    vertex_offset,
+                    vertex_count: vert_count as u32,
+                    affected_start: min_v,
+                    affected_count: max_v - min_v + 1,
+                    sparse_targets: prim.morph_targets.clone(),
+                });
+            }
         }
     }
+
+    opaque_chunks.sort_by_key(|chunk| {
+        let double_sided = materials
+            .get(chunk.material_index)
+            .is_some_and(|m| m.double_sided);
+        (double_sided, chunk.material_index)
+    });
 
     VrmGpuStaticMesh {
         base_vertices,
@@ -1510,16 +1569,12 @@ pub struct VrmRigState {
     pose_engine: VrmPoseEngine,
     spring_runtime: SpringBoneRuntime,
     last_morph_weights: Vec<Vec<f32>>,
-    cached_morph_patches: Arc<Vec<VrmMorphPatch>>,
     morph_revision: u64,
-    latest: Arc<VrmFrameSnapshot>,
+    latest: VrmFrameSnapshot,
     scratch_local_trans: Vec<Vec3>,
     scratch_local_rots: Vec<Quat>,
     scratch_world: Vec<Mat4>,
-    scratch_skin_matrices: Vec<[[f32; 4]; 4]>,
     scratch_morph_weights: Vec<Vec<f32>>,
-    scratch_morphed_pos: Vec<[f32; 3]>,
-    scratch_morphed_norm: Vec<[f32; 3]>,
 }
 
 impl VrmRigState {
@@ -1529,39 +1584,35 @@ impl VrmRigState {
             .gpu_mesh
             .morph_spans
             .iter()
-            .map(|span| vec![0.0; model.primitives[span.prim_index].morph_targets.len()])
+            .map(|span| vec![0.0; span.sparse_targets.len()])
             .collect();
         let scratch_morph_weights = last_morph_weights.clone();
         let mut state = Self {
             pose_engine: VrmPoseEngine::new(),
             spring_runtime: SpringBoneRuntime::new(&model.spring_system),
             last_morph_weights,
-            cached_morph_patches: Arc::new(Vec::new()),
             morph_revision: 0,
-            latest: Arc::new(VrmFrameSnapshot {
-                model_id: model.id,
+            latest: VrmFrameSnapshot {
+                model_id: 0,
                 view_proj: Mat4::IDENTITY.to_cols_array_2d(),
                 camera_pos: [0.0, 0.0, 1.0, 1.0],
-                skin_matrices: Vec::new(),
-                morph_patches: Arc::new(Vec::new()),
+                skin_matrices: Vec::with_capacity(model.gpu_mesh.total_matrix_count),
+                morph_patches: Vec::new(),
                 morph_revision: 0,
                 total_vertex_count: model.gpu_mesh.base_vertices.len(),
                 total_index_count: model.gpu_mesh.indices.len(),
-            }),
+            },
             scratch_local_trans: vec![Vec3::ZERO; node_count],
             scratch_local_rots: vec![Quat::IDENTITY; node_count],
             scratch_world: vec![Mat4::IDENTITY; node_count],
-            scratch_skin_matrices: Vec::with_capacity(model.gpu_mesh.total_matrix_count),
             scratch_morph_weights,
-            scratch_morphed_pos: Vec::new(),
-            scratch_morphed_norm: Vec::new(),
         };
         let _ = state.evaluate(model, &AvatarPose::default(), 1.0 / 60.0, 260.0 / 320.0);
         state
     }
 
-    pub fn latest_snapshot(&self) -> Arc<VrmFrameSnapshot> {
-        Arc::clone(&self.latest)
+    pub fn latest_snapshot(&self) -> &VrmFrameSnapshot {
+        &self.latest
     }
 
     pub fn set_vrma_library(&mut self, library: Arc<VrmaLibrary>) {
@@ -1578,6 +1629,40 @@ impl VrmRigState {
 
     pub fn active_vrma_clip_name(&self) -> Option<&str> {
         self.pose_engine.active_vrma_clip_name()
+    }
+
+    fn sync_snapshot_for_model(&mut self, model: &VrmModel) {
+        if self.latest.model_id != model.id
+            || self.latest.morph_patches.len() != model.gpu_mesh.morph_spans.len()
+        {
+            self.latest.morph_patches.clear();
+            self.latest
+                .morph_patches
+                .reserve(model.gpu_mesh.morph_spans.len());
+            for span in &model.gpu_mesh.morph_spans {
+                let base_start = span.vertex_offset as usize + span.affected_start as usize;
+                let base_end = base_start + span.affected_count as usize;
+                let vertices = model
+                    .gpu_mesh
+                    .base_vertices
+                    .get(base_start..base_end)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default();
+                self.latest.morph_patches.push(VrmMorphPatch {
+                    vertex_offset: span.vertex_offset + span.affected_start,
+                    revision: 0,
+                    vertices,
+                });
+            }
+            self.morph_revision = 0;
+            self.latest.morph_revision = 0;
+            self.latest.model_id = model.id;
+            self.latest.total_vertex_count = model.gpu_mesh.base_vertices.len();
+            self.latest.total_index_count = model.gpu_mesh.indices.len();
+            self.latest
+                .skin_matrices
+                .reserve(model.gpu_mesh.total_matrix_count);
+        }
     }
 
     fn ensure_scratch_buffers(&mut self, model: &VrmModel) {
@@ -1598,7 +1683,7 @@ impl VrmRigState {
                 .gpu_mesh
                 .morph_spans
                 .iter()
-                .map(|span| vec![0.0; model.primitives[span.prim_index].morph_targets.len()])
+                .map(|span| vec![0.0; span.sparse_targets.len()])
                 .collect();
         }
         if self.scratch_morph_weights.len() != span_count {
@@ -1606,11 +1691,11 @@ impl VrmRigState {
                 .gpu_mesh
                 .morph_spans
                 .iter()
-                .map(|span| vec![0.0; model.primitives[span.prim_index].morph_targets.len()])
+                .map(|span| vec![0.0; span.sparse_targets.len()])
                 .collect();
         }
         for (span_idx, span) in model.gpu_mesh.morph_spans.iter().enumerate() {
-            let target_len = model.primitives[span.prim_index].morph_targets.len();
+            let target_len = span.sparse_targets.len();
             if self.last_morph_weights[span_idx].len() != target_len {
                 self.last_morph_weights[span_idx].resize(target_len, 0.0);
             }
@@ -1671,30 +1756,37 @@ impl VrmRigState {
         pose: &NormalizedPose,
         dt_sec: f32,
         viewport_aspect: f32,
-    ) -> Arc<VrmFrameSnapshot> {
+    ) -> &VrmFrameSnapshot {
         self.evaluate_normalized_worlds(model, pose, dt_sec);
+        self.sync_snapshot_for_model(model);
 
-        // Build compact skin + node matrices for GPU Linear Blend Skinning
-        self.scratch_skin_matrices.clear();
-        self.scratch_skin_matrices
-            .reserve(model.gpu_mesh.total_matrix_count);
+        // Build compact skin + node matrices in-place for GPU Linear Blend Skinning
+        self.latest.skin_matrices.clear();
+        let needed_mats = model.gpu_mesh.total_matrix_count.max(1);
+        if self.latest.skin_matrices.capacity() < needed_mats {
+            self.latest
+                .skin_matrices
+                .reserve(needed_mats - self.latest.skin_matrices.capacity());
+        }
         for skin in &model.skins {
             for (&joint_node, &inv_bind) in
                 skin.joints.iter().zip(skin.inverse_bind_matrices.iter())
             {
-                self.scratch_skin_matrices
+                self.latest
+                    .skin_matrices
                     .push((self.scratch_world[joint_node] * inv_bind).to_cols_array_2d());
             }
         }
         for &node_world in &self.scratch_world {
-            self.scratch_skin_matrices.push(node_world.to_cols_array_2d());
+            self.latest.skin_matrices.push(node_world.to_cols_array_2d());
         }
-        if self.scratch_skin_matrices.is_empty() {
-            self.scratch_skin_matrices
+        if self.latest.skin_matrices.is_empty() {
+            self.latest
+                .skin_matrices
                 .push(Mat4::IDENTITY.to_cols_array_2d());
         }
 
-        // Expression & Lip-Sync Weight Mapping + Dirty-Tracked Morph Patches (zero HashMap allocs)
+        // Expression & Lip-Sync Weight Mapping + Per-Span Dirty-Tracked Sparse Morph Patches
         for weights in &mut self.scratch_morph_weights {
             weights.fill(0.0);
         }
@@ -1719,77 +1811,54 @@ impl VrmRigState {
             }
         }
 
-        let mut morph_dirty = false;
         for (span_idx, span) in model.gpu_mesh.morph_spans.iter().enumerate() {
-            let prim = &model.primitives[span.prim_index];
-            for morph_idx in 0..prim.morph_targets.len() {
+            let mut span_dirty = false;
+            for morph_idx in 0..span.sparse_targets.len() {
                 let w = self.scratch_morph_weights[span_idx][morph_idx];
                 let effective_w = if w > 0.001 { w } else { 0.0 };
                 let last_w = &mut self.last_morph_weights[span_idx][morph_idx];
                 if (effective_w - *last_w).abs() > 1e-4 {
-                    morph_dirty = true;
+                    span_dirty = true;
                     *last_w = effective_w;
                 }
             }
-        }
 
-        if morph_dirty {
-            self.morph_revision = self.morph_revision.wrapping_add(1).max(1);
-            let mut patches = Vec::with_capacity(model.gpu_mesh.morph_spans.len());
-            for (span_idx, span) in model.gpu_mesh.morph_spans.iter().enumerate() {
-                let prim = &model.primitives[span.prim_index];
-                let vert_count = prim.positions.len();
-                self.scratch_morphed_pos.clear();
-                self.scratch_morphed_pos.extend_from_slice(&prim.positions);
-                self.scratch_morphed_norm.clear();
-                self.scratch_morphed_norm.extend_from_slice(&prim.normals);
-
-                for (morph_idx, delta) in prim.morph_targets.iter().enumerate() {
+            if span_dirty {
+                self.morph_revision = self.morph_revision.wrapping_add(1).max(1);
+                let patch = &mut self.latest.morph_patches[span_idx];
+                let base_start = span.vertex_offset as usize + span.affected_start as usize;
+                let base_end = base_start + span.affected_count as usize;
+                if let Some(base_slice) = model.gpu_mesh.base_vertices.get(base_start..base_end) {
+                    patch.vertices.copy_from_slice(base_slice);
+                }
+                for (morph_idx, target) in span.sparse_targets.iter().enumerate() {
                     let w = self.last_morph_weights[span_idx][morph_idx];
                     if w <= 0.001 {
                         continue;
                     }
-                    for i in 0..vert_count {
-                        self.scratch_morphed_pos[i][0] += delta.positions[i][0] * w;
-                        self.scratch_morphed_pos[i][1] += delta.positions[i][1] * w;
-                        self.scratch_morphed_pos[i][2] += delta.positions[i][2] * w;
-                        self.scratch_morphed_norm[i][0] += delta.normals[i][0] * w;
-                        self.scratch_morphed_norm[i][1] += delta.normals[i][1] * w;
-                        self.scratch_morphed_norm[i][2] += delta.normals[i][2] * w;
+                    for d in &target.deltas {
+                        let local = (d.local_vert - span.affected_start) as usize;
+                        if let Some(v) = patch.vertices.get_mut(local) {
+                            v.position[0] += d.pos_delta[0] * w;
+                            v.position[1] += d.pos_delta[1] * w;
+                            v.position[2] += d.pos_delta[2] * w;
+                            v.normal[0] += d.norm_delta[0] * w;
+                            v.normal[1] += d.norm_delta[1] * w;
+                            v.normal[2] += d.norm_delta[2] * w;
+                        }
                     }
                 }
-
-                let mut vertices = Vec::with_capacity(vert_count);
-                for i in 0..vert_count {
-                    vertices.push(VrmGpuVertex {
-                        position: self.scratch_morphed_pos[i],
-                        normal: self.scratch_morphed_norm[i],
-                        uv: prim.uvs[i],
-                    });
-                }
-                patches.push(VrmMorphPatch {
-                    vertex_offset: span.vertex_offset,
-                    vertices,
-                });
+                patch.revision = self.morph_revision;
             }
-            self.cached_morph_patches = Arc::new(patches);
         }
+
+        self.latest.morph_revision = self.morph_revision;
 
         // Camera View-Projection (glam::Mat4::perspective_rh uses [0, 1] depth for wgpu)
         let cam = model.framing.camera_for_aspect(viewport_aspect);
-
-        let snapshot = Arc::new(VrmFrameSnapshot {
-            model_id: model.id,
-            view_proj: cam.view_proj.to_cols_array_2d(),
-            camera_pos: Vec4::from((cam.eye, 1.0)).to_array(),
-            skin_matrices: self.scratch_skin_matrices.clone(),
-            morph_patches: Arc::clone(&self.cached_morph_patches),
-            morph_revision: self.morph_revision,
-            total_vertex_count: model.gpu_mesh.base_vertices.len(),
-            total_index_count: model.gpu_mesh.indices.len(),
-        });
-        self.latest = Arc::clone(&snapshot);
-        snapshot
+        self.latest.view_proj = cam.view_proj.to_cols_array_2d();
+        self.latest.camera_pos = Vec4::from((cam.eye, 1.0)).to_array();
+        &self.latest
     }
 
     pub fn evaluate(
@@ -1798,7 +1867,7 @@ impl VrmRigState {
         pose: &AvatarPose,
         dt_sec: f32,
         viewport_aspect: f32,
-    ) -> Arc<VrmFrameSnapshot> {
+    ) -> &VrmFrameSnapshot {
         let norm_pose = self.pose_engine.evaluate(pose, &model.calibration, dt_sec);
         self.evaluate_normalized(model, &norm_pose, dt_sec, viewport_aspect)
     }
@@ -2141,7 +2210,7 @@ mod tests {
         let mut rig = VrmRigState::new(&model);
 
         let rest = rig.evaluate(&model, &AvatarPose::default(), 1.0 / 60.0, 1.0);
-        let rest_verts = evaluate_skinned_vertices_reference(&model, &rest);
+        let rest_verts = evaluate_skinned_vertices_reference(&model, rest);
         let active_pose = AvatarPose {
             vowels: VowelWeights {
                 aa: 1.0,
@@ -2154,7 +2223,7 @@ mod tests {
             ..Default::default()
         };
         let deformed = rig.evaluate(&model, &active_pose, 1.0 / 60.0, 1.0);
-        let deformed_verts = evaluate_skinned_vertices_reference(&model, &deformed);
+        let deformed_verts = evaluate_skinned_vertices_reference(&model, deformed);
 
         let dx = deformed_verts[0].position[0] - rest_verts[0].position[0];
         let dy = deformed_verts[0].position[1] - rest_verts[0].position[1];
@@ -2181,7 +2250,7 @@ mod tests {
                     assert!(col.iter().all(|f| f.is_finite()));
                 }
             }
-            for v in evaluate_skinned_vertices_reference(&model, &snap) {
+            for v in evaluate_skinned_vertices_reference(&model, snap) {
                 assert!(v.position.iter().all(|f| f.is_finite()));
                 assert!(v.normal.iter().all(|f| f.is_finite()));
             }
@@ -2393,7 +2462,7 @@ mod tests {
         };
 
         let snap = rig.evaluate(&model, &pose, 1.0 / 60.0, 1.0);
-        let gpu_ref = evaluate_skinned_vertices_reference(&model, &snap);
+        let gpu_ref = evaluate_skinned_vertices_reference(&model, snap);
         let world = rig.evaluate_pose_worlds(&model, &pose, 1.0 / 60.0);
 
         let mut expected = Vec::new();
@@ -2482,7 +2551,7 @@ mod tests {
         assert_eq!(idle1.morph_revision, 0);
         let idle2 = rig.evaluate(&model, &AvatarPose::default(), 1.0 / 60.0, 1.0);
         assert_eq!(idle2.morph_revision, 0);
-        let rest_verts = evaluate_skinned_vertices_reference(&model, &idle2);
+        let rest_verts = evaluate_skinned_vertices_reference(&model, idle2);
 
         let aa_pose = AvatarPose {
             vowels: VowelWeights {
@@ -2495,7 +2564,7 @@ mod tests {
         let rev_after_aa = active1.morph_revision;
         assert!(rev_after_aa > 0);
         assert!(!active1.morph_patches.is_empty());
-        let deformed_verts = evaluate_skinned_vertices_reference(&model, &active1);
+        let deformed_verts = evaluate_skinned_vertices_reference(&model, active1);
         assert!(
             ((deformed_verts[0].position[1] - rest_verts[0].position[1]) - 0.1).abs() < 1e-5,
             "expected aa morph Y delta of +0.1"
@@ -2513,7 +2582,7 @@ mod tests {
             "returning morph weights to 0.0 must increment morph_revision"
         );
         assert!(!reset.morph_patches.is_empty());
-        let reset_verts = evaluate_skinned_vertices_reference(&model, &reset);
+        let reset_verts = evaluate_skinned_vertices_reference(&model, reset);
         for (i, (r, init)) in reset_verts.iter().zip(rest_verts.iter()).enumerate() {
             let diff = (Vec3::from_array(r.position) - Vec3::from_array(init.position)).length();
             assert!(
@@ -3437,6 +3506,364 @@ mod tests {
                     assert!(col.iter().all(|f| f.is_finite()));
                 }
             }
+        }
+    }
+
+    fn build_glb_from_json_and_bin(json_doc: serde_json::Value, mut bin: Vec<u8>) -> Vec<u8> {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let mut json_bytes = serde_json::to_vec(&json_doc).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn sparse_morph_compaction_and_sub_range_accuracy() {
+        let mut bin = Vec::<u8>::new();
+        let vert_count = 10usize;
+        let positions: Vec<[f32; 3]> = (0..vert_count)
+            .map(|i| [i as f32 * 0.1, 1.0, 0.0])
+            .collect();
+        let pos_offset = bin.len();
+        for p in &positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let pos_len = bin.len() - pos_offset;
+
+        let normals = vec![[0.0f32, 0.0, 1.0]; vert_count];
+        let norm_offset = bin.len();
+        for n in &normals {
+            for f in n {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let norm_len = bin.len() - norm_offset;
+
+        let indices: [u16; 3] = [0, 1, 2];
+        let idx_offset = bin.len();
+        for i in indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        // Morph target 0 (aa): only vertices [6, 7] move
+        let mut m0_pos = vec![[0.0f32; 3]; vert_count];
+        m0_pos[6] = [0.0, 0.1, 0.0];
+        m0_pos[7] = [0.0, 0.2, 0.0];
+        let m0_offset = bin.len();
+        for p in &m0_pos {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+
+        // Morph target 1 (blink): only vertex [8] moves
+        let mut m1_pos = vec![[0.0f32; 3]; vert_count];
+        m1_pos[8] = [0.0, 0.0, -0.05];
+        let m1_offset = bin.len();
+        for p in &m1_pos {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+
+        let json_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["VRMC_vrm"],
+            "extensions": {
+                "VRMC_vrm": {
+                    "specVersion": "1.0",
+                    "meta": { "name": "SparseMorphTest" },
+                    "humanoid": {
+                        "humanBones": {
+                            "hips": { "node": 0 },
+                            "head": { "node": 1 }
+                        }
+                    },
+                    "expressions": {
+                        "preset": {
+                            "aa": { "morphTargetBinds": [{ "node": 2, "index": 0, "weight": 1.0 }] },
+                            "blink": { "morphTargetBinds": [{ "node": 2, "index": 1, "weight": 1.0 }] }
+                        }
+                    }
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 2] }],
+            "nodes": [
+                { "translation": [0.0, 0.85, 0.0], "children": [1] },
+                { "translation": [0.0, 0.65, 0.0] },
+                { "mesh": 0 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_offset, "byteLength": pos_len },
+                { "buffer": 0, "byteOffset": norm_offset, "byteLength": norm_len },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 },
+                { "buffer": 0, "byteOffset": m0_offset, "byteLength": pos_len },
+                { "buffer": 0, "byteOffset": m1_offset, "byteLength": pos_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": vert_count, "type": "VEC3", "min": [0.0, 1.0, 0.0], "max": [0.9, 1.0, 0.0] },
+                { "bufferView": 1, "componentType": 5126, "count": vert_count, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR" },
+                { "bufferView": 3, "componentType": 5126, "count": vert_count, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [0.0, 0.2, 0.0] },
+                { "bufferView": 4, "componentType": 5126, "count": vert_count, "type": "VEC3", "min": [0.0, 0.0, -0.05], "max": [0.0, 0.0, 0.0] }
+            ],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "NORMAL": 1 },
+                    "indices": 2,
+                    "targets": [
+                        { "POSITION": 3 },
+                        { "POSITION": 4 }
+                    ]
+                }]
+            }]
+        });
+
+        let glb = build_glb_from_json_and_bin(json_doc, bin);
+        let model = VrmModel::load_from_bytes(&glb).expect("sparse morph VRM should load");
+
+        assert_eq!(model.gpu_mesh.morph_spans.len(), 1);
+        let span = &model.gpu_mesh.morph_spans[0];
+        assert_eq!(span.affected_start, 6);
+        assert_eq!(span.affected_count, 3);
+        assert_eq!(span.sparse_targets[0].deltas.len(), 2);
+        assert_eq!(span.sparse_targets[1].deltas.len(), 1);
+
+        let mut rig = VrmRigState::new(&model);
+        let rest_verts = evaluate_skinned_vertices_reference(&model, rig.latest_snapshot());
+        assert_eq!(rig.latest_snapshot().morph_patches.len(), 1);
+        assert_eq!(
+            rig.latest_snapshot().morph_patches[0].vertex_offset,
+            span.vertex_offset + 6
+        );
+        assert_eq!(rig.latest_snapshot().morph_patches[0].vertices.len(), 3);
+
+        let active_pose = AvatarPose {
+            vowels: VowelWeights {
+                aa: 1.0,
+                ..Default::default()
+            },
+            blink: 1.0,
+            ..Default::default()
+        };
+        let active_snap = rig.evaluate(&model, &active_pose, 1.0 / 60.0, 1.0);
+        let deformed_verts = evaluate_skinned_vertices_reference(&model, active_snap);
+
+        for i in 0..6 {
+            let diff = (Vec3::from_array(deformed_verts[i].position)
+                - Vec3::from_array(rest_verts[i].position))
+            .length();
+            assert!(diff < 1e-6, "vertex {i} should be untouched, diff={diff}");
+        }
+        assert!(((deformed_verts[6].position[1] - rest_verts[6].position[1]) - 0.1).abs() < 1e-5);
+        assert!(((deformed_verts[7].position[1] - rest_verts[7].position[1]) - 0.2).abs() < 1e-5);
+        assert!(
+            ((deformed_verts[8].position[2] - rest_verts[8].position[2]) - (-0.05)).abs() < 1e-5
+        );
+        let diff9 = (Vec3::from_array(deformed_verts[9].position)
+            - Vec3::from_array(rest_verts[9].position))
+        .length();
+        assert!(diff9 < 1e-6, "vertex 9 should be untouched, diff={diff9}");
+
+        let reset_snap = rig.evaluate(&model, &AvatarPose::default(), 1.0 / 60.0, 1.0);
+        let reset_verts = evaluate_skinned_vertices_reference(&model, reset_snap);
+        for i in 0..vert_count {
+            let diff = (Vec3::from_array(reset_verts[i].position)
+                - Vec3::from_array(rest_verts[i].position))
+            .length();
+            assert!(diff < 1e-5, "vertex {i} did not reset cleanly: diff={diff}");
+        }
+    }
+
+    #[test]
+    fn per_span_dirty_isolation() {
+        let mut bin = Vec::<u8>::new();
+        let positions: [[f32; 3]; 3] = [[0.0, 1.0, 0.0], [0.2, 1.0, 0.0], [0.0, 1.2, 0.0]];
+        let pos_offset = bin.len();
+        for p in positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let indices: [u16; 3] = [0, 1, 2];
+        let idx_offset = bin.len();
+        for i in indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let morph_delta: [[f32; 3]; 3] = [[0.0, 0.05, 0.0]; 3];
+        let morph_offset = bin.len();
+        for p in morph_delta {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+
+        let json_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["VRMC_vrm"],
+            "extensions": {
+                "VRMC_vrm": {
+                    "specVersion": "1.0",
+                    "meta": { "name": "MultiSpanIsolation" },
+                    "humanoid": {
+                        "humanBones": {
+                            "hips": { "node": 0 },
+                            "head": { "node": 1 }
+                        }
+                    },
+                    "expressions": {
+                        "preset": {
+                            "blink": { "morphTargetBinds": [{ "node": 2, "index": 0, "weight": 1.0 }] },
+                            "aa": { "morphTargetBinds": [{ "node": 3, "index": 0, "weight": 1.0 }] }
+                        }
+                    }
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 2, 3] }],
+            "nodes": [
+                { "translation": [0.0, 0.85, 0.0], "children": [1] },
+                { "translation": [0.0, 0.65, 0.0] },
+                { "mesh": 0 },
+                { "mesh": 1 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_offset, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 },
+                { "buffer": 0, "byteOffset": morph_offset, "byteLength": 36 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 1.0, 0.0], "max": [0.2, 1.2, 0.0] },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.05, 0.0], "max": [0.0, 0.05, 0.0] }
+            ],
+            "meshes": [
+                {
+                    "primitives": [{
+                        "attributes": { "POSITION": 0 },
+                        "indices": 1,
+                        "targets": [{ "POSITION": 2 }]
+                    }]
+                },
+                {
+                    "primitives": [{
+                        "attributes": { "POSITION": 0 },
+                        "indices": 1,
+                        "targets": [{ "POSITION": 2 }]
+                    }]
+                }
+            ]
+        });
+
+        let glb = build_glb_from_json_and_bin(json_doc, bin);
+        let model = VrmModel::load_from_bytes(&glb).expect("multi-span VRM should load");
+        assert_eq!(model.gpu_mesh.morph_spans.len(), 2);
+
+        let mut rig = VrmRigState::new(&model);
+        assert_eq!(rig.latest_snapshot().morph_patches[0].revision, 0);
+        assert_eq!(rig.latest_snapshot().morph_patches[1].revision, 0);
+
+        // Activate only Aa (Mesh 1)
+        let aa_pose = AvatarPose {
+            vowels: VowelWeights {
+                aa: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let snap1 = rig.evaluate(&model, &aa_pose, 1.0 / 60.0, 1.0);
+        let mesh1_rev = snap1.morph_patches[1].revision;
+        assert_eq!(
+            snap1.morph_patches[0].revision, 0,
+            "Mesh 0 should remain clean when only Aa is activated"
+        );
+        assert!(mesh1_rev > 0, "Mesh 1 should be dirty when Aa is activated");
+
+        // Activate Blink (Mesh 0) while Aa stays constant
+        let blink_and_aa_pose = AvatarPose {
+            blink: 1.0,
+            ..aa_pose
+        };
+        let snap2 = rig.evaluate(&model, &blink_and_aa_pose, 1.0 / 60.0, 1.0);
+        assert!(
+            snap2.morph_patches[0].revision > 0,
+            "Mesh 0 should become dirty when Blink is activated"
+        );
+        assert_eq!(
+            snap2.morph_patches[1].revision, mesh1_rev,
+            "Mesh 1 revision must stay unchanged when only Blink changes"
+        );
+    }
+
+    #[test]
+    fn zero_alloc_steady_state_buffer_stability() {
+        let model = VrmModel::load_from_bytes(&build_synthetic_vrm_glb(VrmVersion::Vrm1)).unwrap();
+        let mut rig = VrmRigState::new(&model);
+
+        let skin_ptr = rig.latest_snapshot().skin_matrices.as_ptr();
+        let patch_ptr = rig.latest_snapshot().morph_patches[0].vertices.as_ptr();
+
+        let poses = [
+            AvatarPose::default(),
+            AvatarPose {
+                vowels: VowelWeights {
+                    aa: 1.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            AvatarPose {
+                vowels: VowelWeights {
+                    aa: 0.5,
+                    ..Default::default()
+                },
+                emotion_weights: EmotionWeights {
+                    happy: 0.8,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            AvatarPose::default(),
+        ];
+
+        for pose in &poses {
+            let snap = rig.evaluate(&model, pose, 1.0 / 60.0, 1.0);
+            assert_eq!(
+                snap.skin_matrices.as_ptr(),
+                skin_ptr,
+                "skin_matrices buffer reallocated during steady-state evaluate"
+            );
+            assert_eq!(
+                snap.morph_patches[0].vertices.as_ptr(),
+                patch_ptr,
+                "morph_patches[0].vertices buffer reallocated during steady-state evaluate"
+            );
         }
     }
 }

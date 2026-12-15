@@ -9,7 +9,6 @@ use crate::avatar::vrm::{AlphaMode, VrmFrameSnapshot, VrmGpuSkinAttr, VrmGpuVert
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MSAA_SAMPLE_COUNT: u32 = 4;
-const SSAA_SCALE: u32 = 2;
 const MAX_OFFSCREEN_DIM: u32 = 2048;
 const TEXTURE_ANISOTROPY: u16 = 8;
 
@@ -124,7 +123,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 const BLIT_WGSL: &str = r#"
 struct BlitUniforms {
     encode_srgb: f32,
-    _pad0: f32,
+    filter_radius: f32,
     _pad1: f32,
     _pad2: f32,
 };
@@ -169,13 +168,18 @@ fn vs_blit(@builtin(vertex_index) idx: u32) -> BlitOut {
 
 @fragment
 fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
-    let dims = vec2<f32>(textureDimensions(offscreen_tex));
-    let half_texel = vec2<f32>(0.5, 0.5) / max(dims, vec2<f32>(1.0, 1.0));
-    let c0 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>(-half_texel.x, -half_texel.y));
-    let c1 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>( half_texel.x, -half_texel.y));
-    let c2 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>(-half_texel.x,  half_texel.y));
-    let c3 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>( half_texel.x,  half_texel.y));
-    let out = (c0 + c1 + c2 + c3) * 0.25;
+    var out: vec4<f32>;
+    if (blit.filter_radius > 0.01) {
+        let dims = vec2<f32>(textureDimensions(offscreen_tex));
+        let half_texel = vec2<f32>(blit.filter_radius, blit.filter_radius) / max(dims, vec2<f32>(1.0, 1.0));
+        let c0 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>(-half_texel.x, -half_texel.y));
+        let c1 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>( half_texel.x, -half_texel.y));
+        let c2 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>(-half_texel.x,  half_texel.y));
+        let c3 = textureSample(offscreen_tex, offscreen_sampler, in.uv + vec2<f32>( half_texel.x,  half_texel.y));
+        out = (c0 + c1 + c2 + c3) * 0.25;
+    } else {
+        out = textureSample(offscreen_tex, offscreen_sampler, in.uv);
+    }
 
     if (blit.encode_srgb > 0.5 && out.a > 1e-5) {
         let rgb = out.rgb / out.a;
@@ -347,6 +351,44 @@ struct MaterialUniforms {
     params: [f32; 4],
 }
 
+/// Compute the adaptive offscreen render target dimensions and blit filter radius.
+pub fn compute_vrm_offscreen_size(
+    base_w: u32,
+    base_h: u32,
+    pixels_per_point: f32,
+    max_tex_dim: u32,
+    ssaa_override: Option<u32>,
+) -> (u32, u32, f32) {
+    let safe_w = base_w.max(1);
+    let safe_h = base_h.max(1);
+    let max_dim = max_tex_dim.clamp(1, MAX_OFFSCREEN_DIM);
+    let scale = match ssaa_override {
+        Some(1) => 1,
+        Some(2) => 2,
+        _ => {
+            if (pixels_per_point.is_finite() && pixels_per_point >= 1.5)
+                || safe_w.max(safe_h) >= 900
+            {
+                1
+            } else {
+                2
+            }
+        }
+    };
+    let w = safe_w.saturating_mul(scale).min(max_dim).max(1);
+    let h = safe_h.saturating_mul(scale).min(max_dim).max(1);
+    let filter_radius = if w > safe_w || h > safe_h { 0.5 } else { 0.0 };
+    (w, h, filter_radius)
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct BlitUniforms {
+    encode_srgb: f32,
+    filter_radius: f32,
+    _pad: [f32; 2],
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct EncodeSrgbUniform {
@@ -393,6 +435,11 @@ struct NativeVrmPipeline {
     skin_attr_buffer: Option<wgpu::Buffer>,
     index_buffer: Option<wgpu::Buffer>,
     uploaded_morph_revision: u64,
+    uploaded_span_revisions: Vec<u64>,
+    last_camera_key: Option<(u64, u32, u32)>,
+    ssaa_override: Option<u32>,
+    encode_srgb: f32,
+    last_blit_filter_radius: f32,
 }
 
 impl NativeVrmPipeline {
@@ -667,14 +714,22 @@ impl NativeVrmPipeline {
             &skin_matrix_buffer,
         );
 
+        let encode_srgb = if surface_format.is_srgb() { 0.0 } else { 1.0 };
+        let initial_filter_radius = 0.5_f32;
         let blit_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("native_vrm_blit_uniforms"),
-            contents: bytemuck::bytes_of(&EncodeSrgbUniform {
-                encode_srgb: if surface_format.is_srgb() { 0.0 } else { 1.0 },
-                _pad: [0.0; 3],
+            contents: bytemuck::bytes_of(&BlitUniforms {
+                encode_srgb,
+                filter_radius: initial_filter_radius,
+                _pad: [0.0; 2],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let ssaa_override = match std::env::var("GEHIHI_VRM_SSAA").ok().as_deref().map(str::trim) {
+            Some("1") => Some(1),
+            Some("2") => Some(2),
+            _ => None,
+        };
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("native_vrm_linear_sampler"),
@@ -743,6 +798,11 @@ impl NativeVrmPipeline {
             skin_attr_buffer: None,
             index_buffer: None,
             uploaded_morph_revision: 0,
+            uploaded_span_revisions: Vec::new(),
+            last_camera_key: None,
+            ssaa_override,
+            encode_srgb,
+            last_blit_filter_radius: initial_filter_radius,
         }
     }
 
@@ -752,17 +812,31 @@ impl NativeVrmPipeline {
         queue: &wgpu::Queue,
         model: &VrmModel,
         snapshot: &VrmFrameSnapshot,
-        width_px: u32,
-        height_px: u32,
+        size_px: [u32; 2],
+        pixels_per_point: f32,
     ) {
-        let base_w = width_px.max(1);
-        let base_h = height_px.max(1);
-        let max_dim = device
-            .limits()
-            .max_texture_dimension_2d
-            .clamp(1, MAX_OFFSCREEN_DIM);
-        let w = base_w.saturating_mul(SSAA_SCALE).min(max_dim).max(1);
-        let h = base_h.saturating_mul(SSAA_SCALE).min(max_dim).max(1);
+        let base_w = size_px[0].max(1);
+        let base_h = size_px[1].max(1);
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let (w, h, filter_radius) = compute_vrm_offscreen_size(
+            base_w,
+            base_h,
+            pixels_per_point,
+            max_dim,
+            self.ssaa_override,
+        );
+        if (filter_radius - self.last_blit_filter_radius).abs() > 1e-4 {
+            queue.write_buffer(
+                &self.blit_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&BlitUniforms {
+                    encode_srgb: self.encode_srgb,
+                    filter_radius,
+                    _pad: [0.0; 2],
+                }),
+            );
+            self.last_blit_filter_radius = filter_radius;
+        }
         if self.offscreen_size != (w, h) {
             let (mcv, cv, dv, bg) = create_offscreen_targets(
                 device,
@@ -783,17 +857,21 @@ impl NativeVrmPipeline {
             self.rebuild_model_resources(device, queue, model);
         }
 
-        let actual_aspect = (base_w as f32) / (base_h as f32);
-        let cam = model.framing.camera_for_aspect(actual_aspect);
+        let camera_key = (model.id, base_w, base_h);
+        if self.last_camera_key != Some(camera_key) {
+            let actual_aspect = (base_w as f32) / (base_h as f32);
+            let cam = model.framing.camera_for_aspect(actual_aspect);
 
-        queue.write_buffer(
-            &self.frame_uniform_buffer,
-            0,
-            bytemuck::bytes_of(&FrameUniforms {
-                view_proj: cam.view_proj.to_cols_array_2d(),
-                camera_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0],
-            }),
-        );
+            queue.write_buffer(
+                &self.frame_uniform_buffer,
+                0,
+                bytemuck::bytes_of(&FrameUniforms {
+                    view_proj: cam.view_proj.to_cols_array_2d(),
+                    camera_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0],
+                }),
+            );
+            self.last_camera_key = Some(camera_key);
+        }
 
         let mat_bytes = bytemuck::cast_slice(&snapshot.skin_matrices);
         if !mat_bytes.is_empty() {
@@ -817,14 +895,22 @@ impl NativeVrmPipeline {
         }
 
         if self.uploaded_morph_revision != snapshot.morph_revision {
+            if self.uploaded_span_revisions.len() != snapshot.morph_patches.len() {
+                self.uploaded_span_revisions
+                    .resize(snapshot.morph_patches.len(), 0);
+            }
             if let Some(vb) = &self.vertex_buffer {
-                for patch in snapshot.morph_patches.iter() {
+                for (i, patch) in snapshot.morph_patches.iter().enumerate() {
+                    if self.uploaded_span_revisions[i] == patch.revision {
+                        continue;
+                    }
                     let byte_offset =
                         (patch.vertex_offset as u64) * (std::mem::size_of::<VrmGpuVertex>() as u64);
                     let patch_bytes = bytemuck::cast_slice(&patch.vertices);
                     if !patch_bytes.is_empty() {
                         queue.write_buffer(vb, byte_offset, patch_bytes);
                     }
+                    self.uploaded_span_revisions[i] = patch.revision;
                 }
             }
             self.uploaded_morph_revision = snapshot.morph_revision;
@@ -866,18 +952,26 @@ impl NativeVrmPipeline {
             offscreen_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
             offscreen_pass.set_bind_group(0, &self.frame_bind_group, &[]);
 
+            let mut active_double_sided: Option<bool> = None;
+            let mut active_mat_idx: Option<usize> = None;
             for chunk in &model.gpu_mesh.opaque_chunks {
                 if chunk.index_count == 0 {
                     continue;
                 }
                 if let Some(mat_gpu) = self.model_materials.get(chunk.material_index) {
-                    let pipe = if mat_gpu.double_sided {
-                        &self.opaque_double_sided
-                    } else {
-                        &self.opaque_cull_back
-                    };
-                    offscreen_pass.set_pipeline(pipe);
-                    offscreen_pass.set_bind_group(1, &mat_gpu.bind_group, &[]);
+                    if active_double_sided != Some(mat_gpu.double_sided) {
+                        let pipe = if mat_gpu.double_sided {
+                            &self.opaque_double_sided
+                        } else {
+                            &self.opaque_cull_back
+                        };
+                        offscreen_pass.set_pipeline(pipe);
+                        active_double_sided = Some(mat_gpu.double_sided);
+                    }
+                    if active_mat_idx != Some(chunk.material_index) {
+                        offscreen_pass.set_bind_group(1, &mat_gpu.bind_group, &[]);
+                        active_mat_idx = Some(chunk.material_index);
+                    }
                     offscreen_pass.draw_indexed(
                         chunk.index_offset..(chunk.index_offset + chunk.index_count),
                         chunk.vertex_offset as i32,
@@ -887,12 +981,16 @@ impl NativeVrmPipeline {
             }
 
             offscreen_pass.set_pipeline(&self.blend_double_sided);
+            let mut active_blend_mat_idx: Option<usize> = None;
             for chunk in &model.gpu_mesh.blend_chunks {
                 if chunk.index_count == 0 {
                     continue;
                 }
                 if let Some(mat_gpu) = self.model_materials.get(chunk.material_index) {
-                    offscreen_pass.set_bind_group(1, &mat_gpu.bind_group, &[]);
+                    if active_blend_mat_idx != Some(chunk.material_index) {
+                        offscreen_pass.set_bind_group(1, &mat_gpu.bind_group, &[]);
+                        active_blend_mat_idx = Some(chunk.material_index);
+                    }
                     offscreen_pass.draw_indexed(
                         chunk.index_offset..(chunk.index_offset + chunk.index_count),
                         chunk.vertex_offset as i32,
@@ -1011,6 +1109,8 @@ impl NativeVrmPipeline {
             None
         };
         self.uploaded_morph_revision = 0;
+        self.uploaded_span_revisions.clear();
+        self.last_camera_key = None;
         self.cached_model_id = Some(model.id);
     }
 }
@@ -1484,6 +1584,7 @@ struct NativePack2DPipeline {
     vertex_buffer: Option<wgpu::Buffer>,
     vertex_capacity_bytes: usize,
     draw_slices: Vec<DrawSlice2D>,
+    scratch_vertices: Vec<Vertex2D>,
 }
 
 impl NativePack2DPipeline {
@@ -1620,6 +1721,7 @@ impl NativePack2DPipeline {
             vertex_buffer: None,
             vertex_capacity_bytes: 0,
             draw_slices: Vec::new(),
+            scratch_vertices: Vec::new(),
         }
     }
 
@@ -1723,7 +1825,12 @@ impl NativePack2DPipeline {
         }
 
         let content_bounds = compute_pack_content_bounds(pack);
-        let mut vertices = Vec::with_capacity(pack.layers.len() * 6);
+        self.scratch_vertices.clear();
+        let needed_verts = pack.layers.len() * 6;
+        if self.scratch_vertices.capacity() < needed_verts {
+            self.scratch_vertices
+                .reserve(needed_verts - self.scratch_vertices.capacity());
+        }
 
         for (layer_index, layer) in pack.layers.iter().enumerate() {
             if layer.width == 0 || layer.height == 0 || !layer_visible_for_pose(&layer.spec, pose) {
@@ -1778,19 +1885,20 @@ impl NativePack2DPipeline {
                 uv: [0.0, 1.0],
             };
 
-            let first_vertex = vertices.len() as u32;
-            vertices.extend_from_slice(&[tl, bl, br, tl, br, tr]);
+            let first_vertex = self.scratch_vertices.len() as u32;
+            self.scratch_vertices
+                .extend_from_slice(&[tl, bl, br, tl, br, tr]);
             self.draw_slices.push(DrawSlice2D {
                 layer_index,
                 first_vertex,
             });
         }
 
-        if vertices.is_empty() {
+        if self.scratch_vertices.is_empty() {
             return;
         }
 
-        let bytes = bytemuck::cast_slice(&vertices);
+        let bytes = bytemuck::cast_slice(&self.scratch_vertices);
         if bytes.len() > self.vertex_capacity_bytes || self.vertex_buffer.is_none() {
             let new_cap = bytes.len().next_power_of_two().max(1024);
             self.vertex_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
@@ -2035,8 +2143,8 @@ impl NativeRenderer {
                     &self.queue,
                     model,
                     snapshot,
-                    self.surface_config.width,
-                    self.surface_config.height,
+                    [self.surface_config.width, self.surface_config.height],
+                    safe_ppp,
                 );
                 self.vrm_pipeline.render_offscreen(&mut encoder, model);
                 true
@@ -2280,5 +2388,51 @@ mod tests {
         assert!((scale_n - 100.0 / 512.0).abs() < 1e-5);
         assert!((pivot_n[0] + rect_n.x - 0.0).abs() < 1e-4);
         assert!((pivot_n[0] + rect_n.x + rect_n.width - 100.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn compute_vrm_offscreen_size_cases() {
+        // Low-DPI small viewport -> 2x SSAA with 0.5 filter radius
+        assert_eq!(
+            compute_vrm_offscreen_size(260, 320, 1.0, 2048, None),
+            (520, 640, 0.5)
+        );
+        // HiDPI viewport -> 1x with crisp 0.0 filter radius
+        assert_eq!(
+            compute_vrm_offscreen_size(520, 640, 2.0, 2048, None),
+            (520, 640, 0.0)
+        );
+        // Large viewport -> 1x with crisp 0.0 filter radius
+        assert_eq!(
+            compute_vrm_offscreen_size(1000, 1200, 1.0, 2048, None),
+            (1000, 1200, 0.0)
+        );
+        // Explicit override Some(1) / Some(2)
+        assert_eq!(
+            compute_vrm_offscreen_size(260, 320, 1.0, 2048, Some(1)),
+            (260, 320, 0.0)
+        );
+        assert_eq!(
+            compute_vrm_offscreen_size(520, 640, 2.0, 2048, Some(2)),
+            (1040, 1280, 0.5)
+        );
+        // Clamping to max_tex_dim
+        assert_eq!(
+            compute_vrm_offscreen_size(600, 700, 1.0, 1024, Some(2)),
+            (1024, 1024, 0.5)
+        );
+        assert_eq!(
+            compute_vrm_offscreen_size(1500, 1500, 1.0, 1024, None),
+            (1024, 1024, 0.0)
+        );
+        // Non-finite ppp & zero dimensions
+        assert_eq!(
+            compute_vrm_offscreen_size(260, 320, f32::NAN, 2048, None),
+            (520, 640, 0.5)
+        );
+        assert_eq!(
+            compute_vrm_offscreen_size(0, 0, 1.0, 2048, None),
+            (2, 2, 0.5)
+        );
     }
 }
