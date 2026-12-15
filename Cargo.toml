@@ -17,7 +17,6 @@ egui-winit = { version = "0.33", default-features = false }
 futures-util = "0.3"
 glam = "0.29"
 gltf = { version = "1.4", default-features = false, features = ["extras", "names", "utils"] }
-iced = { version = "0.14", features = ["tokio", "svg", "canvas", "advanced", "image"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 raw-window-handle = "0.6"
 reqwest = { version = "0.13", features = ["json"] }
@@ -35,7 +34,6 @@ winit = "0.30"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", features = ["screencast"] }
-iced_exwlshell = "0.21"
 pipewire = "0.10"
 smithay-client-toolkit = "0.21"
 wayland-client = "0.31"

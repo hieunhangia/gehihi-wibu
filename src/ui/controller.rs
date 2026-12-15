@@ -1,11 +1,8 @@
-use std::hash::{Hash, Hasher};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use bytes::Bytes;
-use futures_util::{SinkExt, Stream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
@@ -328,40 +325,6 @@ impl Drop for RuntimeBridge {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-struct SubscriptionSeed {
-    runtime_cfg: RuntimeConfig,
-}
-
-impl Hash for SubscriptionSeed {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        "gehihi-runtime-controller".hash(state);
-    }
-}
-
-/// Build the background Iced subscription that bridges audio, screen capture, and Gemini Live.
-pub fn runtime_subscription(runtime_cfg: RuntimeConfig) -> iced::Subscription<UiRuntimeEvent> {
-    iced::Subscription::run_with(SubscriptionSeed { runtime_cfg }, build_runtime_stream)
-}
-
-fn build_runtime_stream(
-    seed: &SubscriptionSeed,
-) -> Pin<Box<dyn Stream<Item = UiRuntimeEvent> + Send>> {
-    let runtime_cfg = seed.runtime_cfg.clone();
-    Box::pin(iced::stream::channel(128, async move |mut output| {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<ControllerCommand>();
-        if output.send(UiRuntimeEvent::ControllerReady(cmd_tx)).await.is_err() {
-            return;
-        }
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<UiRuntimeEvent>();
-        tokio::spawn(run_controller_loop(runtime_cfg, cmd_rx, event_tx, None));
-        while let Some(ev) = event_rx.recv().await {
-            if output.send(ev).await.is_err() {
-                break;
-            }
-        }
-    }))
 }
 
 pub async fn run_controller_loop(

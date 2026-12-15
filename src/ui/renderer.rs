@@ -1851,6 +1851,34 @@ impl NativeRenderer {
         let surface = instance
             .create_surface(target)
             .context("failed to create wgpu surface")?;
+        Self::from_surface(instance, surface, width_px, height_px)
+    }
+
+    /// Initialize a native transparent renderer from an unsafe raw window/display surface target
+    /// (e.g., a Wayland `wlr-layer-shell` surface via `raw-window-handle`).
+    ///
+    /// # Safety
+    /// The display and window handles inside `target` MUST remain valid for the entire lifetime
+    /// of the returned `NativeRenderer` (drop `NativeRenderer` before destroying the Wayland surface
+    /// or connection).
+    pub unsafe fn new_unsafe(
+        target: wgpu::SurfaceTargetUnsafe,
+        width_px: u32,
+        height_px: u32,
+    ) -> Result<Self> {
+        let instance = create_transparent_wgpu_instance();
+        // SAFETY: Caller guarantees raw handles outlive `NativeRenderer`.
+        let surface = unsafe { instance.create_surface_unsafe(target) }
+            .context("failed to create unsafe wgpu surface")?;
+        Self::from_surface(instance, surface, width_px, height_px)
+    }
+
+    fn from_surface(
+        instance: wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        width_px: u32,
+        height_px: u32,
+    ) -> Result<Self> {
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
