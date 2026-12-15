@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 pub mod catalog;
+pub mod humanoid;
 pub mod lipsync;
 pub mod pack2d;
 pub mod state;
@@ -20,9 +21,10 @@ pub use state::{
     GazeTarget,
 };
 pub use vrm::{
-    AlphaMode, ExpressionKey, HumanoidBone, MorphBinding, MorphTargetDelta, SpringJointSpec,
-    VrmCameraFraming, VrmDrawChunk, VrmFrameSnapshot, VrmGpuVertex, VrmMaterial, VrmModel,
-    VrmNode, VrmPrimitive, VrmRigState, VrmSkin, VrmTexture, VrmVersion,
+    AlphaMode, BoneMask, ExpressionKey, HumanoidBone, MorphBinding, MorphTargetDelta,
+    NormalizedPose, RigCalibration, SpringJointSpec, VrmCameraFraming, VrmDrawChunk,
+    VrmFrameSnapshot, VrmGpuVertex, VrmMaterial, VrmModel, VrmNode, VrmPrimitive, VrmRigState,
+    VrmSkin, VrmTexture, VrmVersion,
 };
 
 #[derive(Debug)]

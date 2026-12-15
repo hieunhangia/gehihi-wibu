@@ -12,6 +12,10 @@ use serde_json::Value;
 
 use crate::avatar::state::AvatarPose;
 
+pub use crate::avatar::humanoid::{
+    BoneMask, ExpressionKey, HumanoidBone, NormalizedPose, RigCalibration,
+};
+
 static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,162 +31,6 @@ pub enum AlphaMode {
     Blend,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum HumanoidBone {
-    Hips,
-    Spine,
-    Chest,
-    UpperChest,
-    Neck,
-    Head,
-    LeftEye,
-    RightEye,
-    LeftShoulder,
-    RightShoulder,
-    LeftUpperArm,
-    RightUpperArm,
-    LeftLowerArm,
-    RightLowerArm,
-    LeftHand,
-    RightHand,
-    LeftUpperLeg,
-    RightUpperLeg,
-    LeftLowerLeg,
-    RightLowerLeg,
-    LeftFoot,
-    RightFoot,
-    LeftToes,
-    RightToes,
-}
-
-impl HumanoidBone {
-    fn from_vrm1_name(name: &str) -> Option<Self> {
-        match name {
-            "hips" => Some(Self::Hips),
-            "spine" => Some(Self::Spine),
-            "chest" => Some(Self::Chest),
-            "upperChest" => Some(Self::UpperChest),
-            "neck" => Some(Self::Neck),
-            "head" => Some(Self::Head),
-            "leftEye" => Some(Self::LeftEye),
-            "rightEye" => Some(Self::RightEye),
-            "leftShoulder" => Some(Self::LeftShoulder),
-            "rightShoulder" => Some(Self::RightShoulder),
-            "leftUpperArm" => Some(Self::LeftUpperArm),
-            "rightUpperArm" => Some(Self::RightUpperArm),
-            "leftLowerArm" => Some(Self::LeftLowerArm),
-            "rightLowerArm" => Some(Self::RightLowerArm),
-            "leftHand" => Some(Self::LeftHand),
-            "rightHand" => Some(Self::RightHand),
-            "leftUpperLeg" => Some(Self::LeftUpperLeg),
-            "rightUpperLeg" => Some(Self::RightUpperLeg),
-            "leftLowerLeg" => Some(Self::LeftLowerLeg),
-            "rightLowerLeg" => Some(Self::RightLowerLeg),
-            "leftFoot" => Some(Self::LeftFoot),
-            "rightFoot" => Some(Self::RightFoot),
-            "leftToes" => Some(Self::LeftToes),
-            "rightToes" => Some(Self::RightToes),
-            _ => None,
-        }
-    }
-
-    fn from_vrm0_name(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "hips" => Some(Self::Hips),
-            "spine" => Some(Self::Spine),
-            "chest" => Some(Self::Chest),
-            "upperchest" => Some(Self::UpperChest),
-            "neck" => Some(Self::Neck),
-            "head" => Some(Self::Head),
-            "lefteye" => Some(Self::LeftEye),
-            "righteye" => Some(Self::RightEye),
-            "leftshoulder" => Some(Self::LeftShoulder),
-            "rightshoulder" => Some(Self::RightShoulder),
-            "leftupperarm" => Some(Self::LeftUpperArm),
-            "rightupperarm" => Some(Self::RightUpperArm),
-            "leftlowerarm" => Some(Self::LeftLowerArm),
-            "rightlowerarm" => Some(Self::RightLowerArm),
-            "lefthand" => Some(Self::LeftHand),
-            "righthand" => Some(Self::RightHand),
-            "leftupperleg" => Some(Self::LeftUpperLeg),
-            "rightupperleg" => Some(Self::RightUpperLeg),
-            "leftlowerleg" => Some(Self::LeftLowerLeg),
-            "rightlowerleg" => Some(Self::RightLowerLeg),
-            "leftfoot" => Some(Self::LeftFoot),
-            "rightfoot" => Some(Self::RightFoot),
-            "lefttoes" => Some(Self::LeftToes),
-            "righttoes" => Some(Self::RightToes),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ExpressionKey {
-    Neutral,
-    Happy,
-    Angry,
-    Sad,
-    Relaxed,
-    Surprised,
-    Blink,
-    Aa,
-    Ih,
-    Ou,
-    Ee,
-    Oh,
-    LookUp,
-    LookDown,
-    LookLeft,
-    LookRight,
-}
-
-impl ExpressionKey {
-    fn from_vrm1_preset(name: &str) -> Option<Self> {
-        match name {
-            "neutral" => Some(Self::Neutral),
-            "happy" => Some(Self::Happy),
-            "angry" => Some(Self::Angry),
-            "sad" => Some(Self::Sad),
-            "relaxed" => Some(Self::Relaxed),
-            "surprised" => Some(Self::Surprised),
-            "blink" => Some(Self::Blink),
-            "aa" => Some(Self::Aa),
-            "ih" => Some(Self::Ih),
-            "ou" => Some(Self::Ou),
-            "ee" => Some(Self::Ee),
-            "oh" => Some(Self::Oh),
-            "lookUp" => Some(Self::LookUp),
-            "lookDown" => Some(Self::LookDown),
-            "lookLeft" => Some(Self::LookLeft),
-            "lookRight" => Some(Self::LookRight),
-            _ => None,
-        }
-    }
-
-    fn from_vrm0_preset(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "neutral" => Some(Self::Neutral),
-            "joy" | "happy" => Some(Self::Happy),
-            "angry" => Some(Self::Angry),
-            "sorrow" | "sad" => Some(Self::Sad),
-            "fun" | "relaxed" => Some(Self::Relaxed),
-            "surprised" => Some(Self::Surprised),
-            "blink" => Some(Self::Blink),
-            "a" | "aa" => Some(Self::Aa),
-            "i" | "ih" => Some(Self::Ih),
-            "u" | "ou" => Some(Self::Ou),
-            "e" | "ee" => Some(Self::Ee),
-            "o" | "oh" => Some(Self::Oh),
-            "lookup" => Some(Self::LookUp),
-            "lookdown" => Some(Self::LookDown),
-            "lookleft" => Some(Self::LookLeft),
-            "lookright" => Some(Self::LookRight),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct MorphTargetDelta {
     pub positions: Vec<[f32; 3]>,
@@ -193,6 +41,13 @@ pub struct MorphTargetDelta {
 pub struct MorphBinding {
     pub mesh_index: usize,
     pub morph_index: usize,
+    pub weight: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ResolvedMorphBinding {
+    pub span_idx: usize,
+    pub morph_idx: usize,
     pub weight: f32,
 }
 
@@ -375,7 +230,9 @@ pub struct VrmModel {
     pub nodes: Vec<VrmNode>,
     pub topo_order: Vec<usize>,
     pub humanoid: HashMap<HumanoidBone, usize>,
+    pub calibration: RigCalibration,
     pub expressions: HashMap<ExpressionKey, Vec<MorphBinding>>,
+    pub expr_morph_targets: [Vec<ResolvedMorphBinding>; ExpressionKey::COUNT],
     pub skins: Vec<VrmSkin>,
     pub materials: Vec<VrmMaterial>,
     pub textures: Vec<VrmTexture>,
@@ -425,6 +282,7 @@ impl VrmModel {
         let name = parse_model_name(extensions, version);
         let (nodes, topo_order) = parse_nodes(&gltf)?;
         let humanoid = parse_humanoid(extensions, version, nodes.len());
+        let calibration = RigCalibration::build(version, &nodes, &topo_order, &humanoid);
         let expressions = parse_expressions(&gltf, extensions, version);
         let (textures, texture_map) = parse_textures(&gltf, &buffers);
         let materials = parse_materials(&gltf, &root_json, extensions, version, &texture_map);
@@ -433,7 +291,7 @@ impl VrmModel {
         let spring_joints = parse_spring_joints(extensions, version, &nodes);
 
         let framing = compute_framing(
-            version,
+            &calibration,
             &nodes,
             &topo_order,
             &humanoid,
@@ -442,6 +300,8 @@ impl VrmModel {
             &primitives,
         );
         let gpu_mesh = build_gpu_static_mesh(&nodes, &skins, &materials, &primitives);
+        let expr_morph_targets =
+            build_expr_morph_targets(&expressions, &gpu_mesh.morph_spans, &primitives);
 
         Ok(Self {
             id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed),
@@ -450,7 +310,9 @@ impl VrmModel {
             nodes,
             topo_order,
             humanoid,
+            calibration,
             expressions,
+            expr_morph_targets,
             skins,
             materials,
             textures,
@@ -460,6 +322,31 @@ impl VrmModel {
             gpu_mesh,
         })
     }
+}
+
+fn build_expr_morph_targets(
+    expressions: &HashMap<ExpressionKey, Vec<MorphBinding>>,
+    morph_spans: &[VrmMorphPrimSpan],
+    primitives: &[VrmPrimitive],
+) -> [Vec<ResolvedMorphBinding>; ExpressionKey::COUNT] {
+    let mut table: [Vec<ResolvedMorphBinding>; ExpressionKey::COUNT] =
+        std::array::from_fn(|_| Vec::new());
+    for (key, bindings) in expressions {
+        let slot = &mut table[key.index()];
+        for b in bindings {
+            for (span_idx, span) in morph_spans.iter().enumerate() {
+                let prim = &primitives[span.prim_index];
+                if prim.mesh_index == b.mesh_index && b.morph_index < prim.morph_targets.len() {
+                    slot.push(ResolvedMorphBinding {
+                        span_idx,
+                        morph_idx: b.morph_index,
+                        weight: b.weight,
+                    });
+                }
+            }
+        }
+    }
+    table
 }
 
 fn extract_buffers(gltf: &gltf::Gltf) -> Result<Vec<Vec<u8>>> {
@@ -1246,319 +1133,124 @@ fn compute_bone_axis_length(nodes: &[VrmNode], idx: usize) -> (Vec3, f32) {
     (Vec3::NEG_Y, 0.07)
 }
 
-fn root_facing_rotation(version: VrmVersion) -> Quat {
+pub(crate) fn root_facing_rotation(version: VrmVersion) -> Quat {
     match version {
         VrmVersion::Vrm0 => Quat::from_rotation_y(PI),
         VrmVersion::Vrm1 => Quat::IDENTITY,
     }
 }
 
-struct PoseRig<'a> {
-    nodes: &'a [VrmNode],
-    root_mat: Mat4,
-    root_rot: Quat,
-    local_trans: Vec<Vec3>,
-    local_rots: Vec<Quat>,
-    world: Vec<Mat4>,
+#[inline]
+fn finite_or(v: f32, default: f32) -> f32 {
+    if v.is_finite() { v } else { default }
 }
 
-fn safe_rotation_arc(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Quat {
-    if from.length_squared() < 1e-8 || to.length_squared() < 1e-8 {
-        return Quat::IDENTITY;
-    }
-    let a = from.normalize();
-    let b = to.normalize();
-    let dot = a.dot(b).clamp(-1.0, 1.0);
-    if dot > 0.99995 {
-        return Quat::IDENTITY;
-    }
-    if dot < -0.99995 {
-        let mut ortho = fallback_axis - a * fallback_axis.dot(a);
-        if ortho.length_squared() < 1e-6 {
-            ortho = Vec3::Z - a * Vec3::Z.dot(a);
-        }
-        if ortho.length_squared() < 1e-6 {
-            ortho = Vec3::Y - a * Vec3::Y.dot(a);
-        }
-        if ortho.length_squared() < 1e-6 {
-            ortho = Vec3::X - a * Vec3::X.dot(a);
-        }
-        let axis = ortho.normalize_or_zero();
-        return if axis.length_squared() > 1e-8 {
-            Quat::from_axis_angle(axis, PI)
-        } else {
-            Quat::IDENTITY
-        };
-    }
-    Quat::from_rotation_arc(a, b).normalize()
-}
+pub fn avatar_pose_to_normalized_pose(pose: &AvatarPose, has_eye_bones: bool) -> NormalizedPose {
+    let mut out = NormalizedPose::default();
 
-fn slerp_direction(from: Vec3, to: Vec3, t: f32, fallback_axis: Vec3) -> Vec3 {
-    let t = t.clamp(0.0, 1.0);
-    let q = Quat::IDENTITY.slerp(safe_rotation_arc(from, to, fallback_axis), t);
-    (q * from.normalize_or_zero()).normalize_or_zero()
-}
+    let breath = finite_or(pose.breath, 0.0);
+    let body_sway = finite_or(pose.body_sway, 0.0);
+    let head_yaw = finite_or(pose.head_yaw, 0.0);
+    let head_pitch = finite_or(pose.head_pitch, 0.0);
+    let head_roll = finite_or(pose.head_roll, 0.0);
+    let eye_x = finite_or(pose.eye_x, 0.0);
+    let eye_y = finite_or(pose.eye_y, 0.0);
+    let shrug = finite_or(pose.gesture_shrug, 0.0).clamp(0.0, 1.0);
+    let wave = finite_or(pose.gesture_wave, 0.0).clamp(0.0, 1.0);
+    let phase = finite_or(pose.gesture_wave_phase, 0.0);
 
-fn update_subtree_world_matrices(
-    nodes: &[VrmNode],
-    root_mat: Mat4,
-    local_trans: &[Vec3],
-    local_rots: &[Quat],
-    world: &mut [Mat4],
-    start_idx: usize,
-) {
-    let mut stack = vec![start_idx];
-    while let Some(idx) = stack.pop() {
-        let node = &nodes[idx];
-        let local_mat =
-            Mat4::from_scale_rotation_translation(node.scale, local_rots[idx], local_trans[idx]);
-        world[idx] = match node.parent {
-            Some(p) => world[p] * local_mat,
-            None => root_mat * local_mat,
-        };
-        for &child in &node.children {
-            stack.push(child);
-        }
-    }
-}
+    out.hips_translation = Vec3::new(0.0, breath * 0.006, 0.0);
+    out.set_bone(HumanoidBone::Hips, Quat::from_rotation_z(-body_sway * 0.015));
 
-fn parent_world_rotation(nodes: &[VrmNode], root_rot: Quat, world: &[Mat4], idx: usize) -> Quat {
-    match nodes[idx].parent {
-        Some(p) => {
-            let (_, r, _) = world[p].to_scale_rotation_translation();
-            if r.is_finite() && r.length_squared() > 1e-8 {
-                r.normalize()
-            } else {
-                root_rot
-            }
-        }
-        None => root_rot,
-    }
-}
-
-fn apply_world_rotation_delta(rig: &mut PoseRig<'_>, bone_idx: usize, delta_world: Quat) {
-    let parent_rot = parent_world_rotation(rig.nodes, rig.root_rot, &rig.world, bone_idx);
-    let current_world_rot = (parent_rot * rig.local_rots[bone_idx]).normalize();
-    let target_world_rot = (delta_world * current_world_rot).normalize();
-    rig.local_rots[bone_idx] = (parent_rot.inverse() * target_world_rot).normalize();
-    update_subtree_world_matrices(
-        rig.nodes,
-        rig.root_mat,
-        &rig.local_trans,
-        &rig.local_rots,
-        &mut rig.world,
-        bone_idx,
-    );
-}
-
-fn aim_bone_toward_world_dir(
-    rig: &mut PoseRig<'_>,
-    bone_idx: usize,
-    child_hint: Option<usize>,
-    fallback_world_dir: Vec3,
-    target_world_dir: Vec3,
-    fallback_axis: Vec3,
-) {
-    let bone_pos = rig.world[bone_idx].w_axis.truncate();
-    let child_dir = child_hint
-        .and_then(|c| {
-            let v = rig.world.get(c)?.w_axis.truncate() - bone_pos;
-            (v.is_finite() && v.length_squared() > 1e-6).then(|| v.normalize())
-        })
-        .or_else(|| {
-            rig.nodes[bone_idx].children.first().and_then(|&c| {
-                let v = rig.world.get(c)?.w_axis.truncate() - bone_pos;
-                (v.is_finite() && v.length_squared() > 1e-6).then(|| v.normalize())
-            })
-        });
-
-    let current_dir = child_dir.unwrap_or_else(|| fallback_world_dir.normalize_or_zero());
-    let delta_world = safe_rotation_arc(current_dir, target_world_dir, fallback_axis);
-    apply_world_rotation_delta(rig, bone_idx, delta_world);
-}
-
-fn compute_posed_transforms_and_world(
-    version: VrmVersion,
-    nodes: &[VrmNode],
-    topo_order: &[usize],
-    humanoid: &HashMap<HumanoidBone, usize>,
-    pose: &AvatarPose,
-) -> (Vec<Vec3>, Vec<Quat>, Vec<Mat4>) {
-    let root_rot = root_facing_rotation(version);
-    let root_mat = Mat4::from_quat(root_rot);
-    let local_trans: Vec<Vec3> = nodes.iter().map(|n| n.translation).collect();
-    let local_rots: Vec<Quat> = nodes.iter().map(|n| n.rotation).collect();
-    let mut world = vec![Mat4::IDENTITY; nodes.len()];
-    evaluate_world_matrices(
-        nodes,
-        topo_order,
-        root_mat,
-        &local_trans,
-        &local_rots,
-        &mut world,
+    out.set_bone(
+        HumanoidBone::Spine,
+        Quat::from_rotation_y(body_sway * 0.025)
+            * Quat::from_rotation_x(-(breath - 0.5) * 0.025)
+            * Quat::from_rotation_z(-body_sway * 0.018),
     );
 
-    let mut rig = PoseRig {
-        nodes,
-        root_mat,
-        root_rot,
-        local_trans,
-        local_rots,
-        world,
-    };
+    let half_breath = Quat::from_rotation_x(-(breath - 0.5) * 0.015);
+    out.set_bone(HumanoidBone::Chest, half_breath);
+    out.set_bone(HumanoidBone::UpperChest, half_breath);
 
-    // Apply procedural posing strictly top-down in Canonical World Space.
-    if let Some(&hips) = humanoid.get(&HumanoidBone::Hips) {
-        rig.local_trans[hips] += Vec3::new(0.0, pose.breath * 0.006, 0.0);
-        update_subtree_world_matrices(
-            rig.nodes,
-            rig.root_mat,
-            &rig.local_trans,
-            &rig.local_rots,
-            &mut rig.world,
-            hips,
-        );
-        apply_world_rotation_delta(
-            &mut rig,
-            hips,
-            Quat::from_rotation_z(-pose.body_sway * 0.015),
-        );
-    }
+    out.set_bone(
+        HumanoidBone::Neck,
+        Quat::from_rotation_y(head_yaw * 0.35)
+            * Quat::from_rotation_x(-head_pitch * 0.35)
+            * Quat::from_rotation_z(-head_roll * 0.35),
+    );
+    out.set_bone(
+        HumanoidBone::Head,
+        Quat::from_rotation_y(head_yaw * 0.65)
+            * Quat::from_rotation_x(-head_pitch * 0.65)
+            * Quat::from_rotation_z(-head_roll * 0.65),
+    );
 
-    if let Some(&spine) = humanoid.get(&HumanoidBone::Spine) {
-        let delta = Quat::from_rotation_y(pose.body_sway * 0.025)
-            * Quat::from_rotation_x(-(pose.breath - 0.5) * 0.025)
-            * Quat::from_rotation_z(-pose.body_sway * 0.018);
-        apply_world_rotation_delta(&mut rig, spine, delta);
-    }
+    let eye_rot = Quat::from_rotation_y(eye_x * 0.24) * Quat::from_rotation_x(-eye_y * 0.16);
+    out.set_bone(HumanoidBone::LeftEye, eye_rot);
+    out.set_bone(HumanoidBone::RightEye, eye_rot);
 
-    let chest_opt = humanoid.get(&HumanoidBone::Chest).copied();
-    let upper_chest_opt = humanoid.get(&HumanoidBone::UpperChest).copied();
-    let breath_rot = -(pose.breath - 0.5) * 0.03;
-    match (chest_opt, upper_chest_opt) {
-        (Some(chest), Some(upper_chest)) => {
-            let half_delta = Quat::from_rotation_x(breath_rot * 0.5);
-            apply_world_rotation_delta(&mut rig, chest, half_delta);
-            apply_world_rotation_delta(&mut rig, upper_chest, half_delta);
-        }
-        (Some(chest), None) => {
-            apply_world_rotation_delta(&mut rig, chest, Quat::from_rotation_x(breath_rot));
-        }
-        (None, Some(upper_chest)) => {
-            apply_world_rotation_delta(&mut rig, upper_chest, Quat::from_rotation_x(breath_rot));
-        }
-        (None, None) => {}
-    }
+    let lift = shrug * 0.16 + (breath - 0.5) * 0.015;
+    out.set_bone(HumanoidBone::LeftShoulder, Quat::from_rotation_z(lift));
+    out.set_bone(HumanoidBone::RightShoulder, Quat::from_rotation_z(-lift));
 
-    if let Some(&neck) = humanoid.get(&HumanoidBone::Neck) {
-        let delta = Quat::from_rotation_y(pose.head_yaw * 0.35)
-            * Quat::from_rotation_x(-pose.head_pitch * 0.35)
-            * Quat::from_rotation_z(-pose.head_roll * 0.35);
-        apply_world_rotation_delta(&mut rig, neck, delta);
-    }
+    // Canonical T-pose: Left arm points +X, Right arm points -X.
+    let l_upper_z = -1.32 + shrug * 0.16 + body_sway * 0.02;
+    out.set_bone(HumanoidBone::LeftUpperArm, Quat::from_rotation_z(l_upper_z));
 
-    if let Some(&head) = humanoid.get(&HumanoidBone::Head) {
-        let delta = Quat::from_rotation_y(pose.head_yaw * 0.65)
-            * Quat::from_rotation_x(-pose.head_pitch * 0.65)
-            * Quat::from_rotation_z(-pose.head_roll * 0.65);
-        apply_world_rotation_delta(&mut rig, head, delta);
-    }
+    let idle_l_lower = Quat::from_rotation_y(-0.22);
+    let shrug_l_lower = Quat::from_rotation_y(-1.05) * Quat::from_rotation_z(0.15);
+    out.set_bone(
+        HumanoidBone::LeftLowerArm,
+        idle_l_lower.slerp(shrug_l_lower, shrug),
+    );
 
-    let eye_delta =
-        Quat::from_rotation_y(pose.eye_x * 0.24) * Quat::from_rotation_x(-pose.eye_y * 0.16);
-    for bone in [HumanoidBone::LeftEye, HumanoidBone::RightEye] {
-        if let Some(&eye_idx) = humanoid.get(&bone) {
-            apply_world_rotation_delta(&mut rig, eye_idx, eye_delta);
-        }
-    }
+    let r_upper_z = 1.32 - shrug * 0.16 + body_sway * 0.02;
+    let idle_r_upper = Quat::from_rotation_z(r_upper_z);
+    let wave_r_upper = Quat::from_rotation_y(0.42) * Quat::from_rotation_z(-0.48);
+    out.set_bone(
+        HumanoidBone::RightUpperArm,
+        idle_r_upper.slerp(wave_r_upper, wave),
+    );
 
-    let shrug = pose.gesture_shrug.clamp(0.0, 1.0);
-    let lift = shrug * 0.16 + (pose.breath - 0.5) * 0.015;
-    if let Some(&ls) = humanoid.get(&HumanoidBone::LeftShoulder) {
-        apply_world_rotation_delta(&mut rig, ls, Quat::from_rotation_z(lift));
-    }
-    if let Some(&rs) = humanoid.get(&HumanoidBone::RightShoulder) {
-        apply_world_rotation_delta(&mut rig, rs, Quat::from_rotation_z(-lift));
-    }
-
-    if let Some(&lua) = humanoid.get(&HumanoidBone::LeftUpperArm) {
-        let idle_l_upper = Vec3::new(
-            0.24 + shrug * 0.14 + pose.body_sway * 0.02,
-            -0.97 + shrug * 0.06,
-            0.04,
-        )
-        .normalize();
-        aim_bone_toward_world_dir(
-            &mut rig,
-            lua,
-            humanoid.get(&HumanoidBone::LeftLowerArm).copied(),
-            Vec3::X,
-            idle_l_upper,
-            Vec3::Z,
-        );
-    }
-    if let Some(&lla) = humanoid.get(&HumanoidBone::LeftLowerArm) {
-        let idle_l_lower = Vec3::new(0.16 + pose.body_sway * 0.02, -0.96, 0.22).normalize();
-        let shrug_l_lower = Vec3::new(0.42, -0.35, 0.84).normalize();
-        let target_l_lower = slerp_direction(idle_l_lower, shrug_l_lower, shrug, Vec3::Z);
-        aim_bone_toward_world_dir(
-            &mut rig,
-            lla,
-            humanoid.get(&HumanoidBone::LeftHand).copied(),
-            Vec3::X,
-            target_l_lower,
-            Vec3::Z,
-        );
-    }
-
-    let wave = pose.gesture_wave.clamp(0.0, 1.0);
-    let phase = if pose.gesture_wave_phase.is_finite() {
-        pose.gesture_wave_phase
-    } else {
-        0.0
-    };
-    if let Some(&rua) = humanoid.get(&HumanoidBone::RightUpperArm) {
-        let idle_r_upper = Vec3::new(
-            -0.24 - shrug * 0.14 + pose.body_sway * 0.02,
-            -0.97 + shrug * 0.06,
-            0.04,
-        )
-        .normalize();
-        let wave_r_upper = Vec3::new(-0.82, 0.44, 0.36).normalize();
-        let target_r_upper = slerp_direction(idle_r_upper, wave_r_upper, wave, Vec3::Z);
-        aim_bone_toward_world_dir(
-            &mut rig,
-            rua,
-            humanoid.get(&HumanoidBone::RightLowerArm).copied(),
-            Vec3::NEG_X,
-            target_r_upper,
-            Vec3::Z,
-        );
-    }
     let wave_osc = phase.sin() * 0.32 * wave;
-    if let Some(&rla) = humanoid.get(&HumanoidBone::RightLowerArm) {
-        let idle_r_lower = Vec3::new(-0.16 + pose.body_sway * 0.02, -0.96, 0.22).normalize();
-        let shrug_r_lower = Vec3::new(-0.42, -0.35, 0.84).normalize();
-        let base_r_lower = slerp_direction(idle_r_lower, shrug_r_lower, shrug, Vec3::Z);
-        let wave_r_lower_center = Vec3::new(-0.18, 0.94, 0.28).normalize();
-        let wave_r_lower = (Quat::from_rotation_z(wave_osc) * wave_r_lower_center).normalize();
-        let target_r_lower = slerp_direction(base_r_lower, wave_r_lower, wave, Vec3::Z);
-        aim_bone_toward_world_dir(
-            &mut rig,
-            rla,
-            humanoid.get(&HumanoidBone::RightHand).copied(),
-            Vec3::NEG_X,
-            target_r_lower,
-            Vec3::Z,
-        );
-    }
-    if wave > 0.001
-        && let Some(&rh) = humanoid.get(&HumanoidBone::RightHand)
-    {
-        apply_world_rotation_delta(&mut rig, rh, Quat::from_rotation_z(wave_osc * 0.45));
+    let idle_r_lower = Quat::from_rotation_y(0.22);
+    let shrug_r_lower = Quat::from_rotation_y(1.05) * Quat::from_rotation_z(-0.15);
+    let base_r_lower = idle_r_lower.slerp(shrug_r_lower, shrug);
+    let wave_r_lower = Quat::from_rotation_z(-1.15 + wave_osc) * Quat::from_rotation_y(0.18);
+    out.set_bone(
+        HumanoidBone::RightLowerArm,
+        base_r_lower.slerp(wave_r_lower, wave),
+    );
+
+    if wave > 0.001 {
+        out.set_bone(HumanoidBone::RightHand, Quat::from_rotation_z(wave_osc * 0.45));
     }
 
-    (rig.local_trans, rig.local_rots, rig.world)
+    let w = &pose.emotion_weights;
+    out.set_expression(
+        ExpressionKey::Happy,
+        w.happy + w.excited * 0.9 + w.playful * 0.65,
+    );
+    out.set_expression(ExpressionKey::Surprised, w.surprised + w.excited * 0.25);
+    out.set_expression(ExpressionKey::Sad, w.sad + w.concerned * 0.65);
+    out.set_expression(ExpressionKey::Relaxed, w.playful * 0.45 + w.neutral * 0.15);
+    out.set_expression(ExpressionKey::Angry, w.focused * 0.25 + w.confused * 0.20);
+    out.set_expression(ExpressionKey::Blink, pose.blink);
+    out.set_expression(ExpressionKey::Aa, pose.vowels.aa);
+    out.set_expression(ExpressionKey::Ih, pose.vowels.ih);
+    out.set_expression(ExpressionKey::Ou, pose.vowels.ou);
+    out.set_expression(ExpressionKey::Ee, pose.vowels.ee);
+    out.set_expression(ExpressionKey::Oh, pose.vowels.oh);
+
+    if !has_eye_bones {
+        out.set_expression(ExpressionKey::LookRight, eye_x.max(0.0));
+        out.set_expression(ExpressionKey::LookLeft, (-eye_x).max(0.0));
+        out.set_expression(ExpressionKey::LookUp, eye_y.max(0.0));
+        out.set_expression(ExpressionKey::LookDown, (-eye_y).max(0.0));
+    }
+
+    out
 }
 
 fn estimate_plausible_humanoid_bounds(
@@ -1670,7 +1362,7 @@ fn estimate_eye_world_pos(
 }
 
 fn compute_framing(
-    version: VrmVersion,
+    calibration: &RigCalibration,
     nodes: &[VrmNode],
     topo_order: &[usize],
     humanoid: &HashMap<HumanoidBone, usize>,
@@ -1679,12 +1371,19 @@ fn compute_framing(
     primitives: &[VrmPrimitive],
 ) -> VrmCameraFraming {
     let fov_y_rad = 32.0_f32.to_radians();
-    let (_, _, world) = compute_posed_transforms_and_world(
-        version,
+    let has_eye_bones = calibration.bone_nodes[HumanoidBone::LeftEye.index()].is_some()
+        || calibration.bone_nodes[HumanoidBone::RightEye.index()].is_some();
+    let default_pose = avatar_pose_to_normalized_pose(&AvatarPose::default(), has_eye_bones);
+    let mut local_trans = vec![Vec3::ZERO; nodes.len()];
+    let mut local_rots = vec![Quat::IDENTITY; nodes.len()];
+    let mut world = vec![Mat4::IDENTITY; nodes.len()];
+    calibration.apply_normalized_pose(
         nodes,
         topo_order,
-        humanoid,
-        &AvatarPose::default(),
+        &default_pose,
+        &mut local_trans,
+        &mut local_rots,
+        &mut world,
     );
 
     let plausible = estimate_plausible_humanoid_bounds(humanoid, &world);
@@ -2113,17 +1812,26 @@ pub struct VrmRigState {
     cached_morph_patches: Arc<Vec<VrmMorphPatch>>,
     morph_revision: u64,
     latest: Arc<VrmFrameSnapshot>,
+    scratch_local_trans: Vec<Vec3>,
+    scratch_local_rots: Vec<Quat>,
+    scratch_world: Vec<Mat4>,
+    scratch_skin_matrices: Vec<[[f32; 4]; 4]>,
+    scratch_morph_weights: Vec<Vec<f32>>,
+    scratch_morphed_pos: Vec<[f32; 3]>,
+    scratch_morphed_norm: Vec<[f32; 3]>,
 }
 
 impl VrmRigState {
     pub fn new(model: &VrmModel) -> Self {
         let n = model.spring_joints.len();
-        let last_morph_weights = model
+        let node_count = model.nodes.len();
+        let last_morph_weights: Vec<Vec<f32>> = model
             .gpu_mesh
             .morph_spans
             .iter()
             .map(|span| vec![0.0; model.primitives[span.prim_index].morph_targets.len()])
             .collect();
+        let scratch_morph_weights = last_morph_weights.clone();
         let mut state = Self {
             current_tail: vec![Vec3::ZERO; n],
             prev_tail: vec![Vec3::ZERO; n],
@@ -2141,6 +1849,13 @@ impl VrmRigState {
                 total_vertex_count: model.gpu_mesh.base_vertices.len(),
                 total_index_count: model.gpu_mesh.indices.len(),
             }),
+            scratch_local_trans: vec![Vec3::ZERO; node_count],
+            scratch_local_rots: vec![Quat::IDENTITY; node_count],
+            scratch_world: vec![Mat4::IDENTITY; node_count],
+            scratch_skin_matrices: Vec::with_capacity(model.gpu_mesh.total_matrix_count),
+            scratch_morph_weights,
+            scratch_morphed_pos: Vec::new(),
+            scratch_morphed_norm: Vec::new(),
         };
         let _ = state.evaluate(model, &AvatarPose::default(), 1.0 / 60.0, 260.0 / 320.0);
         state
@@ -2150,89 +1865,20 @@ impl VrmRigState {
         Arc::clone(&self.latest)
     }
 
-    pub(crate) fn evaluate_pose_worlds(
-        &mut self,
-        model: &VrmModel,
-        pose: &AvatarPose,
-        dt_sec: f32,
-    ) -> Vec<Mat4> {
-        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
-            dt_sec.min(0.05)
-        } else {
-            0.0
-        };
-
-        let root_mat = Mat4::from_quat(root_facing_rotation(model.version));
-        let (local_trans, mut local_rots, mut world) = compute_posed_transforms_and_world(
-            model.version,
-            &model.nodes,
-            &model.topo_order,
-            &model.humanoid,
-            pose,
-        );
-
-        // 3. SpringBone Verlet Step
-        if !model.spring_joints.is_empty() {
-            self.step_spring_bones(model, &world, &mut local_rots, dt);
-            evaluate_world_matrices(
-                &model.nodes,
-                &model.topo_order,
-                root_mat,
-                &local_trans,
-                &local_rots,
-                &mut world,
-            );
+    fn ensure_scratch_buffers(&mut self, model: &VrmModel) {
+        let node_count = model.nodes.len();
+        if self.scratch_local_trans.len() != node_count {
+            self.scratch_local_trans.resize(node_count, Vec3::ZERO);
+        }
+        if self.scratch_local_rots.len() != node_count {
+            self.scratch_local_rots.resize(node_count, Quat::IDENTITY);
+        }
+        if self.scratch_world.len() != node_count {
+            self.scratch_world.resize(node_count, Mat4::IDENTITY);
         }
 
-        world
-    }
-
-    pub fn evaluate(
-        &mut self,
-        model: &VrmModel,
-        pose: &AvatarPose,
-        dt_sec: f32,
-        viewport_aspect: f32,
-    ) -> Arc<VrmFrameSnapshot> {
-        let world = self.evaluate_pose_worlds(model, pose, dt_sec);
-
-        // 4. Build compact skin + node matrices for GPU Linear Blend Skinning
-        let mut skin_matrices = Vec::with_capacity(model.gpu_mesh.total_matrix_count);
-        for skin in &model.skins {
-            for (&joint_node, &inv_bind) in
-                skin.joints.iter().zip(skin.inverse_bind_matrices.iter())
-            {
-                skin_matrices.push((world[joint_node] * inv_bind).to_cols_array_2d());
-            }
-        }
-        for &node_world in &world {
-            skin_matrices.push(node_world.to_cols_array_2d());
-        }
-        if skin_matrices.is_empty() {
-            skin_matrices.push(Mat4::IDENTITY.to_cols_array_2d());
-        }
-
-        // 5. Expression & Lip-Sync Weight Mapping + Dirty-Tracked Morph Patches
-        let has_eye_bones = model.humanoid.contains_key(&HumanoidBone::LeftEye)
-            || model.humanoid.contains_key(&HumanoidBone::RightEye);
-        let expr_weights = map_pose_to_expressions(pose, has_eye_bones);
-
-        let mut morph_weights: HashMap<(usize, usize), f32> = HashMap::new();
-        for (key, active_w) in expr_weights {
-            if active_w <= 0.001 {
-                continue;
-            }
-            if let Some(bindings) = model.expressions.get(&key) {
-                for b in bindings {
-                    let entry = morph_weights
-                        .entry((b.mesh_index, b.morph_index))
-                        .or_insert(0.0);
-                    *entry = (*entry + b.weight * active_w).clamp(0.0, 1.0);
-                }
-            }
-        }
-
-        if self.last_morph_weights.len() != model.gpu_mesh.morph_spans.len() {
+        let span_count = model.gpu_mesh.morph_spans.len();
+        if self.last_morph_weights.len() != span_count {
             self.last_morph_weights = model
                 .gpu_mesh
                 .morph_spans
@@ -2240,23 +1886,141 @@ impl VrmRigState {
                 .map(|span| vec![0.0; model.primitives[span.prim_index].morph_targets.len()])
                 .collect();
         }
+        if self.scratch_morph_weights.len() != span_count {
+            self.scratch_morph_weights = model
+                .gpu_mesh
+                .morph_spans
+                .iter()
+                .map(|span| vec![0.0; model.primitives[span.prim_index].morph_targets.len()])
+                .collect();
+        }
+        for (span_idx, span) in model.gpu_mesh.morph_spans.iter().enumerate() {
+            let target_len = model.primitives[span.prim_index].morph_targets.len();
+            if self.last_morph_weights[span_idx].len() != target_len {
+                self.last_morph_weights[span_idx].resize(target_len, 0.0);
+            }
+            if self.scratch_morph_weights[span_idx].len() != target_len {
+                self.scratch_morph_weights[span_idx].resize(target_len, 0.0);
+            }
+        }
+    }
+
+    pub(crate) fn evaluate_normalized_worlds(
+        &mut self,
+        model: &VrmModel,
+        pose: &NormalizedPose,
+        dt_sec: f32,
+    ) -> &[Mat4] {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.05)
+        } else {
+            0.0
+        };
+
+        self.ensure_scratch_buffers(model);
+        model.calibration.apply_normalized_pose(
+            &model.nodes,
+            &model.topo_order,
+            pose,
+            &mut self.scratch_local_trans,
+            &mut self.scratch_local_rots,
+            &mut self.scratch_world,
+        );
+
+        // SpringBone Verlet Step
+        if !model.spring_joints.is_empty() {
+            self.step_spring_bones(model, dt);
+            let root_mat = Mat4::from_quat(model.calibration.root_facing_rot);
+            evaluate_world_matrices(
+                &model.nodes,
+                &model.topo_order,
+                root_mat,
+                &self.scratch_local_trans,
+                &self.scratch_local_rots,
+                &mut self.scratch_world,
+            );
+        }
+
+        &self.scratch_world
+    }
+
+    #[cfg(test)]
+    pub(crate) fn evaluate_pose_worlds(
+        &mut self,
+        model: &VrmModel,
+        pose: &AvatarPose,
+        dt_sec: f32,
+    ) -> Vec<Mat4> {
+        let has_eye_bones = model.calibration.bone_nodes[HumanoidBone::LeftEye.index()].is_some()
+            || model.calibration.bone_nodes[HumanoidBone::RightEye.index()].is_some();
+        let norm_pose = avatar_pose_to_normalized_pose(pose, has_eye_bones);
+        self.evaluate_normalized_worlds(model, &norm_pose, dt_sec)
+            .to_vec()
+    }
+
+    pub fn evaluate_normalized(
+        &mut self,
+        model: &VrmModel,
+        pose: &NormalizedPose,
+        dt_sec: f32,
+        viewport_aspect: f32,
+    ) -> Arc<VrmFrameSnapshot> {
+        self.evaluate_normalized_worlds(model, pose, dt_sec);
+
+        // Build compact skin + node matrices for GPU Linear Blend Skinning
+        self.scratch_skin_matrices.clear();
+        if self.scratch_skin_matrices.capacity() < model.gpu_mesh.total_matrix_count {
+            self.scratch_skin_matrices
+                .reserve(model.gpu_mesh.total_matrix_count - self.scratch_skin_matrices.capacity());
+        }
+        for skin in &model.skins {
+            for (&joint_node, &inv_bind) in
+                skin.joints.iter().zip(skin.inverse_bind_matrices.iter())
+            {
+                self.scratch_skin_matrices
+                    .push((self.scratch_world[joint_node] * inv_bind).to_cols_array_2d());
+            }
+        }
+        for &node_world in &self.scratch_world {
+            self.scratch_skin_matrices.push(node_world.to_cols_array_2d());
+        }
+        if self.scratch_skin_matrices.is_empty() {
+            self.scratch_skin_matrices
+                .push(Mat4::IDENTITY.to_cols_array_2d());
+        }
+
+        // Expression & Lip-Sync Weight Mapping + Dirty-Tracked Morph Patches (zero HashMap allocs)
+        for weights in &mut self.scratch_morph_weights {
+            weights.fill(0.0);
+        }
+        for key in ExpressionKey::ALL {
+            let raw_w = pose.expressions[key.index()];
+            let active_w = if raw_w.is_finite() {
+                raw_w.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if active_w <= 0.001 {
+                continue;
+            }
+            for b in &model.expr_morph_targets[key.index()] {
+                if let Some(slot) = self
+                    .scratch_morph_weights
+                    .get_mut(b.span_idx)
+                    .and_then(|v| v.get_mut(b.morph_idx))
+                {
+                    *slot = (*slot + b.weight * active_w).clamp(0.0, 1.0);
+                }
+            }
+        }
 
         let mut morph_dirty = false;
         for (span_idx, span) in model.gpu_mesh.morph_spans.iter().enumerate() {
             let prim = &model.primitives[span.prim_index];
-            if self.last_morph_weights[span_idx].len() != prim.morph_targets.len() {
-                self.last_morph_weights[span_idx].resize(prim.morph_targets.len(), 0.0);
-            }
-            for (morph_idx, last_w) in self.last_morph_weights[span_idx]
-                .iter_mut()
-                .enumerate()
-                .take(prim.morph_targets.len())
-            {
-                let w = morph_weights
-                    .get(&(prim.mesh_index, morph_idx))
-                    .copied()
-                    .unwrap_or(0.0);
+            for morph_idx in 0..prim.morph_targets.len() {
+                let w = self.scratch_morph_weights[span_idx][morph_idx];
                 let effective_w = if w > 0.001 { w } else { 0.0 };
+                let last_w = &mut self.last_morph_weights[span_idx][morph_idx];
                 if (effective_w - *last_w).abs() > 1e-4 {
                     morph_dirty = true;
                     *last_w = effective_w;
@@ -2270,8 +2034,10 @@ impl VrmRigState {
             for (span_idx, span) in model.gpu_mesh.morph_spans.iter().enumerate() {
                 let prim = &model.primitives[span.prim_index];
                 let vert_count = prim.positions.len();
-                let mut morphed_pos = prim.positions.clone();
-                let mut morphed_norm = prim.normals.clone();
+                self.scratch_morphed_pos.clear();
+                self.scratch_morphed_pos.extend_from_slice(&prim.positions);
+                self.scratch_morphed_norm.clear();
+                self.scratch_morphed_norm.extend_from_slice(&prim.normals);
 
                 for (morph_idx, delta) in prim.morph_targets.iter().enumerate() {
                     let w = self.last_morph_weights[span_idx][morph_idx];
@@ -2279,20 +2045,20 @@ impl VrmRigState {
                         continue;
                     }
                     for i in 0..vert_count {
-                        morphed_pos[i][0] += delta.positions[i][0] * w;
-                        morphed_pos[i][1] += delta.positions[i][1] * w;
-                        morphed_pos[i][2] += delta.positions[i][2] * w;
-                        morphed_norm[i][0] += delta.normals[i][0] * w;
-                        morphed_norm[i][1] += delta.normals[i][1] * w;
-                        morphed_norm[i][2] += delta.normals[i][2] * w;
+                        self.scratch_morphed_pos[i][0] += delta.positions[i][0] * w;
+                        self.scratch_morphed_pos[i][1] += delta.positions[i][1] * w;
+                        self.scratch_morphed_pos[i][2] += delta.positions[i][2] * w;
+                        self.scratch_morphed_norm[i][0] += delta.normals[i][0] * w;
+                        self.scratch_morphed_norm[i][1] += delta.normals[i][1] * w;
+                        self.scratch_morphed_norm[i][2] += delta.normals[i][2] * w;
                     }
                 }
 
                 let mut vertices = Vec::with_capacity(vert_count);
                 for i in 0..vert_count {
                     vertices.push(VrmGpuVertex {
-                        position: morphed_pos[i],
-                        normal: morphed_norm[i],
+                        position: self.scratch_morphed_pos[i],
+                        normal: self.scratch_morphed_norm[i],
                         uv: prim.uvs[i],
                     });
                 }
@@ -2304,14 +2070,14 @@ impl VrmRigState {
             self.cached_morph_patches = Arc::new(patches);
         }
 
-        // 6. Camera View-Projection (glam::Mat4::perspective_rh uses [0, 1] depth for wgpu)
+        // Camera View-Projection (glam::Mat4::perspective_rh uses [0, 1] depth for wgpu)
         let cam = model.framing.camera_for_aspect(viewport_aspect);
 
         let snapshot = Arc::new(VrmFrameSnapshot {
             model_id: model.id,
             view_proj: cam.view_proj.to_cols_array_2d(),
             camera_pos: Vec4::from((cam.eye, 1.0)).to_array(),
-            skin_matrices,
+            skin_matrices: self.scratch_skin_matrices.clone(),
             morph_patches: Arc::clone(&self.cached_morph_patches),
             morph_revision: self.morph_revision,
             total_vertex_count: model.gpu_mesh.base_vertices.len(),
@@ -2321,18 +2087,28 @@ impl VrmRigState {
         snapshot
     }
 
-    fn step_spring_bones(
+    pub fn evaluate(
         &mut self,
         model: &VrmModel,
-        world: &[Mat4],
-        local_rots: &mut [Quat],
-        dt: f32,
-    ) {
+        pose: &AvatarPose,
+        dt_sec: f32,
+        viewport_aspect: f32,
+    ) -> Arc<VrmFrameSnapshot> {
+        let has_eye_bones = model.calibration.bone_nodes[HumanoidBone::LeftEye.index()].is_some()
+            || model.calibration.bone_nodes[HumanoidBone::RightEye.index()].is_some();
+        let norm_pose = avatar_pose_to_normalized_pose(pose, has_eye_bones);
+        self.evaluate_normalized(model, &norm_pose, dt_sec, viewport_aspect)
+    }
+
+    fn step_spring_bones(&mut self, model: &VrmModel, dt: f32) {
         if self.current_tail.len() != model.spring_joints.len() {
             self.current_tail = vec![Vec3::ZERO; model.spring_joints.len()];
             self.prev_tail = vec![Vec3::ZERO; model.spring_joints.len()];
             self.initialized = false;
         }
+
+        let world = &self.scratch_world;
+        let local_rots = &mut self.scratch_local_rots;
 
         if !self.initialized {
             for (i, spec) in model.spring_joints.iter().enumerate() {
@@ -2354,7 +2130,7 @@ impl VrmRigState {
             let idx = spec.node_index;
             let parent_rot = match model.nodes[idx].parent {
                 Some(p) => world[p].to_scale_rotation_translation().1,
-                None => root_facing_rotation(model.version),
+                None => model.calibration.root_facing_rot,
             };
             let head = world[idx].w_axis.truncate();
             let rest_rot = parent_rot * local_rots[idx];
@@ -2387,7 +2163,7 @@ impl VrmRigState {
     }
 }
 
-fn evaluate_world_matrices(
+pub(crate) fn evaluate_world_matrices(
     nodes: &[VrmNode],
     topo_order: &[usize],
     root_mat: Mat4,
@@ -3757,6 +3533,269 @@ mod tests {
             let (u, v) = vrm0_model.framing.eye_viewport_uv(bad_aspect);
             assert!(u.is_finite() && (0.1..=0.9).contains(&u));
             assert!(v.is_finite() && (0.05..=0.85).contains(&v));
+        }
+    }
+
+    fn build_chained_non_identity_vrm_glb(version: VrmVersion) -> Vec<u8> {
+        let mut bin = Vec::<u8>::new();
+        let positions: [[f32; 3]; 3] = [[-0.2, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 1.6, 0.0]];
+        let pos_offset = bin.len();
+        for p in positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let indices: [u16; 3] = [0, 1, 2];
+        let idx_offset = bin.len();
+        for i in indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        // Nodes:
+        // 0: Root (non-identity rot)
+        // 1: Hips
+        // 2: IntermediateNonHumanoid (non-identity rot)
+        // 3: Spine
+        // 4: Chest
+        // 5: LeftUpperArm (A-pose + non-identity rot)
+        // 6: LeftLowerArm
+        // 7: LeftHand
+        // 8: LeftIndexProximal
+        // 9: RightUpperArm
+        // 10: RightLowerArm
+        // 11: RightHand
+        // 12: Head
+        // 13: Jaw
+        // 14: LeftThumbMetacarpal, 15: LeftThumbProximal, 16: LeftThumbDistal
+        // 17: MeshNode
+        let q_root = Quat::from_euler(glam::EulerRot::YXZ, 0.15, -0.05, 0.08).to_array();
+        let q_hips = Quat::from_euler(glam::EulerRot::XYZ, 0.10, -0.20, 0.05).to_array();
+        let q_inter = Quat::from_euler(glam::EulerRot::ZXY, -0.12, 0.18, -0.07).to_array();
+        let q_spine = Quat::from_euler(glam::EulerRot::YXZ, 0.22, 0.11, -0.14).to_array();
+        let q_chest = Quat::from_euler(glam::EulerRot::XYZ, -0.09, 0.15, 0.12).to_array();
+        let q_lua = Quat::from_euler(glam::EulerRot::YXZ, 0.55, -0.45, 0.85).to_array();
+        let q_lla = Quat::from_euler(glam::EulerRot::XYZ, 0.35, 0.25, -0.40).to_array();
+        let q_lh = Quat::from_euler(glam::EulerRot::ZXY, -0.25, 0.30, 0.15).to_array();
+        let q_lip = Quat::from_euler(glam::EulerRot::XYZ, 0.18, -0.22, 0.10).to_array();
+        let q_rua = Quat::from_euler(glam::EulerRot::ZXY, -0.60, 0.40, -0.75).to_array();
+        let q_rla = Quat::from_euler(glam::EulerRot::XYZ, -0.30, 0.45, 0.50).to_array();
+
+        let sign = if version == VrmVersion::Vrm0 { -1.0 } else { 1.0 };
+
+        let vrm_ext = match version {
+            VrmVersion::Vrm0 => serde_json::json!({
+                "VRM": {
+                    "meta": { "title": "ChainedVrm0" },
+                    "humanoid": {
+                        "humanBones": [
+                            { "bone": "hips", "node": 1 },
+                            { "bone": "spine", "node": 3 },
+                            { "bone": "chest", "node": 4 },
+                            { "bone": "leftUpperArm", "node": 5 },
+                            { "bone": "leftLowerArm", "node": 6 },
+                            { "bone": "leftHand", "node": 7 },
+                            { "bone": "leftIndexProximal", "node": 8 },
+                            { "bone": "rightUpperArm", "node": 9 },
+                            { "bone": "rightLowerArm", "node": 10 },
+                            { "bone": "rightHand", "node": 11 },
+                            { "bone": "head", "node": 12 },
+                            { "bone": "jaw", "node": 13 },
+                            { "bone": "leftThumbProximal", "node": 14 },
+                            { "bone": "leftThumbIntermediate", "node": 15 },
+                            { "bone": "leftThumbDistal", "node": 16 }
+                        ]
+                    }
+                }
+            }),
+            VrmVersion::Vrm1 => serde_json::json!({
+                "VRMC_vrm": {
+                    "specVersion": "1.0",
+                    "meta": { "name": "ChainedVrm1" },
+                    "humanoid": {
+                        "humanBones": {
+                            "hips": { "node": 1 },
+                            "spine": { "node": 3 },
+                            "chest": { "node": 4 },
+                            "leftUpperArm": { "node": 5 },
+                            "leftLowerArm": { "node": 6 },
+                            "leftHand": { "node": 7 },
+                            "leftIndexProximal": { "node": 8 },
+                            "rightUpperArm": { "node": 9 },
+                            "rightLowerArm": { "node": 10 },
+                            "rightHand": { "node": 11 },
+                            "head": { "node": 12 },
+                            "jaw": { "node": 13 },
+                            "leftThumbMetacarpal": { "node": 14 },
+                            "leftThumbProximal": { "node": 15 },
+                            "leftThumbDistal": { "node": 16 }
+                        }
+                    }
+                }
+            }),
+        };
+
+        let json_doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": if version == VrmVersion::Vrm0 { vec!["VRM"] } else { vec!["VRMC_vrm"] },
+            "extensions": vrm_ext,
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 17] }],
+            "nodes": [
+                { "rotation": q_root, "children": [1] },
+                { "translation": [0.0, 0.85, 0.0], "rotation": q_hips, "children": [2] },
+                { "translation": [0.0, 0.05, 0.0], "rotation": q_inter, "children": [3] },
+                { "translation": [0.0, 0.12, 0.0], "rotation": q_spine, "children": [4] },
+                { "translation": [0.0, 0.20, 0.0], "rotation": q_chest, "children": [5, 9, 12] },
+                { "translation": [0.15 * sign, 0.0, 0.0], "rotation": q_lua, "children": [6] },
+                { "translation": [0.22, -0.10, 0.04], "rotation": q_lla, "children": [7] },
+                { "translation": [0.20, -0.08, 0.03], "rotation": q_lh, "children": [8, 14] },
+                { "translation": [0.05, 0.0, 0.0], "rotation": q_lip },
+                { "translation": [-0.15 * sign, 0.0, 0.0], "rotation": q_rua, "children": [10] },
+                { "translation": [-0.22, -0.10, -0.04], "rotation": q_rla, "children": [11] },
+                { "translation": [-0.20, -0.08, -0.03] },
+                { "translation": [0.0, 0.22, 0.0], "children": [13] },
+                { "translation": [0.0, -0.04, 0.03] },
+                { "translation": [0.02, -0.01, 0.02], "children": [15] },
+                { "translation": [0.02, 0.0, 0.02], "children": [16] },
+                { "translation": [0.02, 0.0, 0.02] },
+                { "mesh": 0 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_offset, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.2, 0.0, 0.0], "max": [0.2, 1.6, 0.0] },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1
+                }]
+            }]
+        });
+
+        pack_test_glb(&json_doc, &bin)
+    }
+
+    #[test]
+    fn rig_calibration_identity_tpose_and_chained_rotations_are_exact() {
+        for version in [VrmVersion::Vrm0, VrmVersion::Vrm1] {
+            let model = VrmModel::load_from_bytes(&build_chained_non_identity_vrm_glb(version))
+                .expect("chained VRM should load");
+
+            // Verify VRM 0.0 thumb remapping and Jaw parsing
+            assert!(model.calibration.bone_nodes[HumanoidBone::Jaw.index()].is_some());
+            assert_eq!(
+                model.calibration.bone_nodes[HumanoidBone::LeftThumbMetacarpal.index()],
+                Some(14)
+            );
+            assert_eq!(
+                model.calibration.bone_nodes[HumanoidBone::LeftThumbProximal.index()],
+                Some(15)
+            );
+            assert_eq!(
+                model.calibration.bone_nodes[HumanoidBone::LeftThumbDistal.index()],
+                Some(16)
+            );
+
+            let mut rig = VrmRigState::new(&model);
+
+            // 1. Identity NormalizedPose puts arms in canonical T-pose (+X left, -X right)
+            let identity_pose = NormalizedPose::default();
+            let tpose_worlds = rig
+                .evaluate_normalized_worlds(&model, &identity_pose, 1.0 / 60.0)
+                .to_vec();
+
+            let lua = model.calibration.bone_nodes[HumanoidBone::LeftUpperArm.index()].unwrap();
+            let lla = model.calibration.bone_nodes[HumanoidBone::LeftLowerArm.index()].unwrap();
+            let lh = model.calibration.bone_nodes[HumanoidBone::LeftHand.index()].unwrap();
+            let rua = model.calibration.bone_nodes[HumanoidBone::RightUpperArm.index()].unwrap();
+            let rla = model.calibration.bone_nodes[HumanoidBone::RightLowerArm.index()].unwrap();
+            let rh = model.calibration.bone_nodes[HumanoidBone::RightHand.index()].unwrap();
+
+            let l_upper_dir =
+                (tpose_worlds[lla].w_axis.truncate() - tpose_worlds[lua].w_axis.truncate()).normalize();
+            let l_lower_dir =
+                (tpose_worlds[lh].w_axis.truncate() - tpose_worlds[lla].w_axis.truncate()).normalize();
+            let r_upper_dir =
+                (tpose_worlds[rla].w_axis.truncate() - tpose_worlds[rua].w_axis.truncate()).normalize();
+            let r_lower_dir =
+                (tpose_worlds[rh].w_axis.truncate() - tpose_worlds[rla].w_axis.truncate()).normalize();
+
+            assert!((l_upper_dir - Vec3::X).length() < 1e-4, "{version:?} l_upper={l_upper_dir:?}");
+            assert!((l_lower_dir - Vec3::X).length() < 1e-4, "{version:?} l_lower={l_lower_dir:?}");
+            assert!((r_upper_dir - Vec3::NEG_X).length() < 1e-4, "{version:?} r_upper={r_upper_dir:?}");
+            assert!((r_lower_dir - Vec3::NEG_X).length() < 1e-4, "{version:?} r_lower={r_lower_dir:?}");
+
+            // 2. Chained normalized rotations compose identically:
+            // world_rot(bone) = Q_hips * Q_spine * ... * Q_bone * B_tpose
+            let q_hips = Quat::from_rotation_y(0.25);
+            let q_spine = Quat::from_rotation_x(-0.18);
+            let q_chest = Quat::from_rotation_z(0.14);
+            let q_lua = Quat::from_rotation_z(-0.55);
+            let q_lla = Quat::from_rotation_y(-0.42);
+            let q_lh = Quat::from_rotation_x(0.30);
+            let q_lip = Quat::from_rotation_z(-0.35);
+
+            let mut pose = NormalizedPose::default();
+            pose.set_bone(HumanoidBone::Hips, q_hips);
+            pose.set_bone(HumanoidBone::Spine, q_spine);
+            pose.set_bone(HumanoidBone::Chest, q_chest);
+            pose.set_bone(HumanoidBone::LeftUpperArm, q_lua);
+            pose.set_bone(HumanoidBone::LeftLowerArm, q_lla);
+            pose.set_bone(HumanoidBone::LeftHand, q_lh);
+            pose.set_bone(HumanoidBone::LeftIndexProximal, q_lip);
+
+            let posed_worlds = rig
+                .evaluate_normalized_worlds(&model, &pose, 1.0 / 60.0)
+                .to_vec();
+
+            let q_chain = q_hips * q_spine * q_chest * q_lua * q_lla * q_lh * q_lip;
+            let lip_idx =
+                model.calibration.bone_nodes[HumanoidBone::LeftIndexProximal.index()].unwrap();
+            let actual_world_rot = posed_worlds[lip_idx].to_scale_rotation_translation().1.normalize();
+            let expected_world_rot =
+                (q_chain * model.calibration.bone_tpose_world[HumanoidBone::LeftIndexProximal.index()])
+                    .normalize();
+            assert!(
+                actual_world_rot.abs_diff_eq(expected_world_rot, 1e-4),
+                "{version:?} chained world rot mismatch: actual={actual_world_rot:?}, expected={expected_world_rot:?}"
+            );
+
+            // 3. hips_translation moves Hips in canonical world space (+X, +Y, +Z)
+            let mut trans_pose = NormalizedPose::default();
+            let delta = Vec3::new(0.12, -0.07, 0.25);
+            trans_pose.hips_translation = delta;
+            let trans_worlds = rig
+                .evaluate_normalized_worlds(&model, &trans_pose, 1.0 / 60.0)
+                .to_vec();
+            let hips_idx = model.calibration.bone_nodes[HumanoidBone::Hips.index()].unwrap();
+            let actual_delta =
+                trans_worlds[hips_idx].w_axis.truncate() - tpose_worlds[hips_idx].w_axis.truncate();
+            assert!(
+                (actual_delta - delta).length() < 1e-4,
+                "{version:?} hips_translation mismatch: actual={actual_delta:?}, expected={delta:?}"
+            );
+
+            // 4. Non-finite pose values stay finite and safe
+            let mut bad_pose = NormalizedPose::default();
+            bad_pose.bone_rotations[HumanoidBone::Head.index()] =
+                Quat::from_xyzw(f32::NAN, f32::INFINITY, 0.0, 1.0);
+            bad_pose.bone_mask = BoneMask::ALL;
+            bad_pose.hips_translation = Vec3::new(f32::NAN, f32::NEG_INFINITY, 0.0);
+            bad_pose.expressions[ExpressionKey::Happy.index()] = f32::NAN;
+            let snap = rig.evaluate_normalized(&model, &bad_pose, f32::NAN, f32::NAN);
+            for mat in &snap.skin_matrices {
+                for col in mat {
+                    assert!(col.iter().all(|f| f.is_finite()));
+                }
+            }
         }
     }
 }
