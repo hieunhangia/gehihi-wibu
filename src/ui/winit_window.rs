@@ -1,0 +1,313 @@
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowId, WindowLevel};
+
+use crate::ui::app_state::AvatarAppState;
+use crate::ui::controller::{RuntimeBridge, RuntimeConfig, WakeCallback};
+use crate::ui::hud::{HudAction, configure_hud_fonts, draw_hud};
+use crate::ui::renderer::NativeRenderer;
+use crate::ui::theme;
+
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+#[derive(Debug, Clone, Copy)]
+enum UserEvent {
+    RuntimeWake,
+}
+
+struct WinitDesktopRunner {
+    state: AvatarAppState,
+    bridge: RuntimeBridge,
+    wake: WakeCallback,
+    window: Option<Arc<Window>>,
+    egui_ctx: Option<egui::Context>,
+    egui_state: Option<egui_winit::State>,
+    renderer: Option<NativeRenderer>,
+    next_frame_at: Instant,
+    startup_error: Option<anyhow::Error>,
+}
+
+impl WinitDesktopRunner {
+    fn drain_runtime_and_loads(&mut self) {
+        for ev in self.bridge.drain_events() {
+            self.state.handle_runtime_event(ev);
+        }
+        self.state.poll_avatar_loads();
+    }
+}
+
+impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
+            .with_title("Trợ lý màn hình")
+            .with_inner_size(LogicalSize::new(
+                theme::WINDOW_WIDTH as f64,
+                theme::WINDOW_HEIGHT as f64,
+            ))
+            .with_min_inner_size(LogicalSize::new(
+                theme::WINDOW_MIN_WIDTH as f64,
+                theme::WINDOW_MIN_HEIGHT as f64,
+            ))
+            .with_transparent(true)
+            .with_decorations(false)
+            .with_resizable(false)
+            .with_window_level(WindowLevel::AlwaysOnTop);
+
+        #[cfg(target_os = "windows")]
+        {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs = attrs
+                .with_no_redirection_bitmap(true)
+                .with_undecorated_shadow(false);
+        }
+
+        let window = match event_loop.create_window(attrs) {
+            Ok(win) => Arc::new(win),
+            Err(err) => {
+                self.startup_error = Some(anyhow::Error::new(err).context("failed to create window"));
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let egui_ctx = egui::Context::default();
+        configure_hud_fonts(&egui_ctx);
+
+        let scale_factor = window.scale_factor() as f32;
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            event_loop,
+            Some(scale_factor),
+            window.theme(),
+            None,
+        );
+
+        let phys = window.inner_size();
+        let renderer = match NativeRenderer::new(Arc::clone(&window), phys.width, phys.height) {
+            Ok(r) => r,
+            Err(err) => {
+                self.startup_error = Some(err.context("failed to initialize NativeRenderer"));
+                event_loop.exit();
+                return;
+            }
+        };
+
+        self.state.set_display_scale(scale_factor);
+        window.request_redraw();
+
+        self.window = Some(window);
+        self.egui_ctx = Some(egui_ctx);
+        self.egui_state = Some(egui_state);
+        self.renderer = Some(renderer);
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::RuntimeWake => {
+                self.drain_runtime_and_loads();
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(window) = self.window.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if window_id != window.id() {
+            return;
+        }
+        let Some(egui_resp) = self
+            .egui_state
+            .as_mut()
+            .map(|egui_state| egui_state.on_window_event(&window, &event))
+        else {
+            return;
+        };
+
+        match event {
+            WindowEvent::CloseRequested => {
+                self.state.request_stop_if_active();
+                self.bridge.shutdown();
+                event_loop.exit();
+            }
+            WindowEvent::Resized(size) => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.resize(size.width, size.height);
+                }
+                window.request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.state.set_display_scale(scale_factor as f32);
+                window.request_redraw();
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.state.on_file_dropped(path, Some(Arc::clone(&self.wake)));
+                window.request_redraw();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let sf = window.scale_factor() as f32;
+                let safe_sf = if sf.is_finite() && sf > 0.0 { sf } else { 1.0 };
+                let lx = position.x as f32 / safe_sf;
+                let ly = position.y as f32 / safe_sf;
+                let pointer_over_area = self
+                    .egui_ctx
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.is_pointer_over_area());
+                if !egui_resp.consumed && !pointer_over_area {
+                    self.state.on_local_cursor_moved(lx, ly);
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let egui_wants_pointer = self
+                    .egui_ctx
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.is_pointer_over_area() || ctx.wants_pointer_input());
+                if !egui_resp.consumed && !egui_wants_pointer {
+                    let _ = window.drag_window();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.drain_runtime_and_loads();
+                let sf = window.scale_factor() as f32;
+                self.state.set_display_scale(sf);
+                self.state.tick(Instant::now());
+
+                let (Some(egui_ctx), Some(egui_state), Some(renderer)) = (
+                    self.egui_ctx.as_ref(),
+                    self.egui_state.as_mut(),
+                    self.renderer.as_mut(),
+                ) else {
+                    return;
+                };
+
+                let raw_input = egui_state.take_egui_input(&window);
+                let mut actions = Vec::new();
+                let full_output = egui_ctx.run(raw_input, |ctx| {
+                    let hud_state = self.state.hud_view_state(false);
+                    actions = draw_hud(ctx, &hud_state);
+                });
+
+                egui_state.handle_platform_output(&window, full_output.platform_output.clone());
+
+                for action in actions {
+                    match action {
+                        HudAction::ToggleSession => self.state.toggle_session(),
+                        HudAction::ToggleMic => self.state.toggle_mic(),
+                        HudAction::DismissNotice => self.state.dismiss_notice(),
+                        HudAction::CycleWindowScale => {
+                            self.state.cycle_window_scale();
+                            let (w, h) = self.state.window_size_logical();
+                            let _ = window.request_inner_size(LogicalSize::new(w as f64, h as f64));
+                        }
+                        HudAction::CloseWindow => {
+                            self.state.request_stop_if_active();
+                            self.bridge.shutdown();
+                            event_loop.exit();
+                            return;
+                        }
+                        HudAction::CycleCorner => {}
+                    }
+                }
+
+                match renderer.render_frame(self.state.render_input(), egui_ctx, full_output, sf) {
+                    Ok(()) => {}
+                    Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                        renderer.reconfigure();
+                    }
+                    Err(wgpu::SurfaceError::Timeout) => {
+                        tracing::debug!("wgpu surface acquire timed out");
+                    }
+                    Err(wgpu::SurfaceError::OutOfMemory) => {
+                        tracing::error!("wgpu surface out of memory; shutting down");
+                        self.state.request_stop_if_active();
+                        self.bridge.shutdown();
+                        event_loop.exit();
+                    }
+                    Err(wgpu::SurfaceError::Other) => {
+                        tracing::warn!("wgpu surface error: Other");
+                    }
+                }
+            }
+            _ => {
+                if egui_resp.repaint {
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.drain_runtime_and_loads();
+        let now = Instant::now();
+        if now >= self.next_frame_at {
+            self.next_frame_at = now + FRAME_INTERVAL;
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
+    }
+}
+
+pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
+    let event_loop = EventLoop::<UserEvent>::with_user_event()
+        .build()
+        .context("failed to create winit event loop")?;
+
+    let proxy = event_loop.create_proxy();
+    let wake: WakeCallback = Arc::new(move || {
+        let _ = proxy.send_event(UserEvent::RuntimeWake);
+    });
+
+    let bridge = RuntimeBridge::start(runtime_cfg.clone(), Some(Arc::clone(&wake)))?;
+    let mut state = AvatarAppState::new(runtime_cfg);
+    if let Some(tx) = bridge.command_sender() {
+        state.set_controller_sender(tx);
+    }
+
+    let mut runner = WinitDesktopRunner {
+        state,
+        bridge,
+        wake,
+        window: None,
+        egui_ctx: None,
+        egui_state: None,
+        renderer: None,
+        next_frame_at: Instant::now() + FRAME_INTERVAL,
+        startup_error: None,
+    };
+
+    let run_result = event_loop.run_app(&mut runner);
+    runner.bridge.shutdown();
+
+    if let Some(err) = runner.startup_error.take() {
+        return Err(err);
+    }
+
+    run_result.context("winit event loop exited with error")?;
+    Ok(())
+}

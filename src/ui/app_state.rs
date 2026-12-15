@@ -1,0 +1,1090 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+
+use crate::avatar::{
+    AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarPose, GazeTarget, LipSyncSample,
+    LoadedAvatarAsset, LoadedAvatarPack2D, VrmFrameSnapshot, VrmModel, VrmRigState,
+    classify_avatar_path, format_avatar_load_error_vietnamese, load_avatar_entry,
+};
+use crate::cursor::{
+    AvatarAnchor, DEFAULT_EYE_VIEWPORT_UV, GlobalCursorSample, cursor_to_gaze_with_eye_uv,
+};
+use crate::session::ui_state::{ConnectionPhase, DesktopUiState, UiStatusKind};
+use crate::ui::controller::{
+    ControllerCommand, NoticeBanner, NoticeKind, RuntimeConfig, UiRuntimeEvent, WakeCallback,
+};
+use crate::ui::hud::HudViewState;
+use crate::ui::renderer::AvatarRenderInput;
+use crate::ui::theme;
+
+struct AvatarLoadResult {
+    load_seq: u64,
+    result: Result<LoadedAvatarAsset, String>,
+}
+
+pub struct AvatarAppState {
+    runtime_cfg: RuntimeConfig,
+    controller_tx: Option<mpsc::UnboundedSender<ControllerCommand>>,
+    current_run_id: u64,
+    ui_state: DesktopUiState,
+    input_level: f32,
+    notice: Option<NoticeBanner>,
+    web_search_enabled: bool,
+    avatar_animator: AvatarAnimator,
+    avatar_pose: AvatarPose,
+    avatar_anchor: AvatarAnchor,
+    avatar_backend: Option<AvatarBackend>,
+    latest_vrm_snapshot: Option<Arc<VrmFrameSnapshot>>,
+    avatar_load_seq: u64,
+    avatar_loading: bool,
+    avatar_load_tx: std::sync::mpsc::Sender<AvatarLoadResult>,
+    avatar_load_rx: std::sync::mpsc::Receiver<AvatarLoadResult>,
+    window_scale: theme::WindowScalePreset,
+    display_scale: f32,
+    last_tick: Option<Instant>,
+    last_global_cursor_at: Option<Instant>,
+    last_global_cursor_sample: Option<GlobalCursorSample>,
+}
+
+impl AvatarAppState {
+    pub fn new(runtime_cfg: RuntimeConfig) -> Self {
+        let notice_kind = if runtime_cfg.app_config.is_none() {
+            NoticeKind::Error
+        } else {
+            NoticeKind::Warning
+        };
+        let mut notice = runtime_cfg.startup_error.as_ref().map(|message| NoticeBanner {
+            kind: notice_kind,
+            message: message.clone(),
+        });
+
+        let mut avatar_animator = AvatarAnimator::new();
+        avatar_animator.set_gaze_target(GazeTarget {
+            x: 0.0,
+            y: 0.0,
+            active: true,
+        });
+        let avatar_pose = avatar_animator.pose();
+        let mut avatar_backend = None;
+        let mut latest_vrm_snapshot = None;
+
+        match AvatarCatalog::ensure_and_discover(&runtime_cfg.avatar_config.avatar_dir) {
+            Ok(catalog) => {
+                match catalog.resolve_selected_entry(
+                    runtime_cfg.avatar_config.avatar_model.as_deref(),
+                    &runtime_cfg.avatar_config.avatar_dir,
+                ) {
+                    Ok(entry) => match load_avatar_entry(entry) {
+                        Ok(asset) => {
+                            let (backend, snap) =
+                                build_avatar_backend_from_asset(asset, &avatar_pose);
+                            avatar_backend = Some(backend);
+                            latest_vrm_snapshot = snap;
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                label = %entry.label,
+                                "Failed to load selected avatar at startup"
+                            );
+                            if notice.is_none() {
+                                notice = Some(NoticeBanner {
+                                    kind: NoticeKind::Error,
+                                    message: format_avatar_load_error_vietnamese(
+                                        &entry.label,
+                                        &err,
+                                    ),
+                                });
+                            }
+                        }
+                    },
+                    Err(msg) => {
+                        tracing::warn!(message = %msg, "No valid startup avatar selected");
+                        if notice.is_none() {
+                            notice = Some(NoticeBanner {
+                                kind: NoticeKind::Error,
+                                message: msg,
+                            });
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    dir = %runtime_cfg.avatar_config.avatar_dir.display(),
+                    "Failed to create or read avatar directory"
+                );
+                if notice.is_none() {
+                    notice = Some(NoticeBanner {
+                        kind: NoticeKind::Error,
+                        message: format!(
+                            "Không thể tạo hoặc đọc thư mục model \"{}\": {err}",
+                            runtime_cfg.avatar_config.avatar_dir.display()
+                        ),
+                    });
+                }
+            }
+        }
+
+        let (avatar_load_tx, avatar_load_rx) = std::sync::mpsc::channel();
+
+        Self {
+            runtime_cfg,
+            controller_tx: None,
+            current_run_id: 0,
+            ui_state: DesktopUiState::default(),
+            input_level: 0.0,
+            notice,
+            web_search_enabled: false,
+            avatar_animator,
+            avatar_pose,
+            avatar_anchor: AvatarAnchor::TopRight,
+            avatar_backend,
+            latest_vrm_snapshot,
+            avatar_load_seq: 0,
+            avatar_loading: false,
+            avatar_load_tx,
+            avatar_load_rx,
+            window_scale: theme::WindowScalePreset::OneX,
+            display_scale: 1.0,
+            last_tick: None,
+            last_global_cursor_at: None,
+            last_global_cursor_sample: None,
+        }
+    }
+
+    pub fn set_controller_sender(&mut self, tx: mpsc::UnboundedSender<ControllerCommand>) {
+        self.controller_tx = Some(tx);
+    }
+
+    pub fn set_avatar_anchor(&mut self, anchor: AvatarAnchor) {
+        self.avatar_anchor = anchor;
+        if self.ui_state.connection == ConnectionPhase::Active
+            && let Some(sample) = self.last_global_cursor_sample
+            && sample.window_rect.is_none()
+        {
+            self.apply_global_cursor_sample(sample);
+        }
+    }
+
+    pub fn set_display_scale(&mut self, scale: f32) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let clamped = scale.clamp(0.5, 4.0);
+        if (clamped - self.display_scale).abs() <= 1e-4 {
+            return;
+        }
+        self.display_scale = clamped;
+        if self.ui_state.connection == ConnectionPhase::Active
+            && let Some(sample) = self.last_global_cursor_sample
+            && sample.window_rect.is_none()
+        {
+            self.apply_global_cursor_sample(sample);
+        }
+    }
+
+    pub fn display_scale(&self) -> f32 {
+        self.display_scale
+    }
+
+    pub fn window_scale(&self) -> theme::WindowScalePreset {
+        self.window_scale
+    }
+
+    pub fn window_size_logical(&self) -> (f32, f32) {
+        let (w, h) = self.window_scale.window_size_px();
+        (w as f32, h as f32)
+    }
+
+    pub fn cycle_window_scale(&mut self) -> theme::WindowScalePreset {
+        self.window_scale = self.window_scale.next();
+        if self.ui_state.connection == ConnectionPhase::Active
+            && let Some(sample) = self.last_global_cursor_sample
+            && sample.window_rect.is_none()
+        {
+            self.apply_global_cursor_sample(sample);
+        }
+        self.window_scale
+    }
+
+    pub fn set_avatar_2d_model(&mut self, pack: Arc<LoadedAvatarPack2D>) {
+        self.latest_vrm_snapshot = None;
+        self.avatar_backend = Some(AvatarBackend::TwoD(pack));
+    }
+
+    pub fn set_avatar_vrm_model(&mut self, model: Arc<VrmModel>) {
+        let mut rig = VrmRigState::new(&model);
+        let (w, h) = self.window_size_logical();
+        let aspect = if h > 0.0 {
+            w / h
+        } else {
+            theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT
+        };
+        let _ = rig.evaluate(&model, &self.avatar_pose, 1.0 / 60.0, aspect);
+        self.latest_vrm_snapshot = Some(rig.latest_snapshot());
+        self.avatar_backend = Some(AvatarBackend::ThreeDVrm {
+            model,
+            rig: Box::new(rig),
+        });
+    }
+
+    pub fn avatar_pose(&self) -> AvatarPose {
+        self.avatar_pose
+    }
+
+    pub fn hud_view_state(&self, show_corner_button: bool) -> HudViewState<'_> {
+        let status = self.ui_state.derive_status();
+        HudViewState {
+            status_kind: status.kind,
+            status_tone: status.tone,
+            connection: self.ui_state.connection,
+            mic_muted: self.ui_state.mic_muted,
+            notice: self.notice.as_ref(),
+            window_scale: self.window_scale,
+            show_corner_button,
+        }
+    }
+
+    pub fn render_input(&self) -> Option<AvatarRenderInput<'_>> {
+        match &self.avatar_backend {
+            Some(AvatarBackend::TwoD(pack)) => Some(AvatarRenderInput::TwoD {
+                pack,
+                pose: self.avatar_pose,
+            }),
+            Some(AvatarBackend::ThreeDVrm { model, .. }) => {
+                let snapshot = self.latest_vrm_snapshot.as_deref()?;
+                Some(AvatarRenderInput::ThreeDVrm { model, snapshot })
+            }
+            None => None,
+        }
+    }
+
+    pub fn toggle_session(&mut self) {
+        match self.ui_state.connection {
+            ConnectionPhase::Idle => {
+                let Some(tx) = self.controller_tx.as_ref() else {
+                    self.notice = Some(NoticeBanner {
+                        kind: NoticeKind::Info,
+                        message: "Đang khởi động dịch vụ, bạn vui lòng bấm lại sau một giây."
+                            .to_string(),
+                    });
+                    return;
+                };
+
+                self.current_run_id = self.current_run_id.wrapping_add(1);
+                let run_id = self.current_run_id;
+                self.notice = None;
+                self.input_level = 0.0;
+                self.ui_state.on_connect_started();
+
+                if tx
+                    .send(ControllerCommand::Start {
+                        run_id,
+                        mic_muted: self.ui_state.mic_muted,
+                    })
+                    .is_err()
+                {
+                    self.ui_state.on_stopped();
+                    self.notice = Some(NoticeBanner {
+                        kind: NoticeKind::Error,
+                        message: "Không thể kết nối tới bộ điều khiển nền. Bạn vui lòng mở lại ứng dụng."
+                            .to_string(),
+                    });
+                }
+            }
+            ConnectionPhase::Connecting | ConnectionPhase::Active => {
+                self.ui_state.on_stopping();
+                self.input_level = 0.0;
+                if let Some(tx) = self.controller_tx.as_ref() {
+                    let _ = tx.send(ControllerCommand::Stop {
+                        run_id: self.current_run_id,
+                    });
+                }
+            }
+            ConnectionPhase::Stopping => {}
+        }
+        self.sync_animator_activity();
+    }
+
+    pub fn toggle_mic(&mut self) {
+        if self.ui_state.connection == ConnectionPhase::Stopping {
+            return;
+        }
+        let next_muted = !self.ui_state.mic_muted;
+        self.ui_state.on_mic_muted_changed(next_muted);
+        if next_muted {
+            self.input_level = 0.0;
+        }
+        if let Some(tx) = self.controller_tx.as_ref() {
+            let _ = tx.send(ControllerCommand::SetMicMuted(next_muted));
+        }
+        self.sync_animator_activity();
+    }
+
+    pub fn dismiss_notice(&mut self) {
+        self.notice = None;
+    }
+
+    pub fn request_stop_if_active(&mut self) {
+        if matches!(
+            self.ui_state.connection,
+            ConnectionPhase::Connecting | ConnectionPhase::Active
+        ) {
+            self.toggle_session();
+        }
+    }
+
+    pub fn on_file_dropped(&mut self, path: PathBuf, wake: Option<WakeCallback>) {
+        match classify_avatar_path(&path) {
+            Ok(entry) => {
+                self.avatar_load_seq = self.avatar_load_seq.wrapping_add(1);
+                let load_seq = self.avatar_load_seq;
+                self.avatar_loading = true;
+                let tx = self.avatar_load_tx.clone();
+                if let Err(err) = std::thread::Builder::new()
+                    .name("avatar-loader".to_string())
+                    .spawn(move || {
+                        let label = entry.label.clone();
+                        let result = load_avatar_entry(&entry)
+                            .map_err(|e| format_avatar_load_error_vietnamese(&label, &e));
+                        let _ = tx.send(AvatarLoadResult { load_seq, result });
+                        if let Some(cb) = wake {
+                            cb();
+                        }
+                    })
+                {
+                    self.avatar_loading = false;
+                    self.notice = Some(NoticeBanner {
+                        kind: NoticeKind::Warning,
+                        message: format!("Không thể khởi chạy tác vụ tải model: {err}"),
+                    });
+                }
+            }
+            Err(err) => {
+                self.notice = Some(NoticeBanner {
+                    kind: NoticeKind::Warning,
+                    message: format_avatar_load_error_vietnamese(
+                        &path.display().to_string(),
+                        &err,
+                    ),
+                });
+            }
+        }
+    }
+
+    pub fn poll_avatar_loads(&mut self) {
+        while let Ok(msg) = self.avatar_load_rx.try_recv() {
+            if msg.load_seq != self.avatar_load_seq {
+                continue;
+            }
+            self.avatar_loading = false;
+            match msg.result {
+                Ok(asset) => {
+                    self.apply_loaded_avatar_asset(asset);
+                    if self.runtime_cfg.startup_error.is_none()
+                        || self
+                            .notice
+                            .as_ref()
+                            .is_some_and(|n| n.kind != NoticeKind::Error)
+                    {
+                        self.notice = None;
+                    }
+                }
+                Err(message) => {
+                    self.notice = Some(NoticeBanner {
+                        kind: NoticeKind::Warning,
+                        message,
+                    });
+                }
+            }
+        }
+    }
+
+    pub fn tick(&mut self, now: Instant) {
+        let dt = self.last_tick.map_or(1.0 / 60.0, |prev| {
+            now.saturating_duration_since(prev).as_secs_f32()
+        });
+        self.last_tick = Some(now);
+        self.avatar_pose = self.avatar_animator.step(dt);
+        let (w, h) = self.window_size_logical();
+        let aspect = if h > 0.0 {
+            w / h
+        } else {
+            theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT
+        };
+        if let Some(AvatarBackend::ThreeDVrm { model, rig }) = &mut self.avatar_backend {
+            let _ = rig.evaluate(model, &self.avatar_pose, dt, aspect);
+            self.latest_vrm_snapshot = Some(rig.latest_snapshot());
+        }
+    }
+
+    pub fn on_local_cursor_moved(&mut self, x_logical: f32, y_logical: f32) {
+        if self.ui_state.connection == ConnectionPhase::Active
+            && self
+                .last_global_cursor_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(1500))
+        {
+            let (w, h) = self.window_size_logical();
+            let (eye_u, eye_v) = self.avatar_eye_viewport_uv();
+            let cx = w * eye_u;
+            let cy = h * eye_v;
+            let denom_x = (w * 0.5).max(1.0);
+            let denom_y = (h * 0.5).max(1.0);
+            let x = ((x_logical - cx) / denom_x).clamp(-1.0, 1.0);
+            let y = ((cy - y_logical) / denom_y).clamp(-1.0, 1.0);
+            self.avatar_animator.set_gaze_target(GazeTarget {
+                x,
+                y,
+                active: true,
+            });
+        }
+    }
+
+    pub fn handle_runtime_event(&mut self, event: UiRuntimeEvent) {
+        match event {
+            UiRuntimeEvent::ControllerReady(tx) => {
+                self.controller_tx = Some(tx);
+            }
+            UiRuntimeEvent::SessionReady {
+                run_id,
+                web_search_enabled,
+                ..
+            } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.web_search_enabled = web_search_enabled;
+                self.ui_state.on_ready();
+                self.sync_animator_activity();
+            }
+            UiRuntimeEvent::Activity { run_id, activity } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.ui_state.on_server_activity(activity);
+                self.sync_animator_activity();
+            }
+            UiRuntimeEvent::OutputTranscript { run_id, text } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.ui_state.subtitle.apply_delta(
+                    &text,
+                    crate::session::ui_state::SubtitleSource::OutputTranscript,
+                );
+            }
+            UiRuntimeEvent::TextDelta { run_id, text } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.ui_state.subtitle.apply_delta(
+                    &text,
+                    crate::session::ui_state::SubtitleSource::TextDelta,
+                );
+            }
+            UiRuntimeEvent::Interrupted { run_id } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.ui_state.on_interrupted();
+                self.avatar_animator.set_lip_sync(LipSyncSample::silent());
+                self.sync_animator_activity();
+            }
+            UiRuntimeEvent::TurnComplete { run_id } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.ui_state.on_turn_complete();
+                self.sync_animator_activity();
+            }
+            UiRuntimeEvent::PlaybackChanged { run_id, playing } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.ui_state.on_playback_changed(playing);
+                self.sync_animator_activity();
+            }
+            UiRuntimeEvent::BargeInChanged { run_id, active } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.ui_state.on_barge_in_changed(active);
+                self.sync_animator_activity();
+            }
+            UiRuntimeEvent::InputLevel { run_id, level } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.input_level = if self.ui_state.mic_muted {
+                    0.0
+                } else {
+                    level.clamp(0.0, 1.0)
+                };
+            }
+            UiRuntimeEvent::OutputLipSync { run_id, sample } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.avatar_animator.set_lip_sync(sample);
+            }
+            UiRuntimeEvent::AvatarCommand { run_id, command } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.avatar_animator.apply_command(command);
+            }
+            UiRuntimeEvent::CursorSample(sample) => {
+                if self.ui_state.connection != ConnectionPhase::Active {
+                    return;
+                }
+                self.last_global_cursor_at = Some(Instant::now());
+                self.last_global_cursor_sample = Some(sample);
+                self.apply_global_cursor_sample(sample);
+            }
+            UiRuntimeEvent::ScreenStateChanged { run_id, active } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.ui_state.on_screen_active_changed(active);
+            }
+            UiRuntimeEvent::Notice { run_id, notice } => {
+                if let Some(id) = run_id
+                    && id != self.current_run_id
+                {
+                    return;
+                }
+                self.notice = Some(notice);
+            }
+            UiRuntimeEvent::Stopped { run_id } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.input_level = 0.0;
+                self.last_global_cursor_at = None;
+                self.last_global_cursor_sample = None;
+                self.ui_state.on_stopped();
+                self.avatar_animator.set_lip_sync(LipSyncSample::silent());
+                self.sync_animator_activity();
+            }
+        }
+    }
+
+    fn avatar_eye_viewport_uv(&self) -> (f32, f32) {
+        if let Some(AvatarBackend::ThreeDVrm { model, .. }) = &self.avatar_backend {
+            let (w, h) = self.window_size_logical();
+            let aspect = if h > 0.0 {
+                w / h
+            } else {
+                theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT
+            };
+            model.framing.eye_viewport_uv(aspect)
+        } else {
+            DEFAULT_EYE_VIEWPORT_UV
+        }
+    }
+
+    fn apply_global_cursor_sample(&mut self, sample: GlobalCursorSample) {
+        let (w, h) = self.window_size_logical();
+        let eye_uv = self.avatar_eye_viewport_uv();
+        let gaze = cursor_to_gaze_with_eye_uv(
+            sample,
+            self.avatar_anchor,
+            w,
+            h,
+            self.display_scale,
+            eye_uv,
+        );
+        self.avatar_animator.set_gaze_target(gaze);
+    }
+
+    fn apply_loaded_avatar_asset(&mut self, asset: LoadedAvatarAsset) {
+        let (backend, snap) = build_avatar_backend_from_asset(asset, &self.avatar_pose);
+        self.avatar_backend = Some(backend);
+        self.latest_vrm_snapshot = snap;
+        if self.ui_state.connection == ConnectionPhase::Active
+            && let Some(sample) = self.last_global_cursor_sample
+        {
+            self.apply_global_cursor_sample(sample);
+        }
+    }
+
+    fn sync_animator_activity(&mut self) {
+        if self.ui_state.connection != ConnectionPhase::Active {
+            self.last_global_cursor_at = None;
+            self.last_global_cursor_sample = None;
+            self.avatar_animator.set_gaze_target(GazeTarget {
+                x: 0.0,
+                y: 0.0,
+                active: true,
+            });
+        }
+        let status = self.ui_state.derive_status();
+        self.avatar_animator
+            .set_speaking(status.kind == UiStatusKind::Speaking);
+        self.avatar_animator
+            .set_listening(status.kind == UiStatusKind::Listening);
+        self.avatar_animator.set_thinking(matches!(
+            status.kind,
+            UiStatusKind::Thinking | UiStatusKind::ToolRunning | UiStatusKind::Connecting
+        ));
+    }
+}
+
+fn build_avatar_backend_from_asset(
+    asset: LoadedAvatarAsset,
+    pose: &AvatarPose,
+) -> (AvatarBackend, Option<Arc<VrmFrameSnapshot>>) {
+    match asset {
+        LoadedAvatarAsset::Pack2D(pack) => (AvatarBackend::TwoD(pack), None),
+        LoadedAvatarAsset::Vrm3D(model) => {
+            let mut rig = VrmRigState::new(&model);
+            let _ = rig.evaluate(
+                &model,
+                pose,
+                1.0 / 60.0,
+                theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT,
+            );
+            let snap = rig.latest_snapshot();
+            (
+                AvatarBackend::ThreeDVrm {
+                    model,
+                    rig: Box::new(rig),
+                },
+                Some(snap),
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+    use crate::audio::voice_fx::VoiceFxConfig;
+    use crate::avatar::AvatarConfig;
+    use crate::cursor::{CursorCoordinateSpace, GlobalCursorSample, WindowScreenRect};
+    use crate::session::state::ServerActivity;
+    use crate::tools::ToolRegistry;
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "gehihi_app_state_test_{prefix}_{}_{}",
+                std::process::id(),
+                unique
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn test_runtime_cfg(avatar_dir: &Path, startup_error: Option<&str>) -> RuntimeConfig {
+        RuntimeConfig {
+            app_config: None,
+            avatar_config: AvatarConfig {
+                avatar_dir: avatar_dir.to_path_buf(),
+                avatar_model: None,
+            },
+            voice_fx_config: VoiceFxConfig::default(),
+            startup_error: startup_error.map(ToString::to_string),
+            tools: Arc::new(ToolRegistry::new()),
+        }
+    }
+
+    fn build_full_body_vrm_model() -> Arc<VrmModel> {
+        let mut bin = Vec::<u8>::new();
+        let positions: [[f32; 3]; 3] = [[-0.25, 0.0, -0.1], [0.25, 0.0, 0.1], [0.0, 1.7, 0.0]];
+        for p in positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let indices: [u16; 3] = [0, 1, 2];
+        let idx_offset = bin.len();
+        for i in indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let mut json_bytes = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["VRM"],
+            "extensions": {
+                "VRM": {
+                    "meta": { "title": "FullBodyEyeVrm0" },
+                    "humanoid": {
+                        "humanBones": [
+                            { "bone": "hips", "node": 0 },
+                            { "bone": "head", "node": 1 },
+                            { "bone": "leftEye", "node": 2 },
+                            { "bone": "rightEye", "node": 3 }
+                        ]
+                    }
+                }
+            },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 4] }],
+            "nodes": [
+                { "translation": [0.0, 0.85, 0.0], "children": [1] },
+                { "translation": [0.0, 0.65, 0.0], "children": [2, 3] },
+                { "translation": [-0.03, 0.08, 0.0] },
+                { "translation": [0.03, 0.08, 0.0] },
+                { "mesh": 0 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [-0.25, 0.0, -0.1], "max": [0.25, 1.7, 0.1] },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1
+                }]
+            }]
+        }))
+        .unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        Arc::new(VrmModel::load_from_bytes(&glb).expect("full-body VRM 0.0 should load"))
+    }
+
+    fn activate_test_app(app: &mut AvatarAppState) {
+        let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
+        app.handle_runtime_event(UiRuntimeEvent::ControllerReady(cmd_tx));
+        app.toggle_session();
+        app.handle_runtime_event(UiRuntimeEvent::SessionReady {
+            run_id: 1,
+            model: "m".to_string(),
+            voice: "v".to_string(),
+            web_search_enabled: false,
+        });
+    }
+
+    #[test]
+    fn missing_config_shows_startup_notice_without_panicking() {
+        let tmp = TempDirGuard::new("missing_cfg");
+        let app = AvatarAppState::new(test_runtime_cfg(
+            &tmp.path,
+            Some("Thiếu cấu hình GEMINI_API_KEY"),
+        ));
+        assert_eq!(app.ui_state.connection, ConnectionPhase::Idle);
+        let notice = app.notice.expect("startup notice should be present");
+        assert_eq!(notice.kind, NoticeKind::Error);
+        assert!(notice.message.contains("GEMINI_API_KEY"));
+    }
+
+    #[test]
+    fn session_lifecycle_stale_run_id_and_dismiss_notice() {
+        let tmp = TempDirGuard::new("session_lifecycle");
+        let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+
+        app.handle_runtime_event(UiRuntimeEvent::ControllerReady(cmd_tx));
+
+        // Start session -> Connecting, bumps run_id = 1, sends Start command
+        app.toggle_session();
+        assert_eq!(app.current_run_id, 1);
+        assert_eq!(app.ui_state.connection, ConnectionPhase::Connecting);
+        match cmd_rx.try_recv().expect("Start command expected") {
+            ControllerCommand::Start { run_id, mic_muted } => {
+                assert_eq!(run_id, 1);
+                assert!(!mic_muted);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Stale event from run_id = 99 must be ignored
+        app.handle_runtime_event(UiRuntimeEvent::SessionReady {
+            run_id: 99,
+            model: "m".to_string(),
+            voice: "v".to_string(),
+            web_search_enabled: true,
+        });
+        assert_eq!(app.ui_state.connection, ConnectionPhase::Connecting);
+        assert!(!app.web_search_enabled);
+
+        // Matching SessionReady -> Active
+        app.handle_runtime_event(UiRuntimeEvent::SessionReady {
+            run_id: 1,
+            model: "m".to_string(),
+            voice: "v".to_string(),
+            web_search_enabled: true,
+        });
+        assert_eq!(app.ui_state.connection, ConnectionPhase::Active);
+        assert!(app.web_search_enabled);
+        assert_eq!(app.ui_state.derive_status().kind, UiStatusKind::Listening);
+
+        // ToolRunning activity displays tool label
+        app.handle_runtime_event(UiRuntimeEvent::Activity {
+            run_id: 1,
+            activity: ServerActivity::tool_running("web_search", "Đang tra cứu thông tin..."),
+        });
+        let status = app.ui_state.derive_status();
+        assert_eq!(status.kind, UiStatusKind::ToolRunning);
+        assert_eq!(status.status_text, "Đang tra cứu thông tin...");
+
+        // PlaybackChanged(true) -> Speaking
+        app.handle_runtime_event(UiRuntimeEvent::PlaybackChanged {
+            run_id: 1,
+            playing: true,
+        });
+        assert_eq!(app.ui_state.derive_status().kind, UiStatusKind::Speaking);
+
+        // Clear playback & activity, then toggle_mic -> Muted and sends SetMicMuted(true)
+        app.handle_runtime_event(UiRuntimeEvent::PlaybackChanged {
+            run_id: 1,
+            playing: false,
+        });
+        app.handle_runtime_event(UiRuntimeEvent::Activity {
+            run_id: 1,
+            activity: ServerActivity::idle(),
+        });
+        app.toggle_mic();
+        assert_eq!(app.ui_state.derive_status().kind, UiStatusKind::Muted);
+        match cmd_rx.try_recv().expect("SetMicMuted command expected") {
+            ControllerCommand::SetMicMuted(muted) => assert!(muted),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Notice + dismiss_notice
+        app.handle_runtime_event(UiRuntimeEvent::Notice {
+            run_id: Some(1),
+            notice: NoticeBanner {
+                kind: NoticeKind::Warning,
+                message: "Thông báo thử".to_string(),
+            },
+        });
+        assert!(app.notice.is_some());
+        app.dismiss_notice();
+        assert!(app.notice.is_none());
+
+        // toggle_session -> Stopping and sends Stop
+        app.toggle_session();
+        assert_eq!(app.ui_state.connection, ConnectionPhase::Stopping);
+        match cmd_rx.try_recv().expect("Stop command expected") {
+            ControllerCommand::Stop { run_id } => assert_eq!(run_id, 1),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Stopped -> Idle
+        app.handle_runtime_event(UiRuntimeEvent::Stopped { run_id: 1 });
+        assert_eq!(app.ui_state.connection, ConnectionPhase::Idle);
+    }
+
+    #[test]
+    fn vrm_local_cursor_uses_projected_eye_uv_at_2x_scale() {
+        let tmp = TempDirGuard::new("vrm_local_cursor");
+        let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        let model = build_full_body_vrm_model();
+        app.set_avatar_vrm_model(Arc::clone(&model));
+        activate_test_app(&mut app);
+
+        // Cycle 1x -> 1.3x -> 1.6x -> 2x (520x640)
+        for _ in 0..3 {
+            app.cycle_window_scale();
+        }
+        assert_eq!(app.window_scale(), theme::WindowScalePreset::TwoX);
+        let (w, h) = app.window_size_logical();
+        let (eye_u, eye_v) = model.framing.eye_viewport_uv(w / h);
+        assert!(eye_v < 0.25, "expected upper eye_v for full-body VRM, got {eye_v}");
+
+        let eye_x = w * eye_u;
+        let eye_y = h * eye_v;
+
+        // First move away from center so smoothing settles away from (0, 0)
+        let mut now = Instant::now();
+        app.on_local_cursor_moved(w, eye_y);
+        for _ in 0..30 {
+            now += Duration::from_millis(16);
+            app.tick(now);
+        }
+        assert!(app.avatar_pose().eye_x > 0.2);
+
+        // Moving directly to projected eye position centers gaze
+        app.on_local_cursor_moved(eye_x, eye_y);
+        for _ in 0..120 {
+            now += Duration::from_millis(16);
+            app.tick(now);
+        }
+        assert!(
+            app.avatar_pose().eye_x.abs() < 0.02 && app.avatar_pose().eye_y.abs() < 0.02,
+            "expected centered gaze at VRM eye point, got ({}, {})",
+            app.avatar_pose().eye_x,
+            app.avatar_pose().eye_y
+        );
+
+        // Moving below the eye line must look downward
+        app.on_local_cursor_moved(eye_x, h * 0.42);
+        for _ in 0..60 {
+            now += Duration::from_millis(16);
+            app.tick(now);
+        }
+        assert!(
+            app.avatar_pose().eye_y < -0.1,
+            "expected downward gaze below VRM eye line, got {}",
+            app.avatar_pose().eye_y
+        );
+    }
+
+    #[test]
+    fn vrm_physical_cursor_sample_without_window_rect_uses_display_scale_and_anchor() {
+        let tmp = TempDirGuard::new("vrm_phys_scale");
+        let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        let model = build_full_body_vrm_model();
+        app.set_avatar_vrm_model(Arc::clone(&model));
+        app.set_display_scale(1.5);
+        app.set_avatar_anchor(AvatarAnchor::BottomRight);
+        activate_test_app(&mut app);
+
+        for _ in 0..3 {
+            app.cycle_window_scale();
+        }
+        let (w, h) = app.window_size_logical();
+        let (eye_u, eye_v) = model.framing.eye_viewport_uv(w / h);
+
+        let screen_w = 2560.0_f32;
+        let screen_h = 1440.0_f32;
+        let scale = 1.5_f32;
+        let eye_phys_x = screen_w - 10.0 * scale - (w * scale) * (1.0 - eye_u);
+        let eye_phys_y = screen_h - 10.0 * scale - (h * scale) * (1.0 - eye_v);
+
+        let mut now = Instant::now();
+        app.handle_runtime_event(UiRuntimeEvent::CursorSample(GlobalCursorSample {
+            x: 200.0,
+            y: 200.0,
+            screen_width: screen_w,
+            screen_height: screen_h,
+            coord_space: CursorCoordinateSpace::Physical,
+            window_rect: None,
+        }));
+        for _ in 0..30 {
+            now += Duration::from_millis(16);
+            app.tick(now);
+        }
+        assert!(app.avatar_pose().eye_x < -0.2);
+
+        app.handle_runtime_event(UiRuntimeEvent::CursorSample(GlobalCursorSample {
+            x: eye_phys_x,
+            y: eye_phys_y,
+            screen_width: screen_w,
+            screen_height: screen_h,
+            coord_space: CursorCoordinateSpace::Physical,
+            window_rect: None,
+        }));
+        for _ in 0..120 {
+            now += Duration::from_millis(16);
+            app.tick(now);
+        }
+        assert!(
+            app.avatar_pose().eye_x.abs() < 0.02 && app.avatar_pose().eye_y.abs() < 0.02,
+            "expected centered gaze on scaled physical eye point, got ({}, {})",
+            app.avatar_pose().eye_x,
+            app.avatar_pose().eye_y
+        );
+    }
+
+    #[test]
+    fn vrm_physical_cursor_sample_with_window_rect_ignores_anchor() {
+        let tmp = TempDirGuard::new("vrm_window_rect");
+        let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        let model = build_full_body_vrm_model();
+        app.set_avatar_vrm_model(Arc::clone(&model));
+        activate_test_app(&mut app);
+
+        let (w, h) = app.window_size_logical();
+        let (eye_u, eye_v) = model.framing.eye_viewport_uv(w / h);
+        let rect = WindowScreenRect {
+            x: 600.0,
+            y: 300.0,
+            width: 390.0,
+            height: 480.0,
+        };
+        let eye_x = rect.x + rect.width * eye_u;
+        let eye_y = rect.y + rect.height * eye_v;
+
+        for anchor in [
+            AvatarAnchor::TopLeft,
+            AvatarAnchor::TopRight,
+            AvatarAnchor::BottomLeft,
+            AvatarAnchor::BottomRight,
+        ] {
+            app.set_avatar_anchor(anchor);
+            let mut now = Instant::now();
+
+            app.handle_runtime_event(UiRuntimeEvent::CursorSample(GlobalCursorSample {
+                x: 100.0,
+                y: 900.0,
+                screen_width: 1920.0,
+                screen_height: 1080.0,
+                coord_space: CursorCoordinateSpace::Physical,
+                window_rect: Some(rect),
+            }));
+            for _ in 0..30 {
+                now += Duration::from_millis(16);
+                app.tick(now);
+            }
+            assert!(app.avatar_pose().eye_x < -0.2);
+
+            app.handle_runtime_event(UiRuntimeEvent::CursorSample(GlobalCursorSample {
+                x: eye_x,
+                y: eye_y,
+                screen_width: 1920.0,
+                screen_height: 1080.0,
+                coord_space: CursorCoordinateSpace::Physical,
+                window_rect: Some(rect),
+            }));
+            for _ in 0..120 {
+                now += Duration::from_millis(16);
+                app.tick(now);
+            }
+            assert!(
+                app.avatar_pose().eye_x.abs() < 0.02 && app.avatar_pose().eye_y.abs() < 0.02,
+                "expected centered gaze for anchor {anchor:?}, got ({}, {})",
+                app.avatar_pose().eye_x,
+                app.avatar_pose().eye_y
+            );
+        }
+    }
+}

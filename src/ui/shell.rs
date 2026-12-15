@@ -1,6 +1,6 @@
 use crate::screen::{DisplayServer, detect_display_server};
-use crate::ui::app::run_standard_window;
 use crate::ui::controller::RuntimeConfig;
+use crate::ui::winit_window::run_winit_window;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowShellMode {
@@ -84,11 +84,11 @@ pub fn run_adaptive_desktop(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
             }
             #[cfg(not(target_os = "linux"))]
             {
-                run_standard_window(runtime_cfg)
+                run_winit_window(runtime_cfg)
                     .map_err(|err| anyhow::anyhow!("Standard window error: {err}"))
             }
         }
-        WindowShellMode::StandardWindow => run_standard_window(runtime_cfg)
+        WindowShellMode::StandardWindow => run_winit_window(runtime_cfg)
             .map_err(|err| anyhow::anyhow!("Standard window error: {err}")),
     }
 }
