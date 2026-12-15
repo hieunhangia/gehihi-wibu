@@ -543,7 +543,7 @@ impl AvatarAppState {
             .set_listening(status.kind == UiStatusKind::Listening);
         self.avatar_animator.set_thinking(matches!(
             status.kind,
-            UiStatusKind::Thinking | UiStatusKind::ToolRunning | UiStatusKind::Connecting
+            UiStatusKind::Thinking | UiStatusKind::ToolRunning
         ));
     }
 }
@@ -738,6 +738,11 @@ mod tests {
         app.toggle_session();
         assert_eq!(app.current_run_id, 1);
         assert_eq!(app.ui_state.connection, ConnectionPhase::Connecting);
+        app.tick(Instant::now());
+        assert!(
+            !app.avatar_pose().is_thinking,
+            "Connecting must not trigger thinking pose"
+        );
         match cmd_rx.try_recv().expect("Start command expected") {
             ControllerCommand::Start { run_id, mic_muted } => {
                 assert_eq!(run_id, 1);

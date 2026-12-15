@@ -201,78 +201,94 @@ impl VrmPoseEngine {
     /// Deterministic static natural relaxed standing pose (Layer 0 baseline).
     pub fn build_default_standing_pose() -> NormalizedPose {
         let mut out = NormalizedPose {
-            hips_translation: Vec3::new(0.0, -0.008, 0.0),
+            hips_translation: Vec3::new(0.008, -0.014, 0.0),
             ..Default::default()
         };
         out.set_bone(
             HumanoidBone::Hips,
-            Quat::from_rotation_y(0.035) * Quat::from_rotation_z(-0.02),
+            Quat::from_rotation_y(0.055) * Quat::from_rotation_z(-0.038),
         );
 
         out.set_bone(
             HumanoidBone::LeftUpperLeg,
-            Quat::from_rotation_y(0.07) * Quat::from_rotation_z(0.025) * Quat::from_rotation_x(-0.025),
+            Quat::from_rotation_y(0.09)
+                * Quat::from_rotation_z(0.032)
+                * Quat::from_rotation_x(-0.04),
         );
-        out.set_bone(HumanoidBone::LeftLowerLeg, Quat::from_rotation_x(0.05));
+        out.set_bone(HumanoidBone::LeftLowerLeg, Quat::from_rotation_x(0.07));
         out.set_bone(
             HumanoidBone::LeftFoot,
-            Quat::from_rotation_x(-0.025) * Quat::from_rotation_y(0.03),
+            Quat::from_rotation_x(-0.035)
+                * Quat::from_rotation_y(0.04)
+                * Quat::from_rotation_z(-0.025),
         );
 
         out.set_bone(
             HumanoidBone::RightUpperLeg,
-            Quat::from_rotation_y(-0.08)
-                * Quat::from_rotation_z(-0.035)
-                * Quat::from_rotation_x(-0.045),
+            Quat::from_rotation_y(-0.11)
+                * Quat::from_rotation_z(-0.055)
+                * Quat::from_rotation_x(-0.09),
         );
-        out.set_bone(HumanoidBone::RightLowerLeg, Quat::from_rotation_x(0.08));
+        out.set_bone(HumanoidBone::RightLowerLeg, Quat::from_rotation_x(0.15));
         out.set_bone(
             HumanoidBone::RightFoot,
-            Quat::from_rotation_x(-0.035) * Quat::from_rotation_y(-0.03),
+            Quat::from_rotation_x(-0.06)
+                * Quat::from_rotation_y(-0.05)
+                * Quat::from_rotation_z(0.04),
         );
 
         // Torso
         out.set_bone(
             HumanoidBone::Spine,
-            Quat::from_rotation_y(-0.025) * Quat::from_rotation_x(-0.015),
+            Quat::from_rotation_y(-0.04)
+                * Quat::from_rotation_z(0.028)
+                * Quat::from_rotation_x(-0.015),
         );
-        out.set_bone(HumanoidBone::Chest, Quat::from_rotation_x(-0.008));
-        out.set_bone(HumanoidBone::UpperChest, Quat::from_rotation_x(-0.008));
+        out.set_bone(HumanoidBone::Chest, Quat::from_rotation_x(-0.012));
+        out.set_bone(HumanoidBone::UpperChest, Quat::from_rotation_x(-0.012));
 
-        // Shoulders, arms & wrists
+        // Shoulders, arms & wrists (closer to body, 1-DOF elbow hinge, same-sign Rx pronation)
         out.set_bone(
             HumanoidBone::LeftShoulder,
-            Quat::from_rotation_z(-0.035) * Quat::from_rotation_y(-0.02),
+            Quat::from_rotation_z(-0.045) * Quat::from_rotation_y(-0.025),
         );
         out.set_bone(
             HumanoidBone::RightShoulder,
-            Quat::from_rotation_z(0.035) * Quat::from_rotation_y(0.02),
+            Quat::from_rotation_z(0.045) * Quat::from_rotation_y(0.025),
         );
 
         out.set_bone(
             HumanoidBone::LeftUpperArm,
-            Quat::from_rotation_z(-1.34) * Quat::from_rotation_y(-0.06) * Quat::from_rotation_x(0.06),
+            Quat::from_rotation_y(-0.08)
+                * Quat::from_rotation_z(-1.41)
+                * Quat::from_rotation_x(0.14),
         );
         out.set_bone(
             HumanoidBone::LeftLowerArm,
-            Quat::from_rotation_y(-0.30) * Quat::from_rotation_x(-0.08),
+            Quat::from_rotation_y(-0.36),
         );
         out.set_bone(
             HumanoidBone::LeftHand,
-            Quat::from_rotation_z(-0.05) * Quat::from_rotation_y(0.04),
+            Quat::from_rotation_z(-0.07)
+                * Quat::from_rotation_y(0.05)
+                * Quat::from_rotation_x(0.06),
         );
 
         out.set_bone(
             HumanoidBone::RightUpperArm,
-            Quat::from_rotation_z(1.34) * Quat::from_rotation_y(0.06) * Quat::from_rotation_x(-0.06),
+            Quat::from_rotation_y(0.10)
+                * Quat::from_rotation_z(1.41)
+                * Quat::from_rotation_x(0.12),
         );
         out.set_bone(
             HumanoidBone::RightLowerArm,
-            Quat::from_rotation_y(0.30) * Quat::from_rotation_x(0.08),
+            Quat::from_rotation_y(0.42),
         );
         out.set_bone(
             HumanoidBone::RightHand,
-            Quat::from_rotation_z(0.05) * Quat::from_rotation_y(-0.04),
+            Quat::from_rotation_z(0.07)
+                * Quat::from_rotation_y(-0.05)
+                * Quat::from_rotation_x(0.06),
         );
 
         // 30 finger bones with tiny organic left/right asymmetry
@@ -390,67 +406,69 @@ impl VrmPoseEngine {
                 (0.5 - 0.5 * ((self.elapsed - 0.25) * (2.0 * PI / 3.8)).cos()).clamp(0.0, 1.0);
             let combined_lag = (breath_lag * 0.5 + breath * 0.5) - 0.5;
 
-            idle.hips_translation = Vec3::new(0.0, breath * 0.006, 0.0);
+            idle.hips_translation = Vec3::new(0.0, breath * 0.010, 0.0);
 
             // Primary chest expansion
             idle.set_bone(
                 HumanoidBone::Spine,
                 Quat::from_rotation_y(body_sway * 0.02)
-                    * Quat::from_rotation_x(-breath_delta * 0.022)
+                    * Quat::from_rotation_x(-breath_delta * 0.032)
                     * Quat::from_rotation_z(-body_sway * 0.015),
             );
-            let chest_breath = Quat::from_rotation_x(-breath_delta * 0.018);
+            let chest_breath = Quat::from_rotation_x(-breath_delta * 0.028);
             if has_chest && has_upper_chest {
                 idle.set_bone(HumanoidBone::Chest, chest_breath);
                 idle.set_bone(HumanoidBone::UpperChest, chest_breath);
             } else if has_chest {
-                idle.set_bone(HumanoidBone::Chest, Quat::from_rotation_x(-breath_delta * 0.032));
+                idle.set_bone(HumanoidBone::Chest, Quat::from_rotation_x(-breath_delta * 0.048));
             } else if has_upper_chest {
                 idle.set_bone(
                     HumanoidBone::UpperChest,
-                    Quat::from_rotation_x(-breath_delta * 0.032),
+                    Quat::from_rotation_x(-breath_delta * 0.048),
                 );
             }
 
             // Phase-lagged shoulder & arm breathing
             idle.set_bone(
                 HumanoidBone::LeftShoulder,
-                Quat::from_rotation_z(combined_lag * 0.022),
+                Quat::from_rotation_z(combined_lag * 0.036),
             );
             idle.set_bone(
                 HumanoidBone::RightShoulder,
-                Quat::from_rotation_z(-combined_lag * 0.022),
+                Quat::from_rotation_z(-combined_lag * 0.036),
             );
             idle.set_bone(
                 HumanoidBone::LeftUpperArm,
-                Quat::from_rotation_z(combined_lag * 0.018 + body_sway * 0.015),
+                Quat::from_rotation_z(combined_lag * 0.022 + body_sway * 0.015),
             );
             idle.set_bone(
                 HumanoidBone::RightUpperArm,
-                Quat::from_rotation_z(-combined_lag * 0.018 + body_sway * 0.015),
+                Quat::from_rotation_z(-combined_lag * 0.022 + body_sway * 0.015),
             );
 
             // Organic weight shift (contrapposto drift)
             let ws_raw = (self.weight_shift_phase * 0.42).sin() * 0.65
                 + (self.weight_shift_phase * 0.19 + 0.8).sin() * 0.35;
             let ws = ws_raw * (1.0 - focused_w * 0.6);
-            idle.hips_translation.x += ws * 0.012;
+            idle.hips_translation.x += ws * 0.020;
             idle.set_bone(
                 HumanoidBone::Hips,
-                Quat::from_rotation_z(-ws * 0.025 - body_sway * 0.012)
-                    * Quat::from_rotation_y(ws * 0.020),
+                Quat::from_rotation_z(-ws * 0.038 - body_sway * 0.012)
+                    * Quat::from_rotation_y(ws * 0.030),
             );
             idle.mul_bone_additive(
                 HumanoidBone::Spine,
-                Quat::from_rotation_z(ws * 0.020) * Quat::from_rotation_y(-ws * 0.015),
+                Quat::from_rotation_z(ws * 0.032) * Quat::from_rotation_y(-ws * 0.022),
             );
-            idle.set_bone(HumanoidBone::LeftLowerLeg, Quat::from_rotation_x(ws * 0.025));
-            idle.set_bone(HumanoidBone::RightLowerLeg, Quat::from_rotation_x(-ws * 0.025));
-            idle.set_bone(HumanoidBone::LeftFoot, Quat::from_rotation_x(-ws * 0.015));
-            idle.set_bone(HumanoidBone::RightFoot, Quat::from_rotation_x(ws * 0.015));
+            idle.set_bone(HumanoidBone::LeftLowerLeg, Quat::from_rotation_x(ws * 0.045));
+            idle.set_bone(HumanoidBone::RightLowerLeg, Quat::from_rotation_x(-ws * 0.045));
+            idle.set_bone(HumanoidBone::LeftFoot, Quat::from_rotation_x(-ws * 0.025));
+            idle.set_bone(HumanoidBone::RightFoot, Quat::from_rotation_x(ws * 0.025));
 
-            // Subtle wrist & finger micro-life
-            let micro_wrist = (self.elapsed * 0.37).sin() * 0.025;
+            // Subtle wrist & elbow micro-life
+            let micro_wrist = (self.elapsed * 0.37).sin() * 0.04;
+            idle.set_bone(HumanoidBone::LeftLowerArm, Quat::from_rotation_y(-micro_wrist * 0.45));
+            idle.set_bone(HumanoidBone::RightLowerArm, Quat::from_rotation_y(-micro_wrist * 0.35));
             idle.set_bone(HumanoidBone::LeftHand, Quat::from_rotation_z(micro_wrist));
             idle.set_bone(
                 HumanoidBone::RightHand,
@@ -534,46 +552,44 @@ impl VrmPoseEngine {
             let p = self.speech_gesture_phase;
             let beat_amp = (0.35 + 0.65 * self.speech_energy) * speaking_w * activity_arm_atten;
             let l_beat = p.sin();
-            let r_beat = (p * 0.73 + 1.4).sin();
-            let l_wrist_lag = (p - 0.45).sin();
-            let r_wrist_lag = (p * 0.73 + 1.4 - 0.45).sin();
+            let r_beat = (p * 0.73 + 2.1).sin();
+            let l_lag = (p - 0.45).sin();
+            let r_lag = (p * 0.73 + 2.1 - 0.45).sin();
 
             let mut speak_pose = NormalizedPose::default();
             speak_pose.set_bone(
                 HumanoidBone::LeftUpperArm,
-                Quat::from_rotation_z(-1.18 + l_beat * 0.12 * beat_amp)
-                    * Quat::from_rotation_y(-0.14)
-                    * Quat::from_rotation_x(0.14),
+                Quat::from_rotation_y(-0.48 - l_beat * 0.08 * beat_amp)
+                    * Quat::from_rotation_z(-1.32 + l_beat * 0.10 * beat_amp)
+                    * Quat::from_rotation_x(-0.52 - l_beat * 0.12 * beat_amp),
             );
             speak_pose.set_bone(
                 HumanoidBone::LeftLowerArm,
-                Quat::from_rotation_y(-0.78 - l_beat * 0.22 * beat_amp)
-                    * Quat::from_rotation_z(0.12 + l_beat * 0.08 * beat_amp),
+                Quat::from_rotation_y(-1.28 - l_beat * 0.28 * beat_amp),
             );
             speak_pose.set_bone(
                 HumanoidBone::LeftHand,
-                Quat::from_rotation_x(0.18 + l_wrist_lag * 0.16 * beat_amp)
-                    * Quat::from_rotation_z(-0.08 + l_wrist_lag * 0.10 * beat_amp),
+                Quat::from_rotation_x(-0.12 - l_lag * 0.14 * beat_amp)
+                    * Quat::from_rotation_z(-0.08 + l_lag * 0.12 * beat_amp),
             );
 
             speak_pose.set_bone(
                 HumanoidBone::RightUpperArm,
-                Quat::from_rotation_z(1.16 - r_beat * 0.14 * beat_amp)
-                    * Quat::from_rotation_y(0.16)
-                    * Quat::from_rotation_x(-0.14),
+                Quat::from_rotation_y(0.50 + r_beat * 0.08 * beat_amp)
+                    * Quat::from_rotation_z(1.30 - r_beat * 0.10 * beat_amp)
+                    * Quat::from_rotation_x(-0.55 - r_beat * 0.12 * beat_amp),
             );
             speak_pose.set_bone(
                 HumanoidBone::RightLowerArm,
-                Quat::from_rotation_y(0.82 + r_beat * 0.24 * beat_amp)
-                    * Quat::from_rotation_z(-0.14 - r_beat * 0.08 * beat_amp),
+                Quat::from_rotation_y(1.32 + r_beat * 0.28 * beat_amp),
             );
             speak_pose.set_bone(
                 HumanoidBone::RightHand,
-                Quat::from_rotation_x(-0.18 - r_wrist_lag * 0.16 * beat_amp)
-                    * Quat::from_rotation_z(0.08 - r_wrist_lag * 0.10 * beat_amp),
+                Quat::from_rotation_x(-0.12 - r_lag * 0.14 * beat_amp)
+                    * Quat::from_rotation_z(0.08 - r_lag * 0.12 * beat_amp),
             );
 
-            let speak_arm_blend = (speaking_w * activity_arm_atten * 0.75).clamp(0.0, 1.0);
+            let speak_arm_blend = (speaking_w * activity_arm_atten * 0.85).clamp(0.0, 1.0);
             out.blend_override(
                 &speak_pose,
                 speak_arm_blend,
@@ -584,9 +600,21 @@ impl VrmPoseEngine {
             speak_torso.set_bone(
                 HumanoidBone::Spine,
                 Quat::from_rotation_y((l_beat - r_beat) * 0.025 * beat_amp)
-                    * Quat::from_rotation_x(0.02 * beat_amp),
+                    * Quat::from_rotation_x(0.025 * beat_amp),
             );
-            out.blend_additive(&speak_torso, 1.0, BoneMask::TORSO);
+            speak_torso.set_bone(
+                HumanoidBone::Chest,
+                Quat::from_rotation_x(0.012 * beat_amp),
+            );
+            speak_torso.set_bone(
+                HumanoidBone::Head,
+                Quat::from_rotation_x(-0.015 * beat_amp),
+            );
+            out.blend_additive(
+                &speak_torso,
+                1.0,
+                BoneMask::TORSO.union(BoneMask::HEAD_NECK),
+            );
 
             let speak_hand = HandPose::relaxed().lerp(
                 HandPose::conversational().lerp(HandPose::open_palm(), self.speech_energy * 0.5),
@@ -599,35 +627,37 @@ impl VrmPoseEngine {
         let thinking_w = self.thinking_weight.clamp(0.0, 1.0);
         if thinking_w > 0.001 {
             let mut think_pose = NormalizedPose::default();
-            // Right arm smoothly raised toward chin/collarbone
+            // Right arm smoothly raised with hand near chin/jaw (pure 1-DOF elbow hinge)
             think_pose.set_bone(
                 HumanoidBone::RightUpperArm,
-                Quat::from_rotation_y(0.55)
-                    * Quat::from_rotation_z(0.95)
-                    * Quat::from_rotation_x(-0.12),
+                Quat::from_rotation_y(1.05)
+                    * Quat::from_rotation_z(0.85)
+                    * Quat::from_rotation_x(-0.75),
             );
             think_pose.set_bone(
                 HumanoidBone::RightLowerArm,
-                Quat::from_rotation_z(-1.65) * Quat::from_rotation_y(0.95),
+                Quat::from_rotation_y(2.05),
             );
             think_pose.set_bone(
                 HumanoidBone::RightHand,
-                Quat::from_rotation_y(0.25)
-                    * Quat::from_rotation_x(0.20)
-                    * Quat::from_rotation_z(-0.15),
+                Quat::from_rotation_x(-0.18)
+                    * Quat::from_rotation_y(0.16)
+                    * Quat::from_rotation_z(-0.10),
             );
             apply_hand_pose(&mut think_pose, HandSide::Right, &HandPose::thinking());
 
-            // Left arm gently bent across lower torso
+            // Left arm softly folded across lower torso supporting near ribs/waist
             think_pose.set_bone(
                 HumanoidBone::LeftUpperArm,
-                Quat::from_rotation_z(-1.28) * Quat::from_rotation_y(-0.15),
+                Quat::from_rotation_y(-0.42)
+                    * Quat::from_rotation_z(-1.34)
+                    * Quat::from_rotation_x(-0.25),
             );
             think_pose.set_bone(
                 HumanoidBone::LeftLowerArm,
-                Quat::from_rotation_y(-0.85) * Quat::from_rotation_z(0.18),
+                Quat::from_rotation_y(-1.25),
             );
-            think_pose.set_bone(HumanoidBone::LeftHand, Quat::from_rotation_x(0.10));
+            think_pose.set_bone(HumanoidBone::LeftHand, Quat::from_rotation_z(-0.08));
 
             let r_arm_w = (thinking_w * activity_arm_atten).clamp(0.0, 1.0);
             out.blend_override(
@@ -695,7 +725,7 @@ impl VrmPoseEngine {
                 emo.set_bone(
                     HumanoidBone::LeftUpperArm,
                     Quat::from_rotation_z(0.08 * happy_exc - 0.05 * sad_conc + 0.12 * surprised)
-                        * Quat::from_rotation_x(0.06 * happy_exc),
+                        * Quat::from_rotation_x(-0.06 * happy_exc),
                 );
                 emo.set_bone(
                     HumanoidBone::RightUpperArm,
@@ -975,13 +1005,14 @@ mod tests {
         assert!(l_knee.to_euler(glam::EulerRot::XYZ).0 > 0.01);
         assert!(r_knee.to_euler(glam::EulerRot::XYZ).0 > 0.01);
 
-        // Arms hang downward with soft forward elbow bend
+        // Arms hang downward close to torso with soft forward elbow bend
         let l_upper_dir = pose.bone_rotations[HumanoidBone::LeftUpperArm.index()] * Vec3::X;
         let l_lower_dir = (pose.bone_rotations[HumanoidBone::LeftUpperArm.index()]
             * pose.bone_rotations[HumanoidBone::LeftLowerArm.index()])
             * Vec3::X;
+        assert!(l_upper_dir.y < -0.95 && l_upper_dir.x > 0.10);
         assert!(l_upper_dir.y < -0.90 && l_upper_dir.x > 0.15);
-        assert!(l_lower_dir.y < -0.85 && l_lower_dir.z > 0.15);
+        assert!(l_lower_dir.y < -0.88 && l_lower_dir.z > 0.25);
     }
 
     #[test]
@@ -1005,8 +1036,8 @@ mod tests {
         let think_r_lower = mid.bone_rotations[HumanoidBone::RightLowerArm.index()];
         let forearm_dir = (think_r_upper * think_r_lower) * Vec3::NEG_X;
         assert!(
-            forearm_dir.y > 0.35 && forearm_dir.z > 0.35,
-            "expected thinking right forearm raised toward chin, got {forearm_dir:?}"
+            forearm_dir.x > 0.25 && forearm_dir.y > 0.55 && forearm_dir.z > 0.25,
+            "expected thinking right forearm inward, upward, and forward toward chin, got {forearm_dir:?}"
         );
         assert!(!think_r_lower.abs_diff_eq(base_r_lower, 0.2));
 
@@ -1049,6 +1080,27 @@ mod tests {
             l2_mirrored.angle_between(r2) > 0.03,
             "expected asymmetric speaking motion between left and right arms"
         );
+
+        // Both forearms stay naturally in front of torso rather than flapping out sideways
+        for step_idx in 0..45 {
+            let sp = engine.evaluate(&speaking, &cal, dt);
+            if step_idx >= 25 {
+                let l_fore = (sp.bone_rotations[HumanoidBone::LeftUpperArm.index()]
+                    * sp.bone_rotations[HumanoidBone::LeftLowerArm.index()])
+                    * Vec3::X;
+                let r_fore = (sp.bone_rotations[HumanoidBone::RightUpperArm.index()]
+                    * sp.bone_rotations[HumanoidBone::RightLowerArm.index()])
+                    * Vec3::NEG_X;
+                assert!(
+                    l_fore.z > 0.70 && l_fore.x.abs() < 0.45,
+                    "speaking left forearm should point forward in front of torso, got {l_fore:?}"
+                );
+                assert!(
+                    r_fore.z > 0.70 && r_fore.x.abs() < 0.45,
+                    "speaking right forearm should point forward in front of torso, got {r_fore:?}"
+                );
+            }
+        }
     }
 
     #[test]

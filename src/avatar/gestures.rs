@@ -150,15 +150,17 @@ fn sample_wave(p: f32, wave_phase_override: Option<f32>) -> GestureSample {
     let mut pose = NormalizedPose::default();
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_y(0.42) * Quat::from_rotation_z(-0.48),
+        Quat::from_rotation_y(0.48)
+            * Quat::from_rotation_z(-0.34)
+            * Quat::from_rotation_x(-1.42),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_z(-1.15 + wave_osc) * Quat::from_rotation_y(0.18),
+        Quat::from_rotation_y(1.48 + wave_osc),
     );
     pose.set_bone(
         HumanoidBone::RightHand,
-        Quat::from_rotation_z(wrist_lag) * Quat::from_rotation_y(0.12),
+        Quat::from_rotation_y(wrist_lag),
     );
     apply_hand_pose(&mut pose, HandSide::Right, &HandPose::wave_open());
 
@@ -188,27 +190,31 @@ fn sample_shrug(p: f32) -> GestureSample {
     pose.set_bone(HumanoidBone::RightShoulder, Quat::from_rotation_z(-0.18 - antic));
     pose.set_bone(
         HumanoidBone::LeftUpperArm,
-        Quat::from_rotation_z(-1.14) * Quat::from_rotation_y(-0.18),
+        Quat::from_rotation_y(-0.24)
+            * Quat::from_rotation_z(-1.18)
+            * Quat::from_rotation_x(-0.72),
     );
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_z(1.14) * Quat::from_rotation_y(0.18),
+        Quat::from_rotation_y(0.24)
+            * Quat::from_rotation_z(1.18)
+            * Quat::from_rotation_x(-0.72),
     );
     pose.set_bone(
         HumanoidBone::LeftLowerArm,
-        Quat::from_rotation_y(-1.05) * Quat::from_rotation_z(0.15),
+        Quat::from_rotation_y(-1.15),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_y(1.05) * Quat::from_rotation_z(-0.15),
+        Quat::from_rotation_y(1.15),
     );
     pose.set_bone(
         HumanoidBone::LeftHand,
-        Quat::from_rotation_x(-0.65) * Quat::from_rotation_z(-0.12),
+        Quat::from_rotation_x(-0.35) * Quat::from_rotation_z(-0.12),
     );
     pose.set_bone(
         HumanoidBone::RightHand,
-        Quat::from_rotation_x(0.65) * Quat::from_rotation_z(0.12),
+        Quat::from_rotation_x(-0.35) * Quat::from_rotation_z(0.12),
     );
     apply_hand_pose(&mut pose, HandSide::Left, &HandPose::open_palm());
     apply_hand_pose(&mut pose, HandSide::Right, &HandPose::open_palm());
@@ -249,19 +255,23 @@ fn sample_bow(p: f32) -> GestureSample {
     // Arms gently drawn forward/inward along thighs
     pose.set_bone(
         HumanoidBone::LeftUpperArm,
-        Quat::from_rotation_z(-1.38) * Quat::from_rotation_y(-0.18) * Quat::from_rotation_x(0.12),
+        Quat::from_rotation_y(-0.18)
+            * Quat::from_rotation_z(-1.40)
+            * Quat::from_rotation_x(0.12),
     );
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_z(1.38) * Quat::from_rotation_y(0.18) * Quat::from_rotation_x(-0.12),
+        Quat::from_rotation_y(0.18)
+            * Quat::from_rotation_z(1.40)
+            * Quat::from_rotation_x(0.12),
     );
     pose.set_bone(
         HumanoidBone::LeftLowerArm,
-        Quat::from_rotation_y(-0.36) * Quat::from_rotation_x(-0.08),
+        Quat::from_rotation_y(-0.36),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_y(0.36) * Quat::from_rotation_x(0.08),
+        Quat::from_rotation_y(0.36),
     );
     pose.set_bone(HumanoidBone::LeftHand, Quat::from_rotation_z(-0.06));
     pose.set_bone(HumanoidBone::RightHand, Quat::from_rotation_z(0.06));
@@ -302,19 +312,23 @@ fn sample_cheer(p: f32) -> GestureSample {
     let mut pose = NormalizedPose::default();
     pose.set_bone(
         HumanoidBone::LeftUpperArm,
-        Quat::from_rotation_y(-0.35) * Quat::from_rotation_z(0.55 + pump),
+        Quat::from_rotation_y(-0.42)
+            * Quat::from_rotation_z(0.55 + pump)
+            * Quat::from_rotation_x(-1.35),
     );
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_y(0.35) * Quat::from_rotation_z(-0.55 - pump),
+        Quat::from_rotation_y(0.42)
+            * Quat::from_rotation_z(-0.55 - pump)
+            * Quat::from_rotation_x(-1.35),
     );
     pose.set_bone(
         HumanoidBone::LeftLowerArm,
-        Quat::from_rotation_z(1.05 + pump * 0.6) * Quat::from_rotation_y(-0.20),
+        Quat::from_rotation_y(-0.95 - pump * 0.5),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_z(-1.05 - pump * 0.6) * Quat::from_rotation_y(0.20),
+        Quat::from_rotation_y(0.95 + pump * 0.5),
     );
     pose.set_bone(HumanoidBone::LeftHand, Quat::from_rotation_z(0.10));
     pose.set_bone(HumanoidBone::RightHand, Quat::from_rotation_z(-0.10));
@@ -347,31 +361,33 @@ fn sample_think(p: f32) -> GestureSample {
     let mut pose = NormalizedPose::default();
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_y(0.55)
-            * Quat::from_rotation_z(0.95)
-            * Quat::from_rotation_x(-0.12),
+        Quat::from_rotation_y(1.05)
+            * Quat::from_rotation_z(0.85)
+            * Quat::from_rotation_x(-0.75),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_z(-1.65 + tap) * Quat::from_rotation_y(0.95),
+        Quat::from_rotation_y(2.05 + tap),
     );
     pose.set_bone(
         HumanoidBone::RightHand,
-        Quat::from_rotation_y(0.25)
-            * Quat::from_rotation_x(0.20)
-            * Quat::from_rotation_z(-0.15 + tap),
+        Quat::from_rotation_x(-0.18)
+            * Quat::from_rotation_y(0.16)
+            * Quat::from_rotation_z(-0.10 + tap),
     );
     apply_hand_pose(&mut pose, HandSide::Right, &HandPose::thinking());
 
     pose.set_bone(
         HumanoidBone::LeftUpperArm,
-        Quat::from_rotation_z(-1.26) * Quat::from_rotation_y(-0.22),
+        Quat::from_rotation_y(-0.42)
+            * Quat::from_rotation_z(-1.34)
+            * Quat::from_rotation_x(-0.25),
     );
     pose.set_bone(
         HumanoidBone::LeftLowerArm,
-        Quat::from_rotation_y(-0.92) * Quat::from_rotation_z(0.20),
+        Quat::from_rotation_y(-1.25),
     );
-    pose.set_bone(HumanoidBone::LeftHand, Quat::from_rotation_x(0.10));
+    pose.set_bone(HumanoidBone::LeftHand, Quat::from_rotation_z(-0.08));
     apply_hand_pose(&mut pose, HandSide::Left, &HandPose::relaxed());
 
     let mut additive_delta = NormalizedPose {
@@ -412,11 +428,13 @@ fn sample_point(p: f32) -> GestureSample {
     let mut pose = NormalizedPose::default();
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_y(0.75 * reach + antic_pull) * Quat::from_rotation_z(0.65),
+        Quat::from_rotation_y(1.15 * reach + antic_pull)
+            * Quat::from_rotation_z(0.35)
+            * Quat::from_rotation_x(-0.30),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_y(0.18) * Quat::from_rotation_z(-0.15),
+        Quat::from_rotation_y(0.28),
     );
     pose.set_bone(
         HumanoidBone::RightHand,
@@ -426,11 +444,13 @@ fn sample_point(p: f32) -> GestureSample {
 
     pose.set_bone(
         HumanoidBone::LeftUpperArm,
-        Quat::from_rotation_z(-1.32) * Quat::from_rotation_y(-0.10),
+        Quat::from_rotation_y(-0.12)
+            * Quat::from_rotation_z(-1.38)
+            * Quat::from_rotation_x(0.12),
     );
     pose.set_bone(
         HumanoidBone::LeftLowerArm,
-        Quat::from_rotation_y(-0.45) * Quat::from_rotation_z(0.08),
+        Quat::from_rotation_y(-0.42),
     );
     apply_hand_pose(&mut pose, HandSide::Left, &HandPose::relaxed());
 
@@ -460,27 +480,31 @@ fn sample_clap(p: f32) -> GestureSample {
     let mut pose = NormalizedPose::default();
     pose.set_bone(
         HumanoidBone::LeftUpperArm,
-        Quat::from_rotation_y(-0.62 + apart * 0.5) * Quat::from_rotation_z(-1.05),
+        Quat::from_rotation_y(-0.68 + apart * 0.4)
+            * Quat::from_rotation_z(-1.12)
+            * Quat::from_rotation_x(-0.45),
     );
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_y(0.62 - apart * 0.5) * Quat::from_rotation_z(1.05),
+        Quat::from_rotation_y(0.68 - apart * 0.4)
+            * Quat::from_rotation_z(1.12)
+            * Quat::from_rotation_x(-0.45),
     );
     pose.set_bone(
         HumanoidBone::LeftLowerArm,
-        Quat::from_rotation_y(-1.12 + apart) * Quat::from_rotation_z(0.28),
+        Quat::from_rotation_y(-1.28 + apart),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_y(1.12 - apart) * Quat::from_rotation_z(-0.28),
+        Quat::from_rotation_y(1.28 - apart),
     );
     pose.set_bone(
         HumanoidBone::LeftHand,
-        Quat::from_rotation_x(0.30) * Quat::from_rotation_z(-0.18 - wrist_recoil),
+        Quat::from_rotation_z(-0.15 - wrist_recoil),
     );
     pose.set_bone(
         HumanoidBone::RightHand,
-        Quat::from_rotation_x(-0.30) * Quat::from_rotation_z(0.18 + wrist_recoil),
+        Quat::from_rotation_z(0.15 + wrist_recoil),
     );
     apply_hand_pose(&mut pose, HandSide::Left, &HandPose::open_palm());
     apply_hand_pose(&mut pose, HandSide::Right, &HandPose::open_palm());
@@ -513,19 +537,23 @@ fn sample_stretch(p: f32) -> GestureSample {
     pose.set_bone(HumanoidBone::RightShoulder, Quat::from_rotation_z(-0.16));
     pose.set_bone(
         HumanoidBone::LeftUpperArm,
-        Quat::from_rotation_y(-0.18) * Quat::from_rotation_z(0.92),
+        Quat::from_rotation_y(-0.24)
+            * Quat::from_rotation_z(0.96)
+            * Quat::from_rotation_x(-1.25),
     );
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_y(0.18) * Quat::from_rotation_z(-0.92),
+        Quat::from_rotation_y(0.24)
+            * Quat::from_rotation_z(-0.96)
+            * Quat::from_rotation_x(-1.25),
     );
     pose.set_bone(
         HumanoidBone::LeftLowerArm,
-        Quat::from_rotation_z(0.55) * Quat::from_rotation_y(-0.15),
+        Quat::from_rotation_y(-0.48),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_z(-0.55) * Quat::from_rotation_y(0.15),
+        Quat::from_rotation_y(0.48),
     );
     pose.set_bone(HumanoidBone::LeftHand, Quat::from_rotation_z(0.15));
     pose.set_bone(HumanoidBone::RightHand, Quat::from_rotation_z(-0.15));
@@ -561,19 +589,23 @@ fn sample_shy(p: f32) -> GestureSample {
     pose.set_bone(HumanoidBone::RightShoulder, Quat::from_rotation_z(-0.10));
     pose.set_bone(
         HumanoidBone::LeftUpperArm,
-        Quat::from_rotation_z(-1.35) * Quat::from_rotation_y(-0.35),
+        Quat::from_rotation_y(-0.48)
+            * Quat::from_rotation_z(-1.32)
+            * Quat::from_rotation_x(-0.20),
     );
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_z(1.35) * Quat::from_rotation_y(0.35),
+        Quat::from_rotation_y(0.48)
+            * Quat::from_rotation_z(1.32)
+            * Quat::from_rotation_x(-0.20),
     );
     pose.set_bone(
         HumanoidBone::LeftLowerArm,
-        Quat::from_rotation_y(-1.15) * Quat::from_rotation_z(0.22),
+        Quat::from_rotation_y(-1.42),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_y(1.15) * Quat::from_rotation_z(-0.22),
+        Quat::from_rotation_y(1.42),
     );
     pose.set_bone(
         HumanoidBone::LeftHand,
@@ -614,11 +646,13 @@ fn sample_peace(p: f32) -> GestureSample {
     let mut pose = NormalizedPose::default();
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_y(0.55) * Quat::from_rotation_z(0.25),
+        Quat::from_rotation_y(0.75)
+            * Quat::from_rotation_z(0.55)
+            * Quat::from_rotation_x(-1.15),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_z(-1.55) * Quat::from_rotation_y(0.35),
+        Quat::from_rotation_y(1.88),
     );
     pose.set_bone(
         HumanoidBone::RightHand,
@@ -628,11 +662,13 @@ fn sample_peace(p: f32) -> GestureSample {
 
     pose.set_bone(
         HumanoidBone::LeftUpperArm,
-        Quat::from_rotation_z(-1.18) * Quat::from_rotation_y(-0.12),
+        Quat::from_rotation_y(-0.16)
+            * Quat::from_rotation_z(-1.26)
+            * Quat::from_rotation_x(0.10),
     );
     pose.set_bone(
         HumanoidBone::LeftLowerArm,
-        Quat::from_rotation_y(-0.55) * Quat::from_rotation_z(0.15),
+        Quat::from_rotation_y(-0.55),
     );
     apply_hand_pose(&mut pose, HandSide::Left, &HandPose::relaxed());
 
@@ -657,11 +693,13 @@ fn sample_salute(p: f32) -> GestureSample {
     let mut pose = NormalizedPose::default();
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_y(0.35) * Quat::from_rotation_z(0.08),
+        Quat::from_rotation_y(0.55)
+            * Quat::from_rotation_z(0.05)
+            * Quat::from_rotation_x(-1.25),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_z(-1.85) * Quat::from_rotation_y(0.25),
+        Quat::from_rotation_y(2.05),
     );
     pose.set_bone(
         HumanoidBone::RightHand,
@@ -671,11 +709,13 @@ fn sample_salute(p: f32) -> GestureSample {
 
     pose.set_bone(
         HumanoidBone::LeftUpperArm,
-        Quat::from_rotation_z(-1.38) * Quat::from_rotation_y(-0.05),
+        Quat::from_rotation_y(-0.08)
+            * Quat::from_rotation_z(-1.40)
+            * Quat::from_rotation_x(0.12),
     );
     pose.set_bone(
         HumanoidBone::LeftLowerArm,
-        Quat::from_rotation_y(-0.20),
+        Quat::from_rotation_y(-0.25),
     );
     apply_hand_pose(&mut pose, HandSide::Left, &HandPose::relaxed());
 
@@ -700,25 +740,29 @@ fn sample_thumbs_up(p: f32) -> GestureSample {
     let mut pose = NormalizedPose::default();
     pose.set_bone(
         HumanoidBone::RightUpperArm,
-        Quat::from_rotation_y(0.65) * Quat::from_rotation_z(0.75),
+        Quat::from_rotation_y(0.72)
+            * Quat::from_rotation_z(0.88)
+            * Quat::from_rotation_x(-0.92),
     );
     pose.set_bone(
         HumanoidBone::RightLowerArm,
-        Quat::from_rotation_z(-1.15) * Quat::from_rotation_y(0.30),
+        Quat::from_rotation_y(1.55),
     );
     pose.set_bone(
         HumanoidBone::RightHand,
-        Quat::from_rotation_x(-0.35) * Quat::from_rotation_z(-0.15),
+        Quat::from_rotation_x(-0.25) * Quat::from_rotation_z(-0.12),
     );
     apply_hand_pose(&mut pose, HandSide::Right, &HandPose::thumbs_up());
 
     pose.set_bone(
         HumanoidBone::LeftUpperArm,
-        Quat::from_rotation_z(-1.34) * Quat::from_rotation_y(-0.08),
+        Quat::from_rotation_y(-0.10)
+            * Quat::from_rotation_z(-1.38)
+            * Quat::from_rotation_x(0.12),
     );
     pose.set_bone(
         HumanoidBone::LeftLowerArm,
-        Quat::from_rotation_y(-0.32),
+        Quat::from_rotation_y(-0.36),
     );
     apply_hand_pose(&mut pose, HandSide::Left, &HandPose::relaxed());
 
@@ -823,5 +867,31 @@ mod tests {
             * clap.pose.bone_rotations[HumanoidBone::RightLowerArm.index()])
             * Vec3::NEG_X;
         assert!(c_l_fore.z > 0.4 && c_r_fore.z > 0.4, "expected clap forearms forward/inward");
+    }
+
+    #[test]
+    fn all_15_gestures_obey_1dof_elbow_hinge_kinematics() {
+        for g in AvatarGesture::ALL {
+            if g == AvatarGesture::None {
+                continue;
+            }
+            for &p in &[0.15, 0.35, 0.5, 0.65, 0.85] {
+                let sample = sample_procedural_gesture(g, p, None)
+                    .unwrap_or_else(|| panic!("expected sample for {g:?} at {p}"));
+                let l_rot = sample.pose.bone_rotations[HumanoidBone::LeftLowerArm.index()];
+                let (ly, lx, lz) = l_rot.to_euler(glam::EulerRot::YXZ);
+                assert!(
+                    lx.abs() < 0.05 && lz.abs() < 0.05 && ly <= 0.01,
+                    "{g:?} p={p} LeftLowerArm violated 1-DOF Y hinge: euler_yxz=({ly}, {lx}, {lz})"
+                );
+
+                let r_rot = sample.pose.bone_rotations[HumanoidBone::RightLowerArm.index()];
+                let (ry, rx, rz) = r_rot.to_euler(glam::EulerRot::YXZ);
+                assert!(
+                    rx.abs() < 0.05 && rz.abs() < 0.05 && ry >= -0.01,
+                    "{g:?} p={p} RightLowerArm violated 1-DOF Y hinge: euler_yxz=({ry}, {rx}, {rz})"
+                );
+            }
+        }
     }
 }
