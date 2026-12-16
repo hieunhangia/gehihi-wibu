@@ -53,7 +53,7 @@ const TRANSFER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SELECTION_WRITE_DONE_TIMEOUT: Duration = Duration::from_secs(2);
 const PASTE_KEY_HOLD_DELAY: Duration = Duration::from_millis(10);
 
-const APP_STATE_DIR: &str = "gehihi-talking-desktop-wibu";
+const APP_STATE_DIR: &str = "gehihi-wibu";
 const TYPING_TOKEN_FILE_NAME: &str = "wayland_typing_restore_token";
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);

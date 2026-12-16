@@ -35,7 +35,7 @@ use crate::ui::hud::{HudAction, configure_hud_fonts, draw_hud};
 use crate::ui::renderer::NativeRenderer;
 use crate::ui::theme;
 
-const LAYER_NAMESPACE: &str = "gehihi-talking-desktop-wibu";
+const LAYER_NAMESPACE: &str = "gehihi-wibu";
 const LAYER_MARGIN: i32 = 10;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 

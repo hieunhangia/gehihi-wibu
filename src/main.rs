@@ -4,20 +4,20 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
-use gehihi_talking_desktop_wibu::audio::voice_fx::VoiceFxConfig;
-use gehihi_talking_desktop_wibu::avatar::{AvatarConfig, VrmaLibrary};
-use gehihi_talking_desktop_wibu::config::AppConfig;
-use gehihi_talking_desktop_wibu::tools::ToolRegistry;
-use gehihi_talking_desktop_wibu::ui::controller::RuntimeConfig;
-use gehihi_talking_desktop_wibu::ui::shell::run_adaptive_desktop;
+use gehihi_wibu::audio::voice_fx::VoiceFxConfig;
+use gehihi_wibu::avatar::{AvatarConfig, VrmaLibrary};
+use gehihi_wibu::config::AppConfig;
+use gehihi_wibu::tools::ToolRegistry;
+use gehihi_wibu::ui::controller::RuntimeConfig;
+use gehihi_wibu::ui::shell::run_adaptive_desktop;
 
 fn main() -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,gehihi_talking_desktop_wibu=debug"));
+        .unwrap_or_else(|_| EnvFilter::new("info,gehihi_wibu=debug"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     dotenvy::dotenv().ok();
-    let _gpu_report = gehihi_talking_desktop_wibu::ui::gpu::configure_preferred_gpu_from_env();
+    let _gpu_report = gehihi_wibu::ui::gpu::configure_preferred_gpu_from_env();
 
     let avatar_config = AvatarConfig::from_env();
     let (_anim_dir, vrma_library) =

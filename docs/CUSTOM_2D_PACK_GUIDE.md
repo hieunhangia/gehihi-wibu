@@ -1,6 +1,6 @@
 # Hướng dẫn tạo Custom Layered 2D PNG Pack
 
-Tài liệu này hướng dẫn chi tiết cách thiết kế, cấu hình tệp `avatar.json` và đóng gói một nhân vật 2D nhiều lớp (**Custom Layered 2D PNG Pack**) cho **gehihi-talking-desktop-wibu**.
+Tài liệu này hướng dẫn chi tiết cách thiết kế, cấu hình tệp `avatar.json` và đóng gói một nhân vật 2D nhiều lớp (**Custom Layered 2D PNG Pack**) cho **gehihi-wibu**.
 
 Mọi thông số và hành vi trong tài liệu được đối chiếu trực tiếp từ mã nguồn bộ nạp (`src/avatar/pack2d.rs`, `src/avatar/catalog.rs`) và bộ kết xuất (`src/ui/avatar_canvas.rs`, `src/avatar/state.rs`).
 

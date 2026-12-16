@@ -1,4 +1,4 @@
-//! Core library for `gehihi-talking-desktop-wibu`.
+//! Core library for `gehihi-wibu`.
 
 pub mod audio;
 pub mod avatar;
