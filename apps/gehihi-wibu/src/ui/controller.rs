@@ -10,14 +10,18 @@ use voice_audio::engine::{AudioEngineConfig, AudioEvent, VoiceAudioEngine};
 use voice_audio::voice_fx::VoiceFxConfig;
 use crate::avatar::{AvatarConfig, AvatarStateCommand, LipSyncAnalyzer, LipSyncSample};
 use crate::config::AppConfig;
-use crate::cursor::{GlobalCursorSample, GlobalCursorTracker};
-use crate::screen::frame::create_screen_off_sentinel_jpeg;
-use crate::screen::{ScreenCaptureConfig, ScreenCaptureEngine, ScreenEvent};
+use desktop_io::cursor::{GlobalCursorSample, GlobalCursorTracker};
+use desktop_io::screen::frame::create_screen_off_sentinel_jpeg;
+use desktop_io::screen::{ScreenCaptureConfig, ScreenCaptureEngine, ScreenEvent};
 use crate::session::runner::{SessionEvent, SessionHandle, StartSessionOptions, spawn_session};
 use crate::session::state::{ServerActivity, ServerActivityState};
 use crate::tools::ToolRegistry;
 
 const INPUT_LEVEL_THROTTLE: Duration = Duration::from_millis(50);
+const _: () = assert!(
+    desktop_io::screen::frame::MAX_VIDEO_FRAME_BYTES
+        == crate::session::runner::MAX_VIDEO_FRAME_BYTES
+);
 const INPUT_LEVEL_DELTA_THRESHOLD: f32 = 0.015;
 const MEDIA_CHANNEL_CAPACITY: usize = 64;
 const SESSION_JOIN_TIMEOUT: Duration = Duration::from_secs(3);

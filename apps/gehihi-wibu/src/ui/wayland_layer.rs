@@ -28,7 +28,7 @@ use wayland_client::globals::registry_queue_init;
 use wayland_client::protocol::{wl_output, wl_pointer, wl_registry, wl_seat, wl_surface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
-use crate::cursor::AvatarAnchor;
+use desktop_io::cursor::AvatarAnchor;
 use crate::ui::app_state::AvatarAppState;
 use crate::ui::controller::{RuntimeBridge, RuntimeConfig, WakeCallback};
 use crate::ui::hud::{HudAction, configure_hud_fonts, draw_hud};

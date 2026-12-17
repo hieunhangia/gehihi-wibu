@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
 use crate::tools::{BoxFuture, Tool, ToolOutcome};
-use crate::typing::{TextTyper, TypeTextResult, validate_printable_text};
+use desktop_io::typing::{TextTyper, TypeTextResult, validate_printable_text};
 
 pub const TYPE_TEXT_TOOL_NAME: &str = "type_text";
 pub const TYPE_TEXT_BUSY_STATUS_TEXT: &str = "Đang gõ chữ...";
@@ -33,7 +33,7 @@ impl TypeTextTool {
 
     /// Create a `TypeTextTool` using the default platform [`TextTyper`].
     pub fn platform_default() -> Self {
-        Self::new(crate::typing::create_platform_typer())
+        Self::new(desktop_io::typing::create_platform_typer())
     }
 }
 
@@ -122,7 +122,7 @@ mod tests {
 
     use super::*;
     use crate::tools::ToolRegistry;
-    use crate::typing::MAX_TYPE_TEXT_CHARS;
+    use desktop_io::typing::MAX_TYPE_TEXT_CHARS;
 
     struct MockTyper {
         calls: Mutex<Vec<String>>,

@@ -6,7 +6,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{FilterType, resize};
 use image::{Rgb, RgbImage};
 
-use crate::session::runner::MAX_VIDEO_FRAME_BYTES;
+pub const MAX_VIDEO_FRAME_BYTES: usize = 1024 * 1024;
 
 pub const DEFAULT_MAX_DIMENSION: u32 = 1024;
 pub const DEFAULT_JPEG_QUALITY: u8 = 78;

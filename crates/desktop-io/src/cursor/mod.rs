@@ -10,7 +10,12 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::avatar::GazeTarget;
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NormalizedGaze {
+    pub x: f32,
+    pub y: f32,
+    pub active: bool,
+}
 
 pub(crate) const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(33);
 pub const DEFAULT_EYE_VIEWPORT_UV: (f32, f32) = (0.5, 0.42);
@@ -95,8 +100,8 @@ pub fn build_physical_cursor_sample(
 /// an explicit display scale and projected eye viewport UV.
 ///
 /// Coordinate convention matches `AvatarAnimator`:
-/// - `GazeTarget.x`: `-1.0` = screen LEFT, `+1.0` = screen RIGHT.
-/// - `GazeTarget.y`: `-1.0` = screen DOWN, `+1.0` = screen UP.
+/// - `NormalizedGaze.x`: `-1.0` = screen LEFT, `+1.0` = screen RIGHT.
+/// - `NormalizedGaze.y`: `-1.0` = screen DOWN, `+1.0` = screen UP.
 pub fn cursor_to_gaze_with_eye_uv(
     sample: GlobalCursorSample,
     anchor: AvatarAnchor,
@@ -104,7 +109,7 @@ pub fn cursor_to_gaze_with_eye_uv(
     window_height: f32,
     display_scale: f32,
     eye_uv: (f32, f32),
-) -> GazeTarget {
+) -> NormalizedGaze {
     if !sample.x.is_finite()
         || !sample.y.is_finite()
         || !sample.screen_width.is_finite()
@@ -112,7 +117,7 @@ pub fn cursor_to_gaze_with_eye_uv(
         || sample.screen_width <= 0.0
         || sample.screen_height <= 0.0
     {
-        return GazeTarget::default();
+        return NormalizedGaze::default();
     }
 
     let eye_u = if eye_uv.0.is_finite() {
@@ -146,7 +151,7 @@ pub fn cursor_to_gaze_with_eye_uv(
         (rect.x + rect.width * eye_u, rect.y + rect.height * eye_v)
     } else {
         if !window_width.is_finite() || !window_height.is_finite() {
-            return GazeTarget::default();
+            return NormalizedGaze::default();
         }
         let margin = 10.0 * unit_scale;
         let w = (window_width * unit_scale).max(64.0 * unit_scale);
@@ -177,20 +182,20 @@ pub fn cursor_to_gaze_with_eye_uv(
     let x = ((dx / scale_x) * 1.25).tanh().clamp(-1.0, 1.0);
     let y = ((dy_up / scale_y) * 1.25).tanh().clamp(-1.0, 1.0);
 
-    GazeTarget { x, y, active: true }
+    NormalizedGaze { x, y, active: true }
 }
 
 /// Converts a global screen cursor sample into normalized avatar gaze coordinates.
 ///
 /// Coordinate convention matches `AvatarAnimator`:
-/// - `GazeTarget.x`: `-1.0` = screen LEFT, `+1.0` = screen RIGHT.
-/// - `GazeTarget.y`: `-1.0` = screen DOWN, `+1.0` = screen UP.
+/// - `NormalizedGaze.x`: `-1.0` = screen LEFT, `+1.0` = screen RIGHT.
+/// - `NormalizedGaze.y`: `-1.0` = screen DOWN, `+1.0` = screen UP.
 pub fn cursor_to_gaze(
     sample: GlobalCursorSample,
     anchor: AvatarAnchor,
     window_width: f32,
     window_height: f32,
-) -> GazeTarget {
+) -> NormalizedGaze {
     cursor_to_gaze_with_eye_uv(
         sample,
         anchor,
@@ -399,12 +404,12 @@ mod tests {
 
         for s in invalid_cases {
             let gaze = cursor_to_gaze(s, AvatarAnchor::TopRight, 240.0, 300.0);
-            assert_eq!(gaze, GazeTarget::default());
+            assert_eq!(gaze, NormalizedGaze::default());
             assert!(!gaze.active);
         }
 
         let bad_win = cursor_to_gaze(sample(500.0, 500.0), AvatarAnchor::TopRight, f32::NAN, 300.0);
-        assert_eq!(bad_win, GazeTarget::default());
+        assert_eq!(bad_win, NormalizedGaze::default());
     }
 
     #[test]

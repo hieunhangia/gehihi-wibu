@@ -3,6 +3,7 @@ members = [
     "apps/gehihi-wibu",
     "crates/avatar-core",
     "crates/avatar-wgpu",
+    "crates/desktop-io",
     "crates/gemini-live",
     "crates/tavily-client",
     "crates/voice-audio",
@@ -18,6 +19,7 @@ edition = "2024"
 # Workspace crates
 avatar-core = { path = "crates/avatar-core" }
 avatar-wgpu = { path = "crates/avatar-wgpu" }
+desktop-io = { path = "crates/desktop-io" }
 gemini-live = { path = "crates/gemini-live" }
 tavily-client = { path = "crates/tavily-client" }
 voice-audio = { path = "crates/voice-audio" }

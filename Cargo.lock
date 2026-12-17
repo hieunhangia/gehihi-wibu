@@ -783,6 +783,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "desktop-io"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ashpd",
+ "bytes",
+ "futures-util",
+ "image",
+ "pipewire",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "windows-sys 0.59.0",
+ "x11rb",
+ "xcap",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1286,12 +1306,12 @@ name = "gehihi-wibu"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "ashpd",
  "avatar-core",
  "avatar-wgpu",
  "base64",
  "bytes",
  "chrono",
+ "desktop-io",
  "dotenvy",
  "egui",
  "egui-wgpu",
@@ -1299,7 +1319,6 @@ dependencies = [
  "futures-util",
  "gemini-live",
  "image",
- "pipewire",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -1314,9 +1333,6 @@ dependencies = [
  "wgpu",
  "windows-sys 0.59.0",
  "winit",
- "x11rb",
- "xcap",
- "zbus 5.19.0",
  "zip",
 ]
 

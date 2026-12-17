@@ -8,8 +8,9 @@ use crate::avatar::{
     LipSyncSample, VrmaLibrary, format_avatar_load_error_vietnamese,
     format_missing_vrma_idle_error_vietnamese, load_avatar_entry,
 };
-use crate::cursor::{
-    AvatarAnchor, DEFAULT_EYE_VIEWPORT_UV, GlobalCursorSample, cursor_to_gaze_with_eye_uv,
+use desktop_io::cursor::{
+    AvatarAnchor, DEFAULT_EYE_VIEWPORT_UV, GlobalCursorSample, NormalizedGaze,
+    cursor_to_gaze_with_eye_uv,
 };
 use crate::session::ui_state::{ConnectionPhase, DesktopUiState, UiStatusKind};
 use crate::ui::controller::{
@@ -532,7 +533,8 @@ impl AvatarAppState {
             self.display_scale,
             eye_uv,
         );
-        self.avatar_animator.set_gaze_target(gaze);
+        self.avatar_animator
+            .set_gaze_target(normalized_gaze_to_target(gaze));
     }
 
     fn sync_animator_activity(&mut self) {
@@ -554,6 +556,14 @@ impl AvatarAppState {
             status.kind,
             UiStatusKind::Thinking | UiStatusKind::ToolRunning
         ));
+    }
+}
+
+fn normalized_gaze_to_target(gaze: NormalizedGaze) -> GazeTarget {
+    GazeTarget {
+        x: gaze.x,
+        y: gaze.y,
+        active: gaze.active,
     }
 }
 
@@ -586,7 +596,7 @@ mod tests {
     use super::*;
     use voice_audio::voice_fx::VoiceFxConfig;
     use crate::avatar::AvatarConfig;
-    use crate::cursor::{CursorCoordinateSpace, GlobalCursorSample, WindowScreenRect};
+    use desktop_io::cursor::{CursorCoordinateSpace, GlobalCursorSample, WindowScreenRect};
     use crate::session::state::ServerActivity;
     use crate::tools::ToolRegistry;
 
@@ -1624,5 +1634,32 @@ mod tests {
                 assert!(col.iter().all(|f| f.is_finite()));
             }
         }
+    }
+
+    #[test]
+    fn normalized_gaze_maps_fields_to_avatar_gaze_target() {
+        let inactive = NormalizedGaze::default();
+        assert_eq!(
+            normalized_gaze_to_target(inactive),
+            GazeTarget {
+                x: 0.0,
+                y: 0.0,
+                active: false,
+            }
+        );
+
+        let active = NormalizedGaze {
+            x: -0.42,
+            y: 0.73,
+            active: true,
+        };
+        assert_eq!(
+            normalized_gaze_to_target(active),
+            GazeTarget {
+                x: -0.42,
+                y: 0.73,
+                active: true,
+            }
+        );
     }
 }

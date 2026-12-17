@@ -1,0 +1,66 @@
+[package]
+name = "desktop-io"
+version.workspace = true
+edition.workspace = true
+
+[features]
+default = ["cursor", "screen", "typing"]
+cursor = [
+    "dep:serde_json",
+    "dep:windows-sys",
+    "dep:x11rb",
+    "tokio/sync",
+]
+screen = [
+    "cursor",
+    "dep:anyhow",
+    "dep:ashpd",
+    "dep:bytes",
+    "dep:image",
+    "dep:pipewire",
+    "dep:x11rb",
+    "dep:xcap",
+    "tokio/macros",
+    "tokio/rt",
+    "tokio/sync",
+    "tokio/time",
+]
+typing = [
+    "dep:anyhow",
+    "dep:futures-util",
+    "dep:serde",
+    "dep:windows-sys",
+    "dep:zbus",
+    "tokio/macros",
+    "tokio/rt",
+    "tokio/sync",
+    "tokio/time",
+]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+image = { workspace = true, features = ["jpeg", "png"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { workspace = true, optional = true }
+pipewire = { workspace = true, optional = true }
+x11rb = { workspace = true, optional = true }
+zbus = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+xcap = { workspace = true, optional = true }

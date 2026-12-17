@@ -17,7 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Str, Value};
 use zbus::{Connection, Proxy};
 
-use crate::screen::token_store::{load_restore_token, save_restore_token};
+use crate::token_store::{load_restore_token, save_restore_token};
 use crate::typing::{
     ClipboardPasteTyper, ClipboardPort, DEFAULT_PASTE_RESTORE_DELAY, PasteKeyPort, TextTyper,
     TypeTextResult, validate_printable_text,

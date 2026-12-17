@@ -1,4 +1,4 @@
-use crate::screen::{DisplayServer, detect_display_server};
+use desktop_io::screen::{DisplayServer, detect_display_server};
 use crate::ui::controller::RuntimeConfig;
 use crate::ui::winit_window::run_winit_window;
 
