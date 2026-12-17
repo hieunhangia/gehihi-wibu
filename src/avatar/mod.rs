@@ -1,42 +1,12 @@
 use std::sync::Arc;
 
 pub mod catalog;
-pub mod humanoid;
-pub mod lipsync;
-pub mod pose_engine;
-pub mod spring;
-pub mod state;
-pub mod vrm;
-pub mod vrma;
 
-pub use catalog::{
-    AvatarCatalog, AvatarConfig, AvatarEntry, DEFAULT_AVATAR_DIR, default_avatar_dir,
-    format_avatar_load_error_vietnamese, format_missing_vrma_idle_error_vietnamese,
-    load_avatar_entry,
-};
-pub use lipsync::{LipSyncAnalyzer, LipSyncSample, VowelWeights};
-pub use pose_engine::VrmPoseEngine;
-pub use spring::{
-    SpringBoneRuntime, SpringBoneSystem, SpringChain, SpringCollider, SpringColliderGroup,
-    SpringColliderShape, SpringJoint,
-};
-pub use state::{
-    AvatarAnimator, AvatarEmotion, AvatarGesture, AvatarPose, AvatarStateCommand, EmotionWeights,
-    GazeTarget,
-};
-pub use vrm::{
-    AlphaMode, BoneMask, ExpressionKey, HumanoidBone, MorphBinding, NormalizedPose, RigCalibration,
-    SparseMorphDelta, SparseMorphTarget, VrmCameraFraming, VrmDrawChunk, VrmFrameSnapshot,
-    VrmGpuVertex, VrmMaterial, VrmModel, VrmNode, VrmPrimitive, VrmRigState, VrmSkin, VrmTexture,
-    VrmVersion,
-};
-pub use vrma::{
-    DEFAULT_ANIMATIONS_SUBDIR, REQUIRED_IDLE_CLIP, RESERVED_LOOP_CLIPS, VrmaClip,
-    VrmaInterpolation, VrmaLibrary, normalize_clip_key,
-};
+pub use avatar_core::*;
+pub use catalog::*;
 
 #[derive(Debug)]
 pub struct AvatarBackend {
-    pub model: Arc<VrmModel>,
-    pub rig: Box<VrmRigState>,
+    pub model: Arc<AvatarModel>,
+    pub rig: Box<AvatarRig>,
 }

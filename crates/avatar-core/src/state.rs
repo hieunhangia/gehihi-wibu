@@ -2,7 +2,7 @@ use std::f32::consts::PI;
 
 use serde::{Deserialize, Serialize};
 
-use crate::avatar::lipsync::{LipSyncSample, VowelWeights};
+use crate::lipsync::{LipSyncSample, VowelWeights};
 
 pub const DEFAULT_EMOTION_INTENSITY: f32 = 0.6;
 pub const DEFAULT_EMOTION_DURATION_SEC: f32 = 5.0;

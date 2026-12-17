@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
-use crate::avatar::vrm::VrmModel;
+use avatar_core::{AvatarLoaderRegistry, AvatarModel};
 
 pub const DEFAULT_AVATAR_DIR: &str = "avatars";
 
@@ -278,9 +278,11 @@ fn entry_sort_path(entry: &AvatarEntry) -> String {
     entry.path.to_string_lossy().to_ascii_lowercase()
 }
 
-/// Loads the 3D VRM avatar model for a catalog entry.
-pub fn load_avatar_entry(entry: &AvatarEntry) -> Result<Arc<VrmModel>> {
-    VrmModel::load_from_path(&entry.path).map(Arc::new)
+/// Loads the 3D avatar model for a catalog entry.
+pub fn load_avatar_entry(entry: &AvatarEntry) -> Result<Arc<AvatarModel>> {
+    AvatarLoaderRegistry::with_default_loaders()
+        .load_from_path(&entry.path)
+        .map(Arc::new)
 }
 
 /// Formats avatar loading errors into concise, user-friendly Vietnamese messages.

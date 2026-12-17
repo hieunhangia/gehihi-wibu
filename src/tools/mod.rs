@@ -11,7 +11,7 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-use crate::avatar::state::AvatarStateCommand;
+use crate::avatar::AvatarStateCommand;
 use crate::config::AppConfig;
 use crate::gemini::protocol::{
     FunctionBehavior, FunctionCall, FunctionDeclaration, FunctionResponseScheduling, ThinkingLevel,

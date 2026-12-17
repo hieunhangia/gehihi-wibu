@@ -1,11 +1,11 @@
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::avatar::state::{
+use crate::avatar::{
     AvatarEmotion, AvatarGesture, AvatarStateCommand, DEFAULT_EMOTION_DURATION_SEC,
     DEFAULT_EMOTION_INTENSITY, MAX_EMOTION_DURATION_SEC, MIN_EMOTION_DURATION_SEC,
+    normalize_clip_key,
 };
-use crate::avatar::vrma::normalize_clip_key;
 use crate::gemini::protocol::{
     FunctionBehavior, FunctionDeclaration, FunctionResponseScheduling,
 };

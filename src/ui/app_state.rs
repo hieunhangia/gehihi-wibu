@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::avatar::{
-    AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarPose, GazeTarget, LipSyncSample, VrmModel,
-    VrmRigState, VrmaLibrary, format_avatar_load_error_vietnamese,
+    AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarModel, AvatarPose, AvatarRig, GazeTarget,
+    LipSyncSample, VrmaLibrary, format_avatar_load_error_vietnamese,
     format_missing_vrma_idle_error_vietnamese, load_avatar_entry,
 };
 use crate::cursor::{
@@ -87,7 +87,7 @@ impl AvatarAppState {
                                     });
                                 }
                             } else {
-                                avatar_backend = Some(build_vrm_avatar_backend(
+                                avatar_backend = Some(build_avatar_backend(
                                     model,
                                     &avatar_pose,
                                     &vrma_library,
@@ -215,8 +215,8 @@ impl AvatarAppState {
         self.window_scale
     }
 
-    pub fn set_avatar_vrm_model(&mut self, model: Arc<VrmModel>) {
-        let mut rig = VrmRigState::new(&model);
+    pub fn set_avatar_model(&mut self, model: Arc<AvatarModel>) {
+        let mut rig = AvatarRig::new(&model);
         rig.set_vrma_library(Arc::clone(&self.vrma_library));
         let (w, h) = self.window_size_logical();
         let aspect = if h > 0.0 {
@@ -557,12 +557,12 @@ impl AvatarAppState {
     }
 }
 
-fn build_vrm_avatar_backend(
-    model: Arc<VrmModel>,
+fn build_avatar_backend(
+    model: Arc<AvatarModel>,
     pose: &AvatarPose,
     vrma_library: &Arc<VrmaLibrary>,
 ) -> AvatarBackend {
-    let mut rig = VrmRigState::new(&model);
+    let mut rig = AvatarRig::new(&model);
     rig.set_vrma_library(Arc::clone(vrma_library));
     let _ = rig.evaluate(
         &model,
@@ -629,7 +629,7 @@ mod tests {
         }
     }
 
-    fn build_full_body_vrm_model() -> Arc<VrmModel> {
+    fn build_full_body_vrm_model() -> Arc<AvatarModel> {
         let mut bin = Vec::<u8>::new();
         let positions: [[f32; 3]; 3] = [[-0.25, 0.0, -0.1], [0.25, 0.0, 0.1], [0.0, 1.7, 0.0]];
         for p in positions {
@@ -702,7 +702,7 @@ mod tests {
         glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
         glb.extend_from_slice(&bin);
 
-        Arc::new(VrmModel::load_from_bytes(&glb).expect("full-body VRM 0.0 should load"))
+        Arc::new(crate::avatar::load_vrm_from_bytes(&glb).expect("full-body VRM 0.0 should load"))
     }
 
     fn activate_test_app(app: &mut AvatarAppState) {
@@ -838,7 +838,7 @@ mod tests {
         let tmp = TempDirGuard::new("vrm_local_cursor");
         let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
         let model = build_full_body_vrm_model();
-        app.set_avatar_vrm_model(Arc::clone(&model));
+        app.set_avatar_model(Arc::clone(&model));
         activate_test_app(&mut app);
 
         // Cycle 1x -> 1.3x -> 1.6x -> 2x (520x640)
@@ -893,7 +893,7 @@ mod tests {
         let tmp = TempDirGuard::new("vrm_phys_scale");
         let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
         let model = build_full_body_vrm_model();
-        app.set_avatar_vrm_model(Arc::clone(&model));
+        app.set_avatar_model(Arc::clone(&model));
         app.set_display_scale(1.5);
         app.set_avatar_anchor(AvatarAnchor::BottomRight);
         activate_test_app(&mut app);
@@ -950,7 +950,7 @@ mod tests {
         let tmp = TempDirGuard::new("vrm_window_rect");
         let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
         let model = build_full_body_vrm_model();
-        app.set_avatar_vrm_model(Arc::clone(&model));
+        app.set_avatar_model(Arc::clone(&model));
         activate_test_app(&mut app);
 
         let (w, h) = app.window_size_logical();

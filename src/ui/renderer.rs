@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::avatar::vrm::{AlphaMode, VrmFrameSnapshot, VrmGpuSkinAttr, VrmGpuVertex, VrmModel};
+use avatar_core::{AlphaMode, AvatarModel, FrameSnapshot, GpuSkinAttr, GpuVertex};
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
@@ -267,8 +267,8 @@ pub fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::Te
 
 /// Avatar state passed to [`NativeRenderer::render_frame`] for the current frame.
 pub struct AvatarRenderInput<'a> {
-    pub model: &'a VrmModel,
-    pub snapshot: &'a VrmFrameSnapshot,
+    pub model: &'a AvatarModel,
+    pub snapshot: &'a FrameSnapshot,
 }
 
 #[repr(C)]
@@ -478,7 +478,7 @@ impl NativeVrmPipeline {
         });
 
         let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<VrmGpuVertex>() as u64,
+            array_stride: std::mem::size_of::<GpuVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -500,7 +500,7 @@ impl NativeVrmPipeline {
         };
 
         let skin_attr_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<VrmGpuSkinAttr>() as u64,
+            array_stride: std::mem::size_of::<GpuSkinAttr>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &[
                 wgpu::VertexAttribute {
@@ -738,8 +738,8 @@ impl NativeVrmPipeline {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        model: &VrmModel,
-        snapshot: &VrmFrameSnapshot,
+        model: &AvatarModel,
+        snapshot: &FrameSnapshot,
         size_px: [u32; 2],
         pixels_per_point: f32,
     ) {
@@ -833,7 +833,7 @@ impl NativeVrmPipeline {
                         continue;
                     }
                     let byte_offset =
-                        (patch.vertex_offset as u64) * (std::mem::size_of::<VrmGpuVertex>() as u64);
+                        (patch.vertex_offset as u64) * (std::mem::size_of::<GpuVertex>() as u64);
                     let patch_bytes = bytemuck::cast_slice(&patch.vertices);
                     if !patch_bytes.is_empty() {
                         queue.write_buffer(vb, byte_offset, patch_bytes);
@@ -845,7 +845,7 @@ impl NativeVrmPipeline {
         }
     }
 
-    fn render_offscreen(&self, encoder: &mut wgpu::CommandEncoder, model: &VrmModel) {
+    fn render_offscreen(&self, encoder: &mut wgpu::CommandEncoder, model: &AvatarModel) {
         let mut offscreen_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("native_vrm_offscreen_pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -939,7 +939,7 @@ impl NativeVrmPipeline {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        model: &VrmModel,
+        model: &AvatarModel,
     ) {
         self._model_textures.clear();
         self.model_materials.clear();

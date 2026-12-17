@@ -10,8 +10,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use glam::{Mat4, Quat, Vec3, Vec4};
 use serde_json::Value;
 
-use crate::avatar::humanoid::{BoneMask, ExpressionKey, HumanoidBone, NormalizedPose};
-use crate::avatar::vrm::{evaluate_world_matrices, extract_buffers, parse_nodes};
+use crate::formats::vrm::{extract_buffers, parse_nodes};
+use crate::humanoid::{BoneMask, ExpressionKey, HumanoidBone, NormalizedPose};
+use crate::model::evaluate_world_matrices;
 
 /// Interpolation mode for VRMA animation tracks (matching glTF 2.0 sampler modes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -810,8 +811,9 @@ impl VrmaLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::avatar::humanoid::RigCalibration;
-    use crate::avatar::vrm::{VrmNode, VrmVersion, root_facing_rotation};
+    use crate::formats::vrm::{VrmVersion, root_facing_rotation};
+    use crate::humanoid::RigCalibration;
+    use crate::model::AvatarNode;
     use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 
     fn pack_glb(json_doc: &Value, bin: &[u8]) -> Vec<u8> {
@@ -868,24 +870,11 @@ mod tests {
     }
 
     fn build_standard_test_vrma_glb(anim_name: Option<&str>) -> Vec<u8> {
-        // Node hierarchy with non-identity rest rotations and an intermediate non-humanoid node:
-        // 0: Root (rotated +30 deg Y) -> [1: Hips]
-        // 1: Hips (trans [0, 1.0, 0], rot +15 deg X) -> [2: Intermediate]
-        // 2: Intermediate (non-humanoid, rot -15 deg X) -> [3: Head]
-        // 3: Head (rot +45 deg Z)
-        // 4: ExprHappy (expression node)
-        // 5: ExprBlink (expression node)
-        // 6: ExprAa (expression node)
         let root_rot = Quat::from_rotation_y(0.5);
         let hips_rot = Quat::from_rotation_x(0.25);
         let inter_rot = Quat::from_rotation_x(-0.25);
         let head_rest_rot = Quat::from_rotation_z(FRAC_PI_4);
 
-        // World rest rot of Head: root_rot * hips_rot * inter_rot * head_rest_rot
-        // We want at t=1.0 to apply a canonical world-space delta of +90 deg around Y to Head:
-        // q_norm_target = Quat::from_rotation_y(FRAC_PI_2)
-        // Since q_norm = parent_rest_world_rot * q_local * node_rest_world_rot_inv,
-        // q_local(1.0) = parent_rest_world_rot.inverse() * q_norm_target * node_rest_world_rot
         let parent_rest_world = root_rot * hips_rot * inter_rot;
         let head_rest_world = parent_rest_world * head_rest_rot;
         let head_anim_local =
@@ -1111,19 +1100,19 @@ mod tests {
         // Apply onto both VRM 0.0 and VRM 1.0 target rigs with non-identity bone rest poses
         for version in [VrmVersion::Vrm0, VrmVersion::Vrm1] {
             let nodes = vec![
-                VrmNode {
+                AvatarNode {
                     parent: None,
                     children: vec![1],
                     translation: Vec3::new(0.0, 0.85, 0.0),
                     rotation: Quat::from_rotation_x(0.2),
-                    scale: Vec3::ONE,
+                    ..Default::default()
                 },
-                VrmNode {
+                AvatarNode {
                     parent: Some(0),
                     children: vec![],
                     translation: Vec3::new(0.0, 0.4, 0.0),
                     rotation: Quat::from_rotation_z(-0.3),
-                    scale: Vec3::ONE,
+                    ..Default::default()
                 },
             ];
             let topo = vec![0, 1];
@@ -1131,7 +1120,7 @@ mod tests {
             humanoid.insert(HumanoidBone::Hips, 0);
             humanoid.insert(HumanoidBone::Head, 1);
 
-            let cal = RigCalibration::build(version, &nodes, &topo, &humanoid);
+            let cal = RigCalibration::build(root_facing_rotation(version), &nodes, &topo, &humanoid);
             let mut local_t = vec![Vec3::ZERO; 2];
             let mut local_r = vec![Quat::IDENTITY; 2];
             let mut world_rest = vec![Mat4::IDENTITY; 2];
@@ -1147,7 +1136,6 @@ mod tests {
                 actual_world_delta.angle_between(expected_norm) < 1e-4,
                 "world delta mismatch for {version:?}: got {actual_world_delta:?}"
             );
-            let _ = root_facing_rotation(version);
         }
     }
 

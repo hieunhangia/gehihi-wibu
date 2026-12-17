@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use glam::{Quat, Vec3};
 
-use crate::avatar::humanoid::{BoneMask, ExpressionKey, HumanoidBone, NormalizedPose, RigCalibration};
-use crate::avatar::state::{AvatarGesture, AvatarPose};
-use crate::avatar::vrma::{REQUIRED_IDLE_CLIP, VrmaClip, VrmaLibrary};
+use crate::formats::vrma::{REQUIRED_IDLE_CLIP, VrmaClip, VrmaLibrary};
+use crate::humanoid::{BoneMask, ExpressionKey, HumanoidBone, NormalizedPose, RigCalibration};
+use crate::state::{AvatarGesture, AvatarPose};
 
 const BASE_LOOP_INERTIAL_HALFLIFE_SEC: f32 = 0.11;
 const ACTION_INERTIAL_HALFLIFE_SEC: f32 = 0.085;
@@ -236,7 +236,7 @@ impl InertialState {
 ///   + optional `GEHIHI_VRM_ARM_CLEARANCE` outward upper-arm offset, with critically-damped inertialization.
 /// - Layer 2: Real-time additive gaze, head/neck follow, jaw, blink, 5-vowel lip-sync, and facial emotions.
 #[derive(Debug, Clone)]
-pub struct VrmPoseEngine {
+pub struct AvatarPoseEngine {
     vrma_library: Arc<VrmaLibrary>,
     base_loop: Option<LoopVrmaSlot>,
     active_action: Option<ActionVrmaSlot>,
@@ -246,13 +246,15 @@ pub struct VrmPoseEngine {
     pending_transition_halflife: Option<f32>,
 }
 
-impl Default for VrmPoseEngine {
+pub type VrmPoseEngine = AvatarPoseEngine;
+
+impl Default for AvatarPoseEngine {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl VrmPoseEngine {
+impl AvatarPoseEngine {
     pub fn new() -> Self {
         let deg = std::env::var("GEHIHI_VRM_ARM_CLEARANCE")
             .ok()
@@ -261,7 +263,7 @@ impl VrmPoseEngine {
         Self::with_arm_clearance_deg(deg)
     }
 
-    /// Creates a `VrmPoseEngine` with a deterministic outward upper-arm clearance angle (clamped `0..=30` deg).
+    /// Creates an `AvatarPoseEngine` with a deterministic outward upper-arm clearance angle (clamped `0..=30` deg).
     pub fn with_arm_clearance_deg(deg: f32) -> Self {
         let clamped_deg = if deg.is_finite() {
             deg.clamp(0.0, MAX_ARM_CLEARANCE_DEG)
@@ -641,21 +643,19 @@ mod tests {
     use glam::Vec3;
 
     use super::*;
-    use crate::avatar::lipsync::VowelWeights;
-    use crate::avatar::vrm::{VrmNode, VrmVersion};
-    use crate::avatar::vrma::{
+    use crate::formats::vrma::{
         QuatTrack, Vec3Track, VrmaBoneTrack, VrmaExpressionTrack, VrmaInterpolation,
     };
+    use crate::lipsync::VowelWeights;
+    use crate::model::AvatarNode;
 
     fn test_calibration() -> RigCalibration {
         let mut nodes = Vec::new();
         for i in 0..HumanoidBone::COUNT {
-            nodes.push(VrmNode {
+            nodes.push(AvatarNode {
                 parent: if i == 0 { None } else { Some(0) },
-                children: Vec::new(),
                 translation: Vec3::new(0.0, 0.85, 0.0),
-                rotation: Quat::IDENTITY,
-                scale: Vec3::ONE,
+                ..Default::default()
             });
         }
         let topo: Vec<usize> = (0..nodes.len()).collect();
@@ -663,7 +663,7 @@ mod tests {
         for (i, &bone) in HumanoidBone::ALL.iter().enumerate() {
             humanoid.insert(bone, i);
         }
-        RigCalibration::build(VrmVersion::Vrm1, &nodes, &topo, &humanoid)
+        RigCalibration::build(Quat::IDENTITY, &nodes, &topo, &humanoid)
     }
 
     fn make_test_vrma_clip(
@@ -696,7 +696,7 @@ mod tests {
     #[test]
     fn idle_vrma_starts_at_full_weight_on_frame_zero_and_loops() {
         let cal = test_calibration();
-        let mut engine = VrmPoseEngine::new();
+        let mut engine = AvatarPoseEngine::new();
         assert!(!engine.has_required_idle_vrma());
 
         let mut lib = VrmaLibrary::new();
@@ -747,7 +747,7 @@ mod tests {
     #[test]
     fn base_loop_crossfades_smoothly_and_falls_back_to_idle() {
         let cal = test_calibration();
-        let mut engine = VrmPoseEngine::new();
+        let mut engine = AvatarPoseEngine::new();
         let mut lib = VrmaLibrary::new();
 
         let q_idle = Quat::from_rotation_z(-1.35);
@@ -829,7 +829,7 @@ mod tests {
     #[test]
     fn explicit_play_vrma_clip_preserves_expressions_lipsync_gaze_and_fades_back() {
         let cal = test_calibration();
-        let mut engine = VrmPoseEngine::new();
+        let mut engine = AvatarPoseEngine::new();
         let mut lib = VrmaLibrary::new();
 
         let q_idle_l = Quat::from_rotation_z(-1.35);
@@ -903,7 +903,7 @@ mod tests {
     #[test]
     fn explicit_play_vrma_clip_is_not_clobbered_by_auto_gesture() {
         let cal = test_calibration();
-        let mut engine = VrmPoseEngine::new();
+        let mut engine = AvatarPoseEngine::new();
         let mut lib = VrmaLibrary::new();
         lib.insert(
             "idle",
@@ -953,8 +953,8 @@ mod tests {
     #[test]
     fn arm_clearance_applies_symmetric_outward_offset_and_clamps_bad_inputs() {
         let cal = test_calibration();
-        let mut base_engine = VrmPoseEngine::with_arm_clearance_deg(0.0);
-        let mut clear_engine = VrmPoseEngine::with_arm_clearance_deg(10.0);
+        let mut base_engine = AvatarPoseEngine::with_arm_clearance_deg(0.0);
+        let mut clear_engine = AvatarPoseEngine::with_arm_clearance_deg(10.0);
 
         let mut lib = VrmaLibrary::new();
         lib.insert(
@@ -984,13 +984,13 @@ mod tests {
         assert!(r1.abs_diff_eq(Quat::from_rotation_z(-expected_rad) * r0, 1e-4));
 
         // Bad inputs clamp cleanly to [0, 30] deg
-        let nan_engine = VrmPoseEngine::with_arm_clearance_deg(f32::NAN);
+        let nan_engine = AvatarPoseEngine::with_arm_clearance_deg(f32::NAN);
         assert_eq!(nan_engine.arm_clearance_rad, 0.0);
 
-        let neg_engine = VrmPoseEngine::with_arm_clearance_deg(-5.0);
+        let neg_engine = AvatarPoseEngine::with_arm_clearance_deg(-5.0);
         assert_eq!(neg_engine.arm_clearance_rad, 0.0);
 
-        let high_engine = VrmPoseEngine::with_arm_clearance_deg(90.0);
+        let high_engine = AvatarPoseEngine::with_arm_clearance_deg(90.0);
         assert!((high_engine.arm_clearance_rad - 30.0_f32.to_radians()).abs() < 1e-6);
         assert!(high_engine.arm_clearance_rad < PI);
     }
@@ -998,7 +998,7 @@ mod tests {
     #[test]
     fn zero_morph_churn_on_idle_frames_without_vrma_expression_tracks() {
         let cal = test_calibration();
-        let mut engine = VrmPoseEngine::new();
+        let mut engine = AvatarPoseEngine::new();
         let mut lib = VrmaLibrary::new();
         lib.insert(
             "idle",
@@ -1023,7 +1023,7 @@ mod tests {
     #[test]
     fn non_seamless_idle_vrma_starts_at_full_weight_and_loops_without_snap() {
         let cal = test_calibration();
-        let mut engine = VrmPoseEngine::new();
+        let mut engine = AvatarPoseEngine::new();
         let mut lib = VrmaLibrary::new();
 
         let q0 = Quat::from_rotation_z(-1.4);
@@ -1058,7 +1058,7 @@ mod tests {
     #[test]
     fn rapid_multi_interrupt_stress_test_is_c1_continuous_without_snap_or_tpose_dip() {
         let cal = test_calibration();
-        let mut engine = VrmPoseEngine::new();
+        let mut engine = AvatarPoseEngine::new();
         let mut lib = VrmaLibrary::new();
 
         let q_idle_l = Quat::from_rotation_z(-1.35);
@@ -1123,7 +1123,7 @@ mod tests {
         let mut prev = engine.evaluate(&pose, &cal, dt);
         let mut max_delta_all_bones = 0.0f32;
 
-        let mut step_and_check = |eng: &mut VrmPoseEngine, frames: usize, check_no_tpose: bool| {
+        let mut step_and_check = |eng: &mut AvatarPoseEngine, frames: usize, check_no_tpose: bool| {
             for _ in 0..frames {
                 let cur = eng.evaluate(&pose, &cal, dt);
                 for bone in HumanoidBone::ALL {
@@ -1173,7 +1173,7 @@ mod tests {
     #[test]
     fn mismatched_bone_mask_glides_finger_smoothly_back_to_rest() {
         let cal = test_calibration();
-        let mut engine = VrmPoseEngine::new();
+        let mut engine = AvatarPoseEngine::new();
         let mut lib = VrmaLibrary::new();
 
         lib.insert(
@@ -1238,7 +1238,7 @@ mod tests {
     #[test]
     fn explicit_stop_vrma_clip_glides_smoothly_back_to_idle_and_handles_bad_dt() {
         let cal = test_calibration();
-        let mut engine = VrmPoseEngine::new();
+        let mut engine = AvatarPoseEngine::new();
         let mut lib = VrmaLibrary::new();
 
         let q_idle = Quat::from_rotation_z(-1.3);
@@ -1332,7 +1332,7 @@ mod tests {
         cal_no_neck.bone_nodes[HumanoidBone::Neck.index()] = None;
         cal_no_neck.bone_nodes[HumanoidBone::UpperChest.index()] = None;
 
-        let mut engine = VrmPoseEngine::new();
+        let mut engine = AvatarPoseEngine::new();
         let mut lib = VrmaLibrary::new();
         lib.insert(
             "idle",

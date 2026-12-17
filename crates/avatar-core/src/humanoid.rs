@@ -3,7 +3,7 @@ use std::f32::consts::PI;
 
 use glam::{Mat4, Quat, Vec3};
 
-use crate::avatar::vrm::{VrmNode, VrmVersion, evaluate_world_matrices, root_facing_rotation};
+use crate::model::{AvatarNode, evaluate_world_matrices};
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -694,12 +694,12 @@ pub struct RigCalibration {
 
 impl RigCalibration {
     pub fn build(
-        version: VrmVersion,
-        nodes: &[VrmNode],
+        root_facing_rot: Quat,
+        nodes: &[AvatarNode],
         topo_order: &[usize],
         humanoid: &HashMap<HumanoidBone, usize>,
     ) -> Self {
-        let root_facing_rot = root_facing_rotation(version);
+        let root_facing_rot = sanitize_quat(root_facing_rot);
         let root_mat = Mat4::from_quat(root_facing_rot);
 
         let mut bone_nodes = [None; HumanoidBone::COUNT];
@@ -829,7 +829,7 @@ impl RigCalibration {
 
     pub fn apply_normalized_pose(
         &self,
-        nodes: &[VrmNode],
+        nodes: &[AvatarNode],
         topo_order: &[usize],
         pose: &NormalizedPose,
         out_local_trans: &mut [Vec3],
@@ -910,7 +910,7 @@ pub(crate) fn safe_rotation_arc(from: Vec3, to: Vec3, fallback_axis: Vec3) -> Qu
     Quat::from_rotation_arc(a, b).normalize()
 }
 
-fn parent_world_rotation(nodes: &[VrmNode], root_rot: Quat, world: &[Mat4], idx: usize) -> Quat {
+fn parent_world_rotation(nodes: &[AvatarNode], root_rot: Quat, world: &[Mat4], idx: usize) -> Quat {
     match nodes[idx].parent {
         Some(p) => {
             let (_, r, _) = world[p].to_scale_rotation_translation();
@@ -925,7 +925,7 @@ fn parent_world_rotation(nodes: &[VrmNode], root_rot: Quat, world: &[Mat4], idx:
 }
 
 fn update_subtree_world_matrices_once(
-    nodes: &[VrmNode],
+    nodes: &[AvatarNode],
     root_mat: Mat4,
     local_trans: &[Vec3],
     local_rots: &[Quat],
