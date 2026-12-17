@@ -1,4 +1,7 @@
-use avatar_core::{AlphaMode, AvatarModel, FrameSnapshot, GpuSkinAttr, GpuVertex};
+use avatar_core::{
+    AlphaMode, AvatarMaterial, AvatarModel, CameraMatrices, FrameSnapshot, GpuSkinAttr, GpuVertex,
+    SphereMapMode,
+};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
@@ -39,6 +42,7 @@ impl AvatarPipelineConfig {
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct FrameUniforms {
     view_proj: [[f32; 4]; 4],
+    view: [[f32; 4]; 4],
     camera_pos: [f32; 4],
 }
 
@@ -47,7 +51,80 @@ struct FrameUniforms {
 struct MaterialUniforms {
     base_color: [f32; 4],
     shade_color: [f32; 4],
-    params: [f32; 4],
+    params: [f32; 4],        // x = alpha_mode (0=opaque, 1=mask, 2=blend), y = alpha_cutoff, z = unlit, w = outline_width
+    outline_color: [f32; 4], // rgba (linear/srgb color as authored; clamped 0..=1)
+    mmd_params: [f32; 4],    // x = has_toon_tex (0/1), y = sphere_mode (0=none, 1=multiply, 2=additive), z = 0, w = 0
+}
+
+fn clamp01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn build_frame_uniforms(cam: CameraMatrices) -> FrameUniforms {
+    let view = glam::Mat4::look_at_rh(cam.eye, cam.target, glam::Vec3::Y);
+    FrameUniforms {
+        view_proj: cam.view_proj.to_cols_array_2d(),
+        view: view.to_cols_array_2d(),
+        camera_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0],
+    }
+}
+
+fn build_material_uniforms(mat: &AvatarMaterial, texture_count: usize) -> MaterialUniforms {
+    let alpha_mode_val = match mat.alpha_mode {
+        AlphaMode::Opaque => 0.0,
+        AlphaMode::Mask => 1.0,
+        AlphaMode::Blend => 2.0,
+    };
+    let has_toon = if mat.toon_texture_index.is_some_and(|i| i < texture_count) {
+        1.0
+    } else {
+        0.0
+    };
+    let sphere_mode_val = if mat.sphere_texture_index.is_some_and(|i| i < texture_count) {
+        match mat.sphere_mode {
+            SphereMapMode::Multiply => 1.0,
+            SphereMapMode::Additive => 2.0,
+            SphereMapMode::None => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let (outline_color, outline_width) = match mat.outline {
+        Some(out)
+            if out.width.is_finite()
+                && out.width > 0.0
+                && out.color.iter().all(|c| c.is_finite())
+                && out.color[3] > 0.01 =>
+        {
+            (
+                [
+                    clamp01(out.color[0]),
+                    clamp01(out.color[1]),
+                    clamp01(out.color[2]),
+                    clamp01(out.color[3]),
+                ],
+                out.width.clamp(0.0, 0.05),
+            )
+        }
+        _ => ([0.0, 0.0, 0.0, 0.0], 0.0),
+    };
+
+    MaterialUniforms {
+        base_color: mat.base_color_factor,
+        shade_color: mat.shade_color_factor,
+        params: [
+            alpha_mode_val,
+            mat.alpha_cutoff,
+            if mat.unlit { 1.0 } else { 0.0 },
+            outline_width,
+        ],
+        outline_color,
+        mmd_params: [has_toon, sphere_mode_val, 0.0, 0.0],
+    }
 }
 
 #[repr(C)]
@@ -92,6 +169,7 @@ struct MaterialGpu {
     _uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     double_sided: bool,
+    has_outline: bool,
 }
 
 /// Reusable 3D avatar `wgpu` rendering pipeline (offscreen MSAA/SSAA pass + surface blit).
@@ -99,6 +177,7 @@ pub struct AvatarRenderPipeline {
     opaque_cull_back: wgpu::RenderPipeline,
     opaque_double_sided: wgpu::RenderPipeline,
     blend_double_sided: wgpu::RenderPipeline,
+    outline_cull_front: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
 
     frame_bgl: wgpu::BindGroupLayout,
@@ -111,6 +190,7 @@ pub struct AvatarRenderPipeline {
     blit_bgl: wgpu::BindGroupLayout,
     blit_uniform_buffer: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    clamp_sampler: wgpu::Sampler,
     blit_sampler: wgpu::Sampler,
     fallback_white_view: wgpu::TextureView,
 
@@ -123,6 +203,7 @@ pub struct AvatarRenderPipeline {
     cached_model_id: Option<u64>,
     _model_textures: Vec<wgpu::Texture>,
     model_materials: Vec<MaterialGpu>,
+    model_has_outlines: bool,
 
     vertex_buffer: Option<wgpu::Buffer>,
     skin_attr_buffer: Option<wgpu::Buffer>,
@@ -182,7 +263,7 @@ impl AvatarRenderPipeline {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -202,6 +283,32 @@ impl AvatarRenderPipeline {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
@@ -288,6 +395,8 @@ impl AvatarRenderPipeline {
         let vertex_layouts = [vertex_layout, skin_attr_layout];
 
         let make_3d_pipeline = |label: &str,
+                                vs_entry: &str,
+                                fs_entry: &str,
                                 cull_mode: Option<wgpu::Face>,
                                 depth_write_enabled: bool,
                                 blend: wgpu::BlendState| {
@@ -296,13 +405,13 @@ impl AvatarRenderPipeline {
                 layout: Some(&mtoon_layout),
                 vertex: wgpu::VertexState {
                     module: &mtoon_shader,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(vs_entry),
                     buffers: &vertex_layouts,
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: &mtoon_shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(fs_entry),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: OFFSCREEN_FORMAT,
                         blend: Some(blend),
@@ -335,20 +444,34 @@ impl AvatarRenderPipeline {
 
         let opaque_cull_back = make_3d_pipeline(
             "avatar_wgpu_opaque_cull_back",
+            "vs_main",
+            "fs_main",
             Some(wgpu::Face::Back),
             true,
             wgpu::BlendState::REPLACE,
         );
         let opaque_double_sided = make_3d_pipeline(
             "avatar_wgpu_opaque_double_sided",
+            "vs_main",
+            "fs_main",
             None,
             true,
             wgpu::BlendState::REPLACE,
         );
         let blend_double_sided = make_3d_pipeline(
             "avatar_wgpu_blend_double_sided",
+            "vs_main",
+            "fs_main",
             None,
             false,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
+        let outline_cull_front = make_3d_pipeline(
+            "avatar_wgpu_outline_cull_front",
+            "vs_outline",
+            "fs_outline",
+            Some(wgpu::Face::Front),
+            true,
             wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
         );
 
@@ -392,6 +515,7 @@ impl AvatarRenderPipeline {
             label: Some("avatar_wgpu_frame_uniforms"),
             contents: bytemuck::bytes_of(&FrameUniforms {
                 view_proj: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                view: glam::Mat4::IDENTITY.to_cols_array_2d(),
                 camera_pos: [0.0, 0.0, 1.0, 1.0],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -439,6 +563,17 @@ impl AvatarRenderPipeline {
             ..Default::default()
         });
 
+        let clamp_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("avatar_wgpu_clamp_sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            anisotropy_clamp: 1,
+            ..Default::default()
+        });
+
         let blit_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("avatar_wgpu_blit_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -471,6 +606,7 @@ impl AvatarRenderPipeline {
             opaque_cull_back,
             opaque_double_sided,
             blend_double_sided,
+            outline_cull_front,
             blit_pipeline,
             frame_bgl,
             frame_uniform_buffer,
@@ -481,6 +617,7 @@ impl AvatarRenderPipeline {
             blit_bgl,
             blit_uniform_buffer,
             sampler,
+            clamp_sampler,
             blit_sampler,
             fallback_white_view,
             offscreen_size: (1, 1),
@@ -491,6 +628,7 @@ impl AvatarRenderPipeline {
             cached_model_id: None,
             _model_textures: Vec::new(),
             model_materials: Vec::new(),
+            model_has_outlines: false,
             vertex_buffer: None,
             skin_attr_buffer: None,
             index_buffer: None,
@@ -573,10 +711,7 @@ impl AvatarRenderPipeline {
             queue.write_buffer(
                 &self.frame_uniform_buffer,
                 0,
-                bytemuck::bytes_of(&FrameUniforms {
-                    view_proj: cam.view_proj.to_cols_array_2d(),
-                    camera_pos: [cam.eye.x, cam.eye.y, cam.eye.z, 1.0],
-                }),
+                bytemuck::bytes_of(&build_frame_uniforms(cam)),
             );
             self.last_camera_key = Some(camera_key);
         }
@@ -689,6 +824,29 @@ impl AvatarRenderPipeline {
                 }
             }
 
+            if self.model_has_outlines {
+                offscreen_pass.set_pipeline(&self.outline_cull_front);
+                let mut active_outline_mat_idx: Option<usize> = None;
+                for chunk in &model.gpu_mesh.opaque_chunks {
+                    if chunk.index_count == 0 {
+                        continue;
+                    }
+                    if let Some(mat_gpu) = self.model_materials.get(chunk.material_index)
+                        && mat_gpu.has_outline
+                    {
+                        if active_outline_mat_idx != Some(chunk.material_index) {
+                            offscreen_pass.set_bind_group(1, &mat_gpu.bind_group, &[]);
+                            active_outline_mat_idx = Some(chunk.material_index);
+                        }
+                        offscreen_pass.draw_indexed(
+                            chunk.index_offset..(chunk.index_offset + chunk.index_count),
+                            chunk.vertex_offset as i32,
+                            0..1,
+                        );
+                    }
+                }
+            }
+
             offscreen_pass.set_pipeline(&self.blend_double_sided);
             let mut active_blend_mat_idx: Option<usize> = None;
             for chunk in &model.gpu_mesh.blend_chunks {
@@ -725,6 +883,7 @@ impl AvatarRenderPipeline {
     ) {
         self._model_textures.clear();
         self.model_materials.clear();
+        self.model_has_outlines = false;
 
         let mut tex_views = Vec::with_capacity(model.textures.len());
         for tex in &model.textures {
@@ -733,29 +892,26 @@ impl AvatarRenderPipeline {
             self._model_textures.push(gpu_tex);
         }
 
+        let tex_count = tex_views.len();
         for mat in &model.materials {
-            let alpha_mode_val = match mat.alpha_mode {
-                AlphaMode::Opaque => 0.0,
-                AlphaMode::Mask => 1.0,
-                AlphaMode::Blend => 2.0,
-            };
+            let uniforms = build_material_uniforms(mat, tex_count);
+            let has_outline = uniforms.params[3] > 0.0 && uniforms.outline_color[3] > 0.01;
             let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("avatar_wgpu_material_uniform"),
-                contents: bytemuck::bytes_of(&MaterialUniforms {
-                    base_color: mat.base_color_factor,
-                    shade_color: mat.shade_color_factor,
-                    params: [
-                        alpha_mode_val,
-                        mat.alpha_cutoff,
-                        if mat.unlit { 1.0 } else { 0.0 },
-                        0.0,
-                    ],
-                }),
+                contents: bytemuck::bytes_of(&uniforms),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
 
-            let view = mat
+            let base_view = mat
                 .texture_index
+                .and_then(|idx| tex_views.get(idx))
+                .unwrap_or(&self.fallback_white_view);
+            let toon_view = mat
+                .toon_texture_index
+                .and_then(|idx| tex_views.get(idx))
+                .unwrap_or(&self.fallback_white_view);
+            let sphere_view = mat
+                .sphere_texture_index
                 .and_then(|idx| tex_views.get(idx))
                 .unwrap_or(&self.fallback_white_view);
 
@@ -769,11 +925,23 @@ impl AvatarRenderPipeline {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(view),
+                        resource: wgpu::BindingResource::TextureView(base_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(toon_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(sphere_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::Sampler(&self.clamp_sampler),
                     },
                 ],
             });
@@ -782,8 +950,10 @@ impl AvatarRenderPipeline {
                 _uniform_buffer: uniform_buffer,
                 bind_group,
                 double_sided: mat.double_sided,
+                has_outline,
             });
         }
+        self.model_has_outlines = self.model_materials.iter().any(|m| m.has_outline);
 
         self.vertex_buffer = if !model.gpu_mesh.base_vertices.is_empty() {
             Some(
@@ -996,8 +1166,8 @@ mod tests {
 
     #[test]
     fn uniform_and_vertex_struct_sizes_match_wgsl_layout() {
-        assert_eq!(std::mem::size_of::<FrameUniforms>(), 80);
-        assert_eq!(std::mem::size_of::<MaterialUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<FrameUniforms>(), 144);
+        assert_eq!(std::mem::size_of::<MaterialUniforms>(), 80);
         assert_eq!(std::mem::size_of::<BlitUniforms>(), 16);
         assert_eq!(std::mem::size_of::<GpuVertex>(), 32);
         assert_eq!(std::mem::size_of::<GpuSkinAttr>(), 32);
@@ -1005,5 +1175,144 @@ mod tests {
         assert_eq!(std::mem::size_of::<FrameUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<MaterialUniforms>() % 16, 0);
         assert_eq!(std::mem::size_of::<BlitUniforms>() % 16, 0);
+        assert_eq!(std::mem::size_of::<GpuVertex>() % 16, 0);
+        assert_eq!(std::mem::size_of::<GpuSkinAttr>() % 16, 0);
+    }
+
+    #[test]
+    fn build_material_uniforms_vrm_default_disables_mmd_and_outline() {
+        let mat = AvatarMaterial::default();
+        let u = build_material_uniforms(&mat, 4);
+        assert_eq!(u.base_color, mat.base_color_factor);
+        assert_eq!(u.shade_color, mat.shade_color_factor);
+        assert_eq!(u.params, [0.0, 0.5, 0.0, 0.0]);
+        assert_eq!(u.outline_color, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(u.mmd_params, [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn build_material_uniforms_pmx_sets_toon_sphere_and_clamped_outline() {
+        use avatar_core::OutlineSpec;
+
+        let mut mat = AvatarMaterial {
+            alpha_mode: AlphaMode::Mask,
+            alpha_cutoff: 0.4,
+            unlit: true,
+            toon_texture_index: Some(1),
+            sphere_texture_index: Some(2),
+            sphere_mode: SphereMapMode::Multiply,
+            outline: Some(OutlineSpec {
+                color: [-0.2, 0.5, 1.5, 0.8],
+                width: 0.09,
+            }),
+            ..Default::default()
+        };
+        let u_mul = build_material_uniforms(&mat, 3);
+        assert_eq!(u_mul.params, [1.0, 0.4, 1.0, 0.05]);
+        assert_eq!(u_mul.outline_color, [0.0, 0.5, 1.0, 0.8]);
+        assert_eq!(u_mul.mmd_params, [1.0, 1.0, 0.0, 0.0]);
+
+        mat.sphere_mode = SphereMapMode::Additive;
+        mat.outline = Some(OutlineSpec {
+            color: [0.1, 0.2, 0.3, 1.0],
+            width: 0.003,
+        });
+        let u_add = build_material_uniforms(&mat, 3);
+        assert_eq!(u_add.params[3], 0.003);
+        assert_eq!(u_add.outline_color, [0.1, 0.2, 0.3, 1.0]);
+        assert_eq!(u_add.mmd_params, [1.0, 2.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn build_material_uniforms_sanitizes_oob_textures_and_invalid_outline() {
+        use avatar_core::OutlineSpec;
+
+        let base = AvatarMaterial {
+            toon_texture_index: Some(5),
+            sphere_texture_index: Some(5),
+            sphere_mode: SphereMapMode::Additive,
+            outline: Some(OutlineSpec {
+                color: [0.1, 0.2, 0.3, 1.0],
+                width: f32::NAN,
+            }),
+            ..Default::default()
+        };
+        let u1 = build_material_uniforms(&base, 2);
+        assert_eq!(u1.mmd_params, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(u1.params[3], 0.0);
+        assert_eq!(u1.outline_color, [0.0, 0.0, 0.0, 0.0]);
+
+        let neg_width = AvatarMaterial {
+            outline: Some(OutlineSpec {
+                color: [1.0, 0.0, 0.0, 1.0],
+                width: -0.01,
+            }),
+            ..Default::default()
+        };
+        let u2 = build_material_uniforms(&neg_width, 0);
+        assert_eq!(u2.params[3], 0.0);
+        assert_eq!(u2.outline_color, [0.0, 0.0, 0.0, 0.0]);
+
+        let inf_color = AvatarMaterial {
+            outline: Some(OutlineSpec {
+                color: [f32::INFINITY, 0.0, 0.0, 1.0],
+                width: 0.01,
+            }),
+            ..Default::default()
+        };
+        let u3 = build_material_uniforms(&inf_color, 0);
+        assert_eq!(u3.params[3], 0.0);
+        assert_eq!(u3.outline_color, [0.0, 0.0, 0.0, 0.0]);
+
+        let transparent_outline = AvatarMaterial {
+            outline: Some(OutlineSpec {
+                color: [0.0, 0.0, 0.0, 0.005],
+                width: 0.01,
+            }),
+            ..Default::default()
+        };
+        let u4 = build_material_uniforms(&transparent_outline, 0);
+        assert_eq!(u4.params[3], 0.0);
+        assert_eq!(u4.outline_color, [0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn build_frame_uniforms_produces_finite_rh_view_matrix() {
+        let eye = glam::Vec3::new(0.0, 1.2, 3.0);
+        let target = glam::Vec3::new(0.0, 1.0, 0.0);
+        let proj = glam::Mat4::perspective_rh(32.0_f32.to_radians(), 0.8, 0.05, 50.0);
+        let view = glam::Mat4::look_at_rh(eye, target, glam::Vec3::Y);
+        let cam = CameraMatrices {
+            eye,
+            target,
+            view_proj: proj * view,
+        };
+
+        let u = build_frame_uniforms(cam);
+        assert_eq!(u.camera_pos, [eye.x, eye.y, eye.z, 1.0]);
+        let parsed_view = glam::Mat4::from_cols_array_2d(&u.view);
+        assert!(parsed_view.is_finite());
+        let target_in_view = parsed_view.transform_point3(target);
+        assert!(target_in_view.is_finite());
+        assert!(
+            target_in_view.z < 0.0,
+            "target must sit on -Z in RH view space, got {target_in_view:?}"
+        );
+    }
+
+    #[test]
+    fn embedded_wgsl_shaders_contain_all_expected_entry_points() {
+        for entry in ["fn vs_main", "fn fs_main", "fn vs_outline", "fn fs_outline"] {
+            assert!(
+                MTOON_WGSL.contains(entry),
+                "mtoon.wgsl missing expected entry point `{entry}`"
+            );
+        }
+        for entry in ["fn vs_blit", "fn fs_blit"] {
+            assert!(
+                BLIT_WGSL.contains(entry),
+                "blit.wgsl missing expected entry point `{entry}`"
+            );
+        }
     }
 }
