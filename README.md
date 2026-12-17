@@ -46,7 +46,7 @@ Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết
 - `src/tavily.rs`: HTTP client gọi Tavily Search API.
 - `src/avatar/`: Tích hợp `avatar-core` vào ứng dụng desktop:
   - `mod.rs`: Re-export kiểu dùng chung từ `avatar-core` và `AvatarBackend` (`AvatarModel` + `AvatarRig`).
-  - `catalog.rs`: Đọc `GEHIHI_AVATAR_DIR`, `GEHIHI_AVATAR_MODEL`, tự động tạo thư mục `avatars/`, quét `.vrm` / `.pmx` (cả file rời và thư mục model PMX), chọn model lúc khởi động và định dạng thông báo lỗi tiếng Việt (bao gồm lỗi thiếu `idle.vrma`).
+  - `catalog.rs`: Đọc `GEHIHI_AVATAR_DIR`, `GEHIHI_AVATAR_MODEL`, tự động tạo thư mục `avatars/`, quét `.vrm`, thư mục model PMX và gói `.zip` chứa PMX (bỏ qua `.pmx` rời), chọn model lúc khởi động và định dạng thông báo lỗi tiếng Việt (bao gồm lỗi thiếu `idle.vrma`).
 - `src/cursor/`: Theo dõi vị trí con trỏ chuột toàn màn hình (`mod.rs`, `linux.rs` cho Hyprland/X11/Wayland-PipeWire, `windows.rs` dùng `GetCursorPos`).
 - `src/typing/`: Tự động hóa gõ văn bản an toàn vào hệ điều hành (`mod.rs` kiểm tra ký tự in được, `wayland.rs` và `windows.rs` dán văn bản tại vị trí con trỏ).
 - `src/tools/`: Hệ thống plugin tool (`mod.rs` chứa `Tool` trait + `ToolRegistry`; `web_search.rs`, `avatar_state.rs`, `type_text.rs`).
@@ -126,8 +126,8 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 | `GEHIHI_GPU_MODE` | Không | `auto` | Ưu tiên chọn adapter GPU trên `wgpu`: `auto` (ưu tiên GPU rời hoạt động tốt, fallback iGPU), `discrete` (`high`/`dedicated`), hoặc `integrated` (`low`/`igpu`). |
 | `GEHIHI_VRM_SSAA` | Không | *(thích ứng)* | Ghi đè siêu lấy mẫu offscreen cho VRM 3D (`1` hoặc `2`). Mặc định thích ứng tự động: `2×` SSAA khi cửa sổ nhỏ DPI thấp, `1×` sắc nét khi HiDPI `>= 1.5` hoặc kích thước cạnh `>= 900 px`. |
 | `GEHIHI_VRM_ARM_CLEARANCE` | Không | `0.0` | Góc mở rộng vai ra ngoài cộng thêm theo độ (`0.0` .. `30.0`) lên lớp `.vrma` để hạn chế tay chạm vào váy xòe hoặc tay áo rộng trên một số model VRM. |
-| `GEHIHI_AVATAR_DIR` | Không | `<app_dir>/avatars` | Thư mục chứa các model 3D (`.vrm`, `.pmx` hoặc thư mục con `.pmx`) và thư mục con `animations/` (`.vrma`); tự động tạo nếu chưa có. **Lưu ý:** Thư mục `animations/` bắt buộc phải có `idle.vrma`. |
-| `GEHIHI_AVATAR_MODEL` | Tùy số lượng | *(trống)* | Tên model mặc định (tên file `.vrm`/`.pmx`, tên hiển thị hoặc `<thư_mục>/<tên_pmx>`). Tự chọn nếu chỉ có 1 model; bắt buộc nếu có từ 2 model trở lên. |
+| `GEHIHI_AVATAR_DIR` | Không | `<app_dir>/avatars` | Thư mục chứa các model 3D (`.vrm`, thư mục model PMX hoặc gói `.zip` chứa PMX) và thư mục con `animations/` (`.vrma`); tự động tạo nếu chưa có. **Lưu ý:** Thư mục `animations/` bắt buộc phải có `idle.vrma`. |
+| `GEHIHI_AVATAR_MODEL` | Tùy số lượng | *(trống)* | Tên model mặc định (tên file `.vrm`/`.zip`, tên thư mục PMX như `miku`, hoặc biến thể `pack/variant`; không hỗ trợ `.pmx` rời). Tự chọn nếu chỉ có 1 model; bắt buộc nếu có từ 2 model trở lên. |
 | `GEHIHI_VOICE_FX_PRESET` | Không | `off` | Preset biến đổi giọng anime thời gian thực (`off`, `anime_soft`, `anime_cute`, `anime_bright`, `custom`). |
 | `GEHIHI_VOICE_PITCH_SEMITONES` | Không | `0.0` | Dịch cao độ giọng theo nửa cung (`-12.0` .. `12.0`), không làm thay đổi tốc độ nói. |
 | `GEHIHI_VOICE_FORMANT_BRIGHTNESS` | Không | `0.0` | Tăng/giảm độ sáng và độ trong trẻo của giọng (`-1.0` .. `1.0`). |
@@ -150,14 +150,14 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 
 Ứng dụng hiển thị trợ lý dưới dạng nhân vật 3D nổi trong suốt kích thước cơ sở `260×320` (phóng/thu linh hoạt `0.5x`, `1x`, `1.3x`, `1.6x`, `2x`) từ thư mục `avatars/` nằm cùng cấp với tệp chạy ứng dụng (tự động tạo thư mục này khi khởi động nếu chưa có):
 
-- **Định dạng được hỗ trợ:**
+- **Định dạng được hỗ trợ (3 nguồn model đầy đủ asset):**
   - **3D VRM 0.0 / 1.0 (`.vrm`):** Nạp trực tiếp file `.vrm` xuất từ VRoid Studio / VRoid Hub bằng bộ giải mã glTF/VRM & shader `wgpu` MToon thuần Rust.
-  - **3D MMD PMX 2.0 / 2.1 (`.pmx`):** Nạp file `.pmx` đơn lẻ hoặc theo thư mục model (ví dụ `avatars/miku/miku.pmx` kèm `tex/`), hỗ trợ giải mã texture ngoài **PNG / JPEG / BMP / TGA** qua `AssetResolver` (không phân biệt hoa/thường), **Toon LUT**, **Sphere/Matcap maps (`.sph`/`.spa` nhân/cộng)**, viền **inverted-hull outline**, tự động ánh xạ xương & biểu cảm **JP/EN** (`腰`, `頭`, `あ`, `笑い`, group morphs, append/twist bones), chuyển đổi RigidBody/Joint sang **SpringBone**, và dùng chung thư viện hoạt ảnh **`.vrma`**.
+  - **3D MMD PMX 2.0 / 2.1 từ thư mục (`avatars/miku/`) hoặc gói `.zip` (`avatars/miku.zip`):** Nạp theo thư mục model chứa `.pmx` + texture đi kèm hoặc nạp trực tiếp gói `.zip` trong RAM (không giải nén tạm ra ổ đĩa, tự giải mã tên tệp **UTF-8 & Shift-JIS**, hỗ trợ nhiều biến thể `.pmx` trong cùng gói ZIP như `pack/variant`, **không hỗ trợ file `.pmx` rời** đặt trực tiếp trong `avatars/` vì thiếu texture). Hỗ trợ giải mã texture **PNG / JPEG / BMP / TGA** (không phân biệt hoa/thường), **Toon LUT**, **Sphere/Matcap maps (`.sph`/`.spa` nhân/cộng)**, viền **inverted-hull outline**, tự động ánh xạ xương & biểu cảm **JP/EN** (`腰`, `頭`, `あ`, `笑い`, group morphs, append/twist bones), chuyển đổi RigidBody/Joint sang **SpringBone**, và dùng chung thư viện hoạt ảnh **`.vrma`**.
 
 - **Quy tắc chọn và nạp model khi khởi động:**
   - **Tự động tạo `<app_dir>/avatars`:** Khi mở app, hệ thống tự tạo thư mục `avatars/` cùng cấp tệp thực thi (hoặc thư mục chỉ định bởi `GEHIHI_AVATAR_DIR`) nếu chưa tồn tại.
-  - **Chỉ có 1 model trong thư mục:** App tự động chọn và nạp ngay model đó mà không cần cấu hình thêm (hỗ trợ cả file `.vrm`, file `.pmx` hoặc thư mục chứa `.pmx`).
-  - **Có từ 2 model trở lên (hoặc muốn chỉ định rõ):** Bắt buộc đặt `GEHIHI_AVATAR_MODEL=<tên_model>` trong `.env` (khớp tên thư mục như `miku`, `<thư_mục>/<variant>`, hoặc tên file `.vrm`/`.pmx` có/không có đuôi). Nếu thiếu hoặc nhập sai tên, app sẽ hiển thị thông báo hướng dẫn chi tiết.
+  - **Chỉ có 1 model trong thư mục:** App tự động chọn và nạp ngay model đó mà không cần cấu hình thêm (hỗ trợ file `.vrm`, thư mục model PMX hoặc gói `.zip` chứa 1 model PMX).
+  - **Có từ 2 model trở lên (hoặc muốn chỉ định rõ):** Bắt buộc đặt `GEHIHI_AVATAR_MODEL=<tên_model>` trong `.env` (khớp tên thư mục như `miku`, `<thư_mục>/<variant>`, tên gói `.zip` hoặc `<gói_zip>/<variant>`, hoặc tên file `.vrm` có/không có đuôi). Nếu thiếu hoặc nhập sai tên, app sẽ hiển thị thông báo hướng dẫn chi tiết.
 
 - **Theo dõi ánh mắt toàn màn hình (Global Cursor Eye-Tracking):**
   - Nhân vật tự động liếc mắt và xoay nhẹ đầu theo vị trí con trỏ chuột toàn hệ thống trên **Windows** (`GetCursorPos`), **Linux Hyprland / X11**, và **Wayland** (`PipeWire` `MetaCursor`).
@@ -170,7 +170,8 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
   ```text
   avatars/
   ├── MyAvatar.vrm           # Model VRM 0.0 / 1.0 (tùy chọn)
-  ├── miku/                  # Thư mục model PMX 2.0 / 2.1 (chọn bằng GEHIHI_AVATAR_MODEL=miku)
+  ├── miku.zip               # Gói ZIP model PMX 2.0 / 2.1 (đọc trực tiếp trong RAM; hỗ trợ nhiều biến thể .pmx trong cùng gói)
+  ├── miku/                  # Hoặc thư mục model PMX 2.0 / 2.1 (chọn bằng GEHIHI_AVATAR_MODEL=miku)
   │   ├── miku.pmx
   │   └── tex/               # Texture ngoài (.png, .jpg, .bmp, .tga, .sph, .spa, toon...)
   └── animations/

@@ -35,6 +35,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wgpu = "27"
 winit = "0.30"
 
+[dev-dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14", features = ["screencast"] }
 pipewire = "0.10"

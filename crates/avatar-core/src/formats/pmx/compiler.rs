@@ -1,10 +1,10 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use glam::{Mat4, Quat, Vec3};
 
-use crate::assets::AssetResolver;
+use crate::assets::{AssetResolver, AssetSource};
 use crate::formats::pmx::mapping::{map_pmx_bones_to_humanoid, map_pmx_morphs_to_expressions};
 use crate::formats::pmx::parser::{
     PmxDocument, PmxEnvBlendMode, PmxMorph, PmxMorphKind, PmxSkinWeight, PmxToonRef, parse_pmx,
@@ -77,15 +77,7 @@ pub fn load_pmx_from_path(path: &Path) -> Result<AvatarModel> {
         .with_context(|| format!("failed to read PMX file {}", path.display()))?;
     let doc = parse_pmx(&bytes).context("failed to parse PMX document")?;
     let resolver = AssetResolver::from_model_path(path);
-    compile_pmx_document(&doc, Some(&resolver))
-}
-
-pub fn load_pmx_from_bytes(bytes: &[u8]) -> Result<AvatarModel> {
-    if bytes.is_empty() {
-        bail!("PMX buffer is empty");
-    }
-    let doc = parse_pmx(bytes).context("failed to parse PMX document")?;
-    compile_pmx_document(&doc, None)
+    compile_pmx_document(&doc, Some(&resolver as &dyn AssetSource))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,14 +404,14 @@ fn build_skeleton(doc: &PmxDocument) -> CompiledSkeleton {
 
 fn build_textures_and_materials(
     doc: &PmxDocument,
-    resolver: Option<&AssetResolver>,
+    assets: Option<&dyn AssetSource>,
 ) -> (Vec<AvatarTexture>, Vec<AvatarMaterial>) {
     let mut textures = Vec::new();
     let mut alpha_kinds = Vec::new();
     let mut slot_map: Vec<Option<usize>> = Vec::with_capacity(doc.textures.len());
 
     for rel_path in &doc.textures {
-        let loaded = resolver.and_then(|res| match res.load_rgba_texture(rel_path) {
+        let loaded = assets.and_then(|res| match res.load_rgba_texture(rel_path) {
             Ok(tex) => Some(tex),
             Err(err) => {
                 tracing::warn!(
@@ -715,7 +707,7 @@ fn build_expressions(
 /// Compiles a parsed [`PmxDocument`] into a format-agnostic [`AvatarModel`].
 pub fn compile_pmx_document(
     doc: &PmxDocument,
-    resolver: Option<&AssetResolver>,
+    assets: Option<&dyn AssetSource>,
 ) -> Result<AvatarModel> {
     let name = if !doc.info.name_universal.trim().is_empty() {
         doc.info.name_universal.trim().to_string()
@@ -738,7 +730,7 @@ pub fn compile_pmx_document(
     let humanoid = map_pmx_bones_to_humanoid(&doc.bones);
     let calibration = RigCalibration::build(Quat::IDENTITY, &nodes, &topo_order, &humanoid);
 
-    let (textures, materials) = build_textures_and_materials(doc, resolver);
+    let (textures, materials) = build_textures_and_materials(doc, assets);
     let (mut primitives, global_to_prim_local) = build_primitives(doc);
     let expressions = build_expressions(doc, &mut primitives, &global_to_prim_local);
 
@@ -1560,7 +1552,7 @@ mod tests {
         });
 
         let resolver = AssetResolver::new(&tmp.path);
-        let model = compile_pmx_document(&doc, Some(&resolver)).unwrap();
+        let model = compile_pmx_document(&doc, Some(&resolver as &dyn AssetSource)).unwrap();
         assert!(model.textures.is_empty());
         assert_eq!(model.materials[0].texture_index, None);
         assert_eq!(model.nodes.len(), 1);

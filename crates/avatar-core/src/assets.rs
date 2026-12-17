@@ -6,6 +6,12 @@ use image::ImageFormat;
 
 use crate::model::AvatarTexture;
 
+/// Abstraction for loading relative external texture assets (from a directory,
+/// a `.zip` archive, or custom virtual storage).
+pub trait AssetSource {
+    fn load_rgba_texture(&self, raw_rel_path: &str) -> Result<AvatarTexture>;
+}
+
 /// Resolves relative texture and external asset paths for directory-based 3D models
 /// (such as PMX or external glTF) in a cross-platform, case-insensitive, and
 /// path-traversal-safe manner.
@@ -180,6 +186,12 @@ impl AssetResolver {
         Self::decode_texture_bytes(&bytes, Some(&resolved)).with_context(|| {
             format!("Không thể giải mã tệp texture \"{}\"", resolved.display())
         })
+    }
+}
+
+impl AssetSource for AssetResolver {
+    fn load_rgba_texture(&self, raw_rel_path: &str) -> Result<AvatarTexture> {
+        AssetResolver::load_rgba_texture(self, raw_rel_path)
     }
 }
 

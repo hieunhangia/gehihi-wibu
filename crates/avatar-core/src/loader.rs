@@ -2,7 +2,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
-use crate::formats::pmx::PmxLoader;
+use crate::formats::pmx::{PmxLoader, PmxZipLoader};
 use crate::formats::vrm::VrmLoader;
 use crate::model::AvatarModel;
 
@@ -27,6 +27,7 @@ impl AvatarLoaderRegistry {
         let mut reg = Self::new();
         reg.register(Box::new(VrmLoader));
         reg.register(Box::new(PmxLoader));
+        reg.register(Box::new(PmxZipLoader));
         reg
     }
 
@@ -182,9 +183,13 @@ mod tests {
     }
 
     #[test]
-    fn registry_dispatches_vrm_and_pmx_and_rejects_unsupported_extensions() {
+    fn registry_dispatches_vrm_pmx_and_zip_and_rejects_unsupported_extensions() {
+        use std::io::Write;
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
         let registry = AvatarLoaderRegistry::with_default_loaders();
-        assert_eq!(registry.supported_extensions(), vec!["vrm", "pmx"]);
+        assert_eq!(registry.supported_extensions(), vec!["vrm", "pmx", "zip"]);
 
         let vrm_loader = registry.find_loader(Path::new("character.VRM"));
         assert!(vrm_loader.is_some());
@@ -202,6 +207,15 @@ mod tests {
         assert_eq!(
             registry.format_name_for_path(Path::new("character.PMX")),
             Some("PMX")
+        );
+
+        let zip_loader = registry.find_loader(Path::new("character.ZIP"));
+        assert!(zip_loader.is_some());
+        assert_eq!(zip_loader.unwrap().format_name(), "PMX (ZIP)");
+        assert!(registry.can_load_path(Path::new("character.ZIP")));
+        assert_eq!(
+            registry.format_name_for_path(Path::new("character.ZIP")),
+            Some("PMX (ZIP)")
         );
 
         assert!(registry.find_loader(Path::new("character.obj")).is_none());
@@ -223,10 +237,25 @@ mod tests {
         assert_eq!(pmx_model.name, "RegistryTestPmx");
         assert_eq!(pmx_model.format, AvatarFormat::Pmx);
 
+        let zip_path = tmp.path.join("test.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            writer
+                .start_file("wrapped/model.pmx", SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&build_minimal_pmx_bytes()).unwrap();
+            writer.finish().unwrap();
+        }
+        let zip_model = registry.load_from_path(&zip_path).unwrap();
+        assert_eq!(zip_model.name, "RegistryTestPmx");
+        assert_eq!(zip_model.format, AvatarFormat::Pmx);
+
         let unsupported_path = tmp.path.join("notes.txt");
         fs::write(&unsupported_path, "not an avatar").unwrap();
         let err = registry.load_from_path(&unsupported_path).unwrap_err();
         assert!(err.to_string().contains("vrm"));
         assert!(err.to_string().contains("pmx"));
+        assert!(err.to_string().contains("zip"));
     }
 }

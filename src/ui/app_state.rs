@@ -1538,8 +1538,12 @@ mod tests {
     }
 
     #[test]
-    fn app_state_hot_swaps_between_vrm_and_pmx_models() {
-        let tmp = TempDirGuard::new("hot_swap_vrm_pmx");
+    fn startup_pmx_zip_with_idle_vrma_mounts_and_loads_textures() {
+        use std::io::Write;
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        let tmp = TempDirGuard::new("pmx_zip_with_idle_vrma");
         let anim_dir = tmp.path.join("animations");
         fs::create_dir_all(&anim_dir).unwrap();
         fs::write(
@@ -1548,11 +1552,59 @@ mod tests {
         )
         .unwrap();
 
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([240, 210, 200, 255]));
+        let mut png_bytes = Vec::new();
+        img.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        let pmx_bytes = build_minimal_pmx_bytes_for_startup("tex/face.png");
+
+        let zip_path = tmp.path.join("miku.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut writer = ZipWriter::new(file);
+            let options = SimpleFileOptions::default();
+            writer.start_file("Tda Miku/miku.pmx", options).unwrap();
+            writer.write_all(&pmx_bytes).unwrap();
+            writer.start_file("Tda Miku/tex/face.png", options).unwrap();
+            writer.write_all(&png_bytes).unwrap();
+            writer
+                .start_file("__MACOSX/Tda Miku/._miku.pmx", options)
+                .unwrap();
+            writer.write_all(b"appledouble junk").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        assert!(app.notice.is_none(), "expected no error notice");
+        let initial_input = app
+            .render_input()
+            .expect("expected PMX ZIP backend to mount when idle.vrma is present");
+        assert_eq!(initial_input.model.format, crate::avatar::AvatarFormat::Pmx);
+        assert_eq!(initial_input.model.textures.len(), 1);
+
+        app.tick(Instant::now());
+        let render_input = app.render_input().expect("render_input should remain present");
+        assert!(!render_input.snapshot.skin_matrices.is_empty());
+        for mat in &render_input.snapshot.skin_matrices {
+            for col in mat {
+                assert!(col.iter().all(|f| f.is_finite()));
+            }
+        }
+    }
+
+    #[test]
+    fn app_state_hot_swaps_between_vrm_and_pmx_models() {
+        let tmp = TempDirGuard::new("hot_swap_vrm_pmx");
+        write_pmx_folder_fixture(&tmp.path, true);
+
         let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
         let vrm = build_full_body_vrm_model();
         let pmx = Arc::new(
-            crate::avatar::load_pmx_from_bytes(&build_minimal_pmx_bytes_for_startup(""))
-                .expect("minimal PMX should load"),
+            crate::avatar::load_pmx_from_path(&tmp.path.join("miku").join("miku.pmx"))
+                .expect("PMX folder model should load"),
         );
 
         app.set_avatar_model(Arc::clone(&vrm));
