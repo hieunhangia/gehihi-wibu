@@ -2,6 +2,7 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
+use crate::formats::pmx::PmxLoader;
 use crate::formats::vrm::VrmLoader;
 use crate::model::AvatarModel;
 
@@ -25,6 +26,7 @@ impl AvatarLoaderRegistry {
     pub fn with_default_loaders() -> Self {
         let mut reg = Self::new();
         reg.register(Box::new(VrmLoader));
+        reg.register(Box::new(PmxLoader));
         reg
     }
 
@@ -153,10 +155,36 @@ mod tests {
         glb
     }
 
+    fn build_minimal_pmx_bytes() -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PMX ");
+        buf.extend_from_slice(&2.0f32.to_le_bytes());
+        buf.push(8);
+        buf.extend_from_slice(&[1, 0, 1, 1, 1, 1, 1, 1]);
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as i32).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, "テストPMX");
+        push_str(&mut buf, "RegistryTestPmx");
+        push_str(&mut buf, "");
+        push_str(&mut buf, "");
+        buf.extend_from_slice(&0i32.to_le_bytes()); // vertices
+        buf.extend_from_slice(&0i32.to_le_bytes()); // indices
+        buf.extend_from_slice(&0i32.to_le_bytes()); // textures
+        buf.extend_from_slice(&0i32.to_le_bytes()); // materials
+        buf.extend_from_slice(&0i32.to_le_bytes()); // bones
+        buf.extend_from_slice(&0i32.to_le_bytes()); // morphs
+        buf.extend_from_slice(&0i32.to_le_bytes()); // display frames
+        buf.extend_from_slice(&0i32.to_le_bytes()); // rigid bodies
+        buf.extend_from_slice(&0i32.to_le_bytes()); // joints
+        buf
+    }
+
     #[test]
-    fn registry_dispatches_vrm_and_rejects_unsupported_extensions() {
+    fn registry_dispatches_vrm_and_pmx_and_rejects_unsupported_extensions() {
         let registry = AvatarLoaderRegistry::with_default_loaders();
-        assert_eq!(registry.supported_extensions(), vec!["vrm"]);
+        assert_eq!(registry.supported_extensions(), vec!["vrm", "pmx"]);
 
         let vrm_loader = registry.find_loader(Path::new("character.VRM"));
         assert!(vrm_loader.is_some());
@@ -166,6 +194,16 @@ mod tests {
             registry.format_name_for_path(Path::new("character.VRM")),
             Some("VRM")
         );
+
+        let pmx_loader = registry.find_loader(Path::new("character.PMX"));
+        assert!(pmx_loader.is_some());
+        assert_eq!(pmx_loader.unwrap().format_name(), "PMX");
+        assert!(registry.can_load_path(Path::new("character.PMX")));
+        assert_eq!(
+            registry.format_name_for_path(Path::new("character.PMX")),
+            Some("PMX")
+        );
+
         assert!(registry.find_loader(Path::new("character.obj")).is_none());
         assert!(!registry.can_load_path(Path::new("character.obj")));
         assert_eq!(registry.format_name_for_path(Path::new("character.obj")), None);
@@ -174,13 +212,21 @@ mod tests {
         let vrm_path = tmp.path.join("test.vrm");
         fs::write(&vrm_path, build_minimal_vrm_bytes()).unwrap();
 
-        let model = registry.load_from_path(&vrm_path).unwrap();
-        assert_eq!(model.name, "RegistryTestVrm");
-        assert_eq!(model.format, AvatarFormat::Vrm1);
+        let vrm_model = registry.load_from_path(&vrm_path).unwrap();
+        assert_eq!(vrm_model.name, "RegistryTestVrm");
+        assert_eq!(vrm_model.format, AvatarFormat::Vrm1);
+
+        let pmx_path = tmp.path.join("test.pmx");
+        fs::write(&pmx_path, build_minimal_pmx_bytes()).unwrap();
+
+        let pmx_model = registry.load_from_path(&pmx_path).unwrap();
+        assert_eq!(pmx_model.name, "RegistryTestPmx");
+        assert_eq!(pmx_model.format, AvatarFormat::Pmx);
 
         let unsupported_path = tmp.path.join("notes.txt");
         fs::write(&unsupported_path, "not an avatar").unwrap();
         let err = registry.load_from_path(&unsupported_path).unwrap_err();
         assert!(err.to_string().contains("vrm"));
+        assert!(err.to_string().contains("pmx"));
     }
 }
