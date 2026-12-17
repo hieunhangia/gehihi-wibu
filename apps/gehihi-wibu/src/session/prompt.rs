@@ -62,7 +62,7 @@ mod tests {
     use chrono::TimeZone;
 
     use super::*;
-    use crate::tavily::TavilyClient;
+    use tavily_client::TavilyClient;
     use crate::tools::type_text::{TYPE_TEXT_TOOL_NAME, TypeTextTool};
     use crate::tools::web_search::WebSearchTool;
 

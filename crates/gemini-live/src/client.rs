@@ -11,14 +11,14 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
-use crate::config::AppConfig;
-use crate::gemini::protocol::{
+use crate::protocol::{
     AUDIO_STREAM_END_JSON, FunctionDeclaration, FunctionResponsePayload, GeminiEvent, SetupOptions,
     ThinkingLevel, build_client_text_message, build_context_update_message,
     build_setup_message_with_options, build_tool_response_message, encode_realtime_audio_json,
     encode_realtime_video_base64_json, encode_realtime_video_json, parse_server_message,
 };
 
+pub const DEFAULT_GEMINI_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const UPSTREAM_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
@@ -68,24 +68,6 @@ impl fmt::Debug for GeminiSessionConfig {
                     .map(|_| "[REDACTED]"),
             )
             .finish()
-    }
-}
-
-impl From<&AppConfig> for GeminiSessionConfig {
-    fn from(cfg: &AppConfig) -> Self {
-        Self {
-            ws_url: cfg.gemini_ws_url.clone(),
-            api_key: cfg.gemini_api_key.clone(),
-            model: cfg.gemini_model.clone(),
-            voice: cfg.gemini_voice.clone(),
-            language_code: cfg.gemini_language_code.clone(),
-            system_instruction: String::new(),
-            tool_declarations: Vec::new(),
-            thinking_level: cfg.gemini_thinking_level,
-            proactive_video: cfg.gemini_proactive_video,
-            enable_session_resumption: cfg.gemini_session_resumption,
-            session_resumption_handle: None,
-        }
     }
 }
 
@@ -319,9 +301,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     use super::*;
-    use crate::gemini::protocol::{
-        FunctionBehavior, FunctionCall, FunctionResponseScheduling,
-    };
+    use crate::protocol::{FunctionBehavior, FunctionCall, FunctionResponseScheduling};
 
     fn test_session_config(ws_url: String) -> GeminiSessionConfig {
         GeminiSessionConfig {
@@ -345,20 +325,9 @@ mod tests {
     }
 
     #[test]
-    fn debug_redacts_secrets_and_from_app_config() {
-        let app_cfg = AppConfig::from_lookup(|k| match k {
-            "GEMINI_API_KEY" => Some("my-secret-api-key".to_string()),
-            "GEMINI_MODEL" => Some("gemini-4-live".to_string()),
-            "GEMINI_VOICE" => Some("Aoede".to_string()),
-            "GEMINI_LANGUAGE_CODE" => Some("vi-VN".to_string()),
-            "GEMINI_THINKING_LEVEL" => Some("high".to_string()),
-            "GEMINI_PROACTIVE_VIDEO" => Some("false".to_string()),
-            "GEMINI_SESSION_RESUMPTION" => Some("true".to_string()),
-            _ => None,
-        })
-        .unwrap();
-
-        let mut session_cfg = GeminiSessionConfig::from(&app_cfg);
+    fn debug_redacts_secrets() {
+        let mut session_cfg = test_session_config(DEFAULT_GEMINI_WS_URL.to_string());
+        session_cfg.api_key = "my-secret-api-key".to_string();
         session_cfg.session_resumption_handle = Some("secret-handle-value".to_string());
         session_cfg.tool_declarations.push(FunctionDeclaration {
             name: "search_web".to_string(),
@@ -366,13 +335,6 @@ mod tests {
             parameters: json!({}),
             behavior: None,
         });
-
-        assert_eq!(session_cfg.ws_url, app_cfg.gemini_ws_url);
-        assert_eq!(session_cfg.api_key, "my-secret-api-key");
-        assert_eq!(session_cfg.language_code.as_deref(), Some("vi-VN"));
-        assert_eq!(session_cfg.thinking_level, Some(ThinkingLevel::High));
-        assert!(!session_cfg.proactive_video);
-        assert!(session_cfg.enable_session_resumption);
 
         let dbg = format!("{session_cfg:?}");
         assert!(!dbg.contains("my-secret-api-key"));

@@ -6,7 +6,7 @@ use crate::avatar::{
     DEFAULT_EMOTION_INTENSITY, MAX_EMOTION_DURATION_SEC, MIN_EMOTION_DURATION_SEC,
     normalize_clip_key,
 };
-use crate::gemini::protocol::{
+use gemini_live::protocol::{
     FunctionBehavior, FunctionDeclaration, FunctionResponseScheduling,
 };
 use crate::tools::{BoxFuture, Tool, ToolOutcome};

@@ -13,10 +13,10 @@ use serde_json::{Value, json};
 
 use crate::avatar::AvatarStateCommand;
 use crate::config::AppConfig;
-use crate::gemini::protocol::{
+use gemini_live::protocol::{
     FunctionBehavior, FunctionCall, FunctionDeclaration, FunctionResponseScheduling, ThinkingLevel,
 };
-use crate::tavily::TavilyClient;
+use tavily_client::TavilyClient;
 use crate::tools::avatar_state::SetAvatarStateTool;
 use crate::tools::type_text::TypeTextTool;
 use crate::tools::web_search::WebSearchTool;

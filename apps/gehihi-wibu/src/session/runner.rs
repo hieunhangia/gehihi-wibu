@@ -9,8 +9,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::config::AppConfig;
-use crate::gemini::client::{self, GeminiReceiver, GeminiSender, GeminiSessionConfig};
-use crate::gemini::protocol::{FunctionResponsePayload, GeminiEvent};
+use gemini_live::client::{self, GeminiReceiver, GeminiSender, GeminiSessionConfig};
+use gemini_live::protocol::{FunctionResponsePayload, GeminiEvent};
 use crate::session::prompt::{INITIAL_GREETING_TRIGGER, build_effective_system_instruction};
 use crate::session::state::{GoAwayDecision, ServerActivity, SessionState, ToolRunId};
 use crate::tools::ToolRegistry;
@@ -979,9 +979,7 @@ mod tests {
 
     use super::*;
     use crate::config::DEFAULT_TAVILY_API_URL;
-    use crate::gemini::protocol::{
-        FunctionBehavior, FunctionDeclaration, ThinkingLevel,
-    };
+    use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration, ThinkingLevel};
     use crate::tools::{BoxFuture, Tool, ToolOutcome};
 
     fn test_app_config(ws_url: String) -> AppConfig {
@@ -1965,7 +1963,7 @@ mod tests {
 
     #[tokio::test]
     async fn silent_tool_executes_without_busy_activity_or_tool_error() {
-        use crate::gemini::protocol::FunctionResponseScheduling;
+        use gemini_live::protocol::FunctionResponseScheduling;
         use crate::tools::avatar_state::{SET_AVATAR_STATE_TOOL_NAME, SetAvatarStateTool};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

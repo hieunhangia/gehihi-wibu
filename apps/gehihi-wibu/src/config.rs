@@ -2,10 +2,11 @@ use std::fmt;
 
 use anyhow::{Context, Result, bail};
 
-use crate::gemini::protocol::ThinkingLevel;
+use gemini_live::client::GeminiSessionConfig;
+use gemini_live::protocol::ThinkingLevel;
 
-pub const DEFAULT_GEMINI_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
-pub const DEFAULT_TAVILY_API_URL: &str = "https://api.tavily.com/search";
+pub use gemini_live::DEFAULT_GEMINI_WS_URL;
+pub use tavily_client::DEFAULT_TAVILY_API_URL;
 
 #[derive(Clone)]
 pub struct AppConfig {
@@ -124,6 +125,24 @@ impl AppConfig {
     /// Return whether Tavily web search is configured.
     pub fn web_search_available(&self) -> bool {
         self.tavily_api_key.is_some()
+    }
+}
+
+impl From<&AppConfig> for GeminiSessionConfig {
+    fn from(cfg: &AppConfig) -> Self {
+        Self {
+            ws_url: cfg.gemini_ws_url.clone(),
+            api_key: cfg.gemini_api_key.clone(),
+            model: cfg.gemini_model.clone(),
+            voice: cfg.gemini_voice.clone(),
+            language_code: cfg.gemini_language_code.clone(),
+            system_instruction: String::new(),
+            tool_declarations: Vec::new(),
+            thinking_level: cfg.gemini_thinking_level,
+            proactive_video: cfg.gemini_proactive_video,
+            enable_session_resumption: cfg.gemini_session_resumption,
+            session_resumption_handle: None,
+        }
     }
 }
 
@@ -300,5 +319,44 @@ mod tests {
         assert!(!dbg.contains("super-secret-tavily-key"));
         assert!(dbg.contains("[REDACTED]"));
         assert!(dbg.contains("Some(\"[REDACTED]\")"));
+    }
+
+    #[test]
+    fn converts_to_gemini_session_config_and_redacts_secrets() {
+        use gemini_live::protocol::FunctionDeclaration;
+        use serde_json::json;
+
+        let app_cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "my-secret-api-key"),
+            ("GEMINI_MODEL", "gemini-4-live"),
+            ("GEMINI_VOICE", "Aoede"),
+            ("GEMINI_LANGUAGE_CODE", "vi-VN"),
+            ("GEMINI_THINKING_LEVEL", "high"),
+            ("GEMINI_PROACTIVE_VIDEO", "false"),
+            ("GEMINI_SESSION_RESUMPTION", "true"),
+        ]))
+        .unwrap();
+
+        let mut session_cfg = GeminiSessionConfig::from(&app_cfg);
+        session_cfg.session_resumption_handle = Some("secret-handle-value".to_string());
+        session_cfg.tool_declarations.push(FunctionDeclaration {
+            name: "search_web".to_string(),
+            description: "desc".to_string(),
+            parameters: json!({}),
+            behavior: None,
+        });
+
+        assert_eq!(session_cfg.ws_url, app_cfg.gemini_ws_url);
+        assert_eq!(session_cfg.api_key, "my-secret-api-key");
+        assert_eq!(session_cfg.language_code.as_deref(), Some("vi-VN"));
+        assert_eq!(session_cfg.thinking_level, Some(ThinkingLevel::High));
+        assert!(!session_cfg.proactive_video);
+        assert!(session_cfg.enable_session_resumption);
+
+        let dbg = format!("{session_cfg:?}");
+        assert!(!dbg.contains("my-secret-api-key"));
+        assert!(!dbg.contains("secret-handle-value"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("search_web"));
     }
 }

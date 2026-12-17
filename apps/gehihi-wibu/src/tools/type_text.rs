@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::gemini::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
 use crate::tools::{BoxFuture, Tool, ToolOutcome};
 use crate::typing::{TextTyper, TypeTextResult, validate_printable_text};
 

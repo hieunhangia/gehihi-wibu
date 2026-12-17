@@ -1298,16 +1298,16 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "futures-util",
+ "gemini-live",
  "image",
  "pipewire",
  "raw-window-handle",
- "reqwest",
  "ringbuf",
- "rustls",
  "serde",
  "serde_json",
  "smithay-client-toolkit 0.21.1",
  "sonora",
+ "tavily-client",
  "tokio",
  "tokio-tungstenite",
  "tracing",
@@ -1320,6 +1320,20 @@ dependencies = [
  "xcap",
  "zbus 5.19.0",
  "zip",
+]
+
+[[package]]
+name = "gemini-live"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "futures-util",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
@@ -3836,6 +3850,18 @@ name = "target-lexicon"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
+
+[[package]]
+name = "tavily-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "tempfile"

@@ -7,7 +7,6 @@ edition.workspace = true
 anyhow.workspace = true
 avatar-core.workspace = true
 avatar-wgpu.workspace = true
-base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 cpal.workspace = true
@@ -16,22 +15,23 @@ egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
 futures-util.workspace = true
+gemini-live.workspace = true
 image = { workspace = true, features = ["jpeg", "png"] }
 raw-window-handle.workspace = true
-reqwest.workspace = true
 ringbuf.workspace = true
-rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sonora.workspace = true
+tavily-client.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "io-util"] }
-tokio-tungstenite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+tokio-tungstenite.workspace = true
 zip.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

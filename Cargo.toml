@@ -3,6 +3,8 @@ members = [
     "apps/gehihi-wibu",
     "crates/avatar-core",
     "crates/avatar-wgpu",
+    "crates/gemini-live",
+    "crates/tavily-client",
 ]
 default-members = ["apps/gehihi-wibu"]
 resolver = "3"
@@ -15,6 +17,8 @@ edition = "2024"
 # Workspace crates
 avatar-core = { path = "crates/avatar-core" }
 avatar-wgpu = { path = "crates/avatar-wgpu" }
+gemini-live = { path = "crates/gemini-live" }
+tavily-client = { path = "crates/tavily-client" }
 
 # Shared external crates
 anyhow = "1.0"

@@ -2,7 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::gemini::protocol::InteractionStatus;
+use gemini_live::protocol::InteractionStatus;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ToolRunId(u64);
