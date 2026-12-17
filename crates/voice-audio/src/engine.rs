@@ -12,25 +12,27 @@ use ringbuf::{HeapCons, HeapProd, HeapRb};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
-use crate::audio::dsp::{
+use crate::dsp::{
     CAPTURE_APM_FRAME_SAMPLES, CAPTURE_CHUNK_SAMPLES, CAPTURE_SAMPLE_RATE, LinearResampler,
     PLAYBACK_SAMPLE_RATE, VoiceProcessor, compute_rms, f32_to_pcm16_le, format_audio_level,
     pcm16_le_to_f32,
 };
-use crate::audio::echo_guard::{EchoGuard, EchoGuardConfig};
-use crate::audio::voice_fx::{VoiceFxConfig, VoiceFxProcessor};
-use crate::avatar::{LipSyncAnalyzer, LipSyncSample};
+use crate::echo_guard::{EchoGuard, EchoGuardConfig};
+use crate::voice_fx::{VoiceFxConfig, VoiceFxProcessor};
 
 const PLAYBACK_RB_CAPACITY: usize = PLAYBACK_SAMPLE_RATE as usize * 10;
 const RENDER_REF_RB_CAPACITY: usize = CAPTURE_SAMPLE_RATE as usize / 2;
-const LIP_SYNC_WINDOW_SAMPLES: usize = CAPTURE_APM_FRAME_SAMPLES * 2;
+const PLAYBACK_MONITOR_WINDOW_SAMPLES: usize = CAPTURE_APM_FRAME_SAMPLES * 2;
 const DSP_IDLE_SLEEP: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioEvent {
     CaptureChunk(Bytes),
     InputLevel(f32),
-    OutputLipSync(LipSyncSample),
+    PlaybackReferenceChunk {
+        sample_rate: u32,
+        samples: Vec<f32>,
+    },
     PlaybackStateChanged(bool),
     BargeInStateChanged(bool),
     Error(String),
@@ -814,9 +816,7 @@ fn run_audio_dsp_thread(
     let mut capture_resampler = LinearResampler::new(device_in_rate, CAPTURE_SAMPLE_RATE);
 
     let mut render_accum: Vec<f32> = Vec::with_capacity(1024);
-    let lip_sync_analyzer = LipSyncAnalyzer::new(CAPTURE_SAMPLE_RATE);
-    let mut lip_sync_accum: Vec<f32> = Vec::with_capacity(LIP_SYNC_WINDOW_SAMPLES);
-    let mut lip_sync_active = false;
+    let mut playback_monitor_accum: Vec<f32> = Vec::with_capacity(PLAYBACK_MONITOR_WINDOW_SAMPLES);
     let mut capture_16k_accum: Vec<f32> = Vec::with_capacity(2048);
     let mut processed_chunk: Vec<f32> = Vec::with_capacity(CAPTURE_CHUNK_SAMPLES * 2);
     let mut pcm_bytes: Vec<u8> = Vec::with_capacity(CAPTURE_CHUNK_SAMPLES * 2);
@@ -840,11 +840,7 @@ fn run_audio_dsp_thread(
             if was_barge_in {
                 let _ = event_tx.try_send(AudioEvent::BargeInStateChanged(false));
             }
-            lip_sync_accum.clear();
-            if lip_sync_active {
-                lip_sync_active = false;
-                let _ = event_tx.try_send(AudioEvent::OutputLipSync(LipSyncSample::silent()));
-            }
+            playback_monitor_accum.clear();
         }
 
         let is_playing = controls.is_playing.load(Ordering::Acquire);
@@ -852,11 +848,7 @@ fn run_audio_dsp_thread(
             last_playing = is_playing;
             let _ = event_tx.try_send(AudioEvent::PlaybackStateChanged(is_playing));
             if !is_playing {
-                lip_sync_accum.clear();
-                if lip_sync_active {
-                    lip_sync_active = false;
-                    let _ = event_tx.try_send(AudioEvent::OutputLipSync(LipSyncSample::silent()));
-                }
+                playback_monitor_accum.clear();
             }
         }
 
@@ -874,22 +866,18 @@ fn run_audio_dsp_thread(
                 processor.feed_render_10ms(&frame_10ms);
 
                 if is_playing {
-                    lip_sync_accum.extend_from_slice(&frame_10ms);
-                    while lip_sync_accum.len() >= LIP_SYNC_WINDOW_SAMPLES {
-                        let sample =
-                            lip_sync_analyzer.analyze(&lip_sync_accum[..LIP_SYNC_WINDOW_SAMPLES]);
-                        lip_sync_accum.drain(..LIP_SYNC_WINDOW_SAMPLES);
-                        if !sample.is_silent() {
-                            lip_sync_active = true;
-                            let _ = event_tx.try_send(AudioEvent::OutputLipSync(sample));
-                        } else if lip_sync_active {
-                            lip_sync_active = false;
-                            let _ = event_tx
-                                .try_send(AudioEvent::OutputLipSync(LipSyncSample::silent()));
-                        }
+                    playback_monitor_accum.extend_from_slice(&frame_10ms);
+                    while playback_monitor_accum.len() >= PLAYBACK_MONITOR_WINDOW_SAMPLES {
+                        let samples: Vec<f32> = playback_monitor_accum
+                            .drain(..PLAYBACK_MONITOR_WINDOW_SAMPLES)
+                            .collect();
+                        let _ = event_tx.try_send(AudioEvent::PlaybackReferenceChunk {
+                            sample_rate: CAPTURE_SAMPLE_RATE,
+                            samples,
+                        });
                     }
                 } else {
-                    lip_sync_accum.clear();
+                    playback_monitor_accum.clear();
                 }
             }
         }

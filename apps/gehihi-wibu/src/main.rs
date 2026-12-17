@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tracing_subscriber::EnvFilter;
 
-use gehihi_wibu::audio::voice_fx::VoiceFxConfig;
+use voice_audio::voice_fx::VoiceFxConfig;
 use gehihi_wibu::avatar::{AvatarConfig, VrmaLibrary};
 use gehihi_wibu::config::AppConfig;
 use gehihi_wibu::tools::ToolRegistry;

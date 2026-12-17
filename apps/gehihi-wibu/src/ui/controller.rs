@@ -6,9 +6,9 @@ use bytes::Bytes;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::audio::engine::{AudioEngineConfig, AudioEvent, VoiceAudioEngine};
-use crate::audio::voice_fx::VoiceFxConfig;
-use crate::avatar::{AvatarConfig, AvatarStateCommand, LipSyncSample};
+use voice_audio::engine::{AudioEngineConfig, AudioEvent, VoiceAudioEngine};
+use voice_audio::voice_fx::VoiceFxConfig;
+use crate::avatar::{AvatarConfig, AvatarStateCommand, LipSyncAnalyzer, LipSyncSample};
 use crate::config::AppConfig;
 use crate::cursor::{GlobalCursorSample, GlobalCursorTracker};
 use crate::screen::frame::create_screen_off_sentinel_jpeg;
@@ -425,25 +425,48 @@ pub async fn run_controller_loop(
                         RuntimeStep::Continue
                     }
                 }
-                Some(AudioEvent::OutputLipSync(sample)) => {
-                    emit_ui_event(
-                        &event_tx,
-                        wake.as_ref(),
-                        UiRuntimeEvent::OutputLipSync {
-                            run_id: rt.run_id,
-                            sample,
-                        },
-                    )
+                Some(AudioEvent::PlaybackReferenceChunk {
+                    sample_rate,
+                    samples,
+                }) => {
+                    if let Some(sample) = rt.lip_sync.process_window(sample_rate, &samples) {
+                        emit_ui_event(
+                            &event_tx,
+                            wake.as_ref(),
+                            UiRuntimeEvent::OutputLipSync {
+                                run_id: rt.run_id,
+                                sample,
+                            },
+                        )
+                    } else {
+                        RuntimeStep::Continue
+                    }
                 }
                 Some(AudioEvent::PlaybackStateChanged(playing)) => {
-                    emit_ui_event(
+                    let step = emit_ui_event(
                         &event_tx,
                         wake.as_ref(),
                         UiRuntimeEvent::PlaybackChanged {
                             run_id: rt.run_id,
                             playing,
                         },
-                    )
+                    );
+                    if matches!(step, RuntimeStep::Exit) {
+                        step
+                    } else if !playing
+                        && let Some(sample) = rt.lip_sync.reset()
+                    {
+                        emit_ui_event(
+                            &event_tx,
+                            wake.as_ref(),
+                            UiRuntimeEvent::OutputLipSync {
+                                run_id: rt.run_id,
+                                sample,
+                            },
+                        )
+                    } else {
+                        RuntimeStep::Continue
+                    }
                 }
                 Some(AudioEvent::BargeInStateChanged(active_barge)) => {
                     emit_ui_event(
@@ -615,11 +638,27 @@ pub async fn run_controller_loop(
                 }
                 Some(SessionEvent::Interrupted) => {
                     rt.audio.interrupt_playback();
-                    emit_ui_event(
-                        &event_tx,
-                        wake.as_ref(),
-                        UiRuntimeEvent::Interrupted { run_id: rt.run_id },
-                    )
+                    if let Some(sample) = rt.lip_sync.reset()
+                        && matches!(
+                            emit_ui_event(
+                                &event_tx,
+                                wake.as_ref(),
+                                UiRuntimeEvent::OutputLipSync {
+                                    run_id: rt.run_id,
+                                    sample,
+                                },
+                            ),
+                            RuntimeStep::Exit
+                        )
+                    {
+                        RuntimeStep::Exit
+                    } else {
+                        emit_ui_event(
+                            &event_tx,
+                            wake.as_ref(),
+                            UiRuntimeEvent::Interrupted { run_id: rt.run_id },
+                        )
+                    }
                 }
                 Some(SessionEvent::TurnComplete) => {
                     rt.audio.flush_playback_fx();
@@ -774,6 +813,48 @@ enum StartOutcome {
     ChannelClosed,
 }
 
+struct LipSyncBridge {
+    sample_rate: u32,
+    analyzer: LipSyncAnalyzer,
+    active: bool,
+}
+
+impl LipSyncBridge {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            sample_rate,
+            analyzer: LipSyncAnalyzer::new(sample_rate),
+            active: false,
+        }
+    }
+
+    fn process_window(&mut self, sample_rate: u32, samples: &[f32]) -> Option<LipSyncSample> {
+        if sample_rate != self.sample_rate {
+            self.sample_rate = sample_rate;
+            self.analyzer = LipSyncAnalyzer::new(sample_rate);
+        }
+        let sample = self.analyzer.analyze(samples);
+        if !sample.is_silent() {
+            self.active = true;
+            Some(sample)
+        } else if self.active {
+            self.active = false;
+            Some(LipSyncSample::silent())
+        } else {
+            None
+        }
+    }
+
+    fn reset(&mut self) -> Option<LipSyncSample> {
+        if self.active {
+            self.active = false;
+            Some(LipSyncSample::silent())
+        } else {
+            None
+        }
+    }
+}
+
 struct ActiveRuntime {
     run_id: u64,
     ready: bool,
@@ -783,6 +864,7 @@ struct ActiveRuntime {
     session_join: JoinHandle<()>,
     audio: VoiceAudioEngine,
     audio_rx: Option<mpsc::Receiver<AudioEvent>>,
+    lip_sync: LipSyncBridge,
     screen: Option<ScreenCaptureEngine>,
     screen_rx: Option<mpsc::Receiver<ScreenEvent>>,
     cursor_tracker: GlobalCursorTracker,
@@ -1132,6 +1214,7 @@ async fn start_runtime(
         session_join,
         audio,
         audio_rx: Some(audio_rx),
+        lip_sync: LipSyncBridge::new(voice_audio::CAPTURE_SAMPLE_RATE),
         screen,
         screen_rx: screen_rx_opt,
         cursor_tracker,
@@ -1362,5 +1445,42 @@ mod tests {
 
         assert!(saw_stopped, "expected Stopped event for idle run_id 7");
         bridge.shutdown();
+    }
+
+    #[test]
+    fn lip_sync_bridge_emits_speech_and_deduplicates_silence() {
+        let mut bridge = LipSyncBridge::new(16_000);
+        let voiced: Vec<f32> = (0..320)
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 16_000.0).sin())
+            .collect();
+
+        let speech = bridge
+            .process_window(16_000, &voiced)
+            .expect("voiced window should emit lip-sync sample");
+        assert!(!speech.is_silent());
+
+        let zeros = vec![0.0f32; 320];
+        assert_eq!(
+            bridge.process_window(16_000, &zeros),
+            Some(LipSyncSample::silent())
+        );
+        assert_eq!(bridge.process_window(16_000, &zeros), None);
+    }
+
+    #[test]
+    fn lip_sync_bridge_reset_emits_silent_only_when_active() {
+        let mut bridge = LipSyncBridge::new(16_000);
+        assert_eq!(bridge.reset(), None);
+
+        let voiced: Vec<f32> = (0..320)
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / 16_000.0).sin())
+            .collect();
+        let speech = bridge
+            .process_window(16_000, &voiced)
+            .expect("voiced window should activate bridge");
+        assert!(!speech.is_silent());
+
+        assert_eq!(bridge.reset(), Some(LipSyncSample::silent()));
+        assert_eq!(bridge.reset(), None);
     }
 }

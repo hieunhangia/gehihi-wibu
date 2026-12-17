@@ -719,7 +719,7 @@ mod tests {
                 avatar_dir: temp_dir.clone(),
                 avatar_model: None,
             },
-            voice_fx_config: crate::audio::voice_fx::VoiceFxConfig::default(),
+            voice_fx_config: voice_audio::voice_fx::VoiceFxConfig::default(),
             startup_error: None,
             tools: std::sync::Arc::new(crate::tools::ToolRegistry::new()),
         };

@@ -1292,7 +1292,6 @@ dependencies = [
  "base64",
  "bytes",
  "chrono",
- "cpal",
  "dotenvy",
  "egui",
  "egui-wgpu",
@@ -1302,16 +1301,15 @@ dependencies = [
  "image",
  "pipewire",
  "raw-window-handle",
- "ringbuf",
  "serde",
  "serde_json",
  "smithay-client-toolkit 0.21.1",
- "sonora",
  "tavily-client",
  "tokio",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "voice-audio",
  "wayland-client",
  "wgpu",
  "windows-sys 0.59.0",
@@ -4341,6 +4339,20 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "voice-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "cpal",
+ "dotenvy",
+ "ringbuf",
+ "sonora",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "walkdir"

@@ -584,7 +584,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
-    use crate::audio::voice_fx::VoiceFxConfig;
+    use voice_audio::voice_fx::VoiceFxConfig;
     use crate::avatar::AvatarConfig;
     use crate::cursor::{CursorCoordinateSpace, GlobalCursorSample, WindowScreenRect};
     use crate::session::state::ServerActivity;

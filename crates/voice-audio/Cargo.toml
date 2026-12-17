@@ -1,0 +1,14 @@
+[package]
+name = "voice-audio"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytes.workspace = true
+cpal.workspace = true
+dotenvy.workspace = true
+ringbuf.workspace = true
+sonora.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true

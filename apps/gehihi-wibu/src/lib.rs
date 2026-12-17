@@ -1,6 +1,5 @@
 //! Core library for `gehihi-wibu`.
 
-pub mod audio;
 pub mod avatar;
 pub mod config;
 pub mod cursor;

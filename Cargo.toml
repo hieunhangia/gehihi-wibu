@@ -5,6 +5,7 @@ members = [
     "crates/avatar-wgpu",
     "crates/gemini-live",
     "crates/tavily-client",
+    "crates/voice-audio",
 ]
 default-members = ["apps/gehihi-wibu"]
 resolver = "3"
@@ -19,6 +20,7 @@ avatar-core = { path = "crates/avatar-core" }
 avatar-wgpu = { path = "crates/avatar-wgpu" }
 gemini-live = { path = "crates/gemini-live" }
 tavily-client = { path = "crates/tavily-client" }
+voice-audio = { path = "crates/voice-audio" }
 
 # Shared external crates
 anyhow = "1.0"
