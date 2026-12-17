@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::avatar::{
+use avatar_core::{
     AvatarEmotion, AvatarGesture, AvatarStateCommand, DEFAULT_EMOTION_DURATION_SEC,
     DEFAULT_EMOTION_INTENSITY, MAX_EMOTION_DURATION_SEC, MIN_EMOTION_DURATION_SEC,
     normalize_clip_key,
@@ -9,7 +9,7 @@ use crate::avatar::{
 use gemini_live::protocol::{
     FunctionBehavior, FunctionDeclaration, FunctionResponseScheduling,
 };
-use crate::tools::{BoxFuture, Tool, ToolOutcome};
+use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 
 pub const SET_AVATAR_STATE_TOOL_NAME: &str = "set_avatar_state";
 

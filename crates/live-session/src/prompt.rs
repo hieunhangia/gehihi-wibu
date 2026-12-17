@@ -1,6 +1,6 @@
 use chrono::{DateTime, Local};
 
-use crate::tools::ToolRegistry;
+use crate::tool::ToolRegistry;
 
 pub const INITIAL_GREETING_TRIGGER: &str = "Kết nối vừa bắt đầu. Hãy chủ động chào senpai một câu thật ngắn gọn, tươi tắn và đáng yêu đúng chất gái anime bằng tiếng Việt theo khung giờ hiện tại, rồi báo là em đã sẵn sàng đồng hành cùng senpai.";
 
@@ -60,11 +60,39 @@ pub fn build_effective_system_instruction(
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
+    use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+    use serde_json::{Value, json};
 
     use super::*;
-    use tavily_client::TavilyClient;
-    use crate::tools::type_text::{TYPE_TEXT_TOOL_NAME, TypeTextTool};
-    use crate::tools::web_search::WebSearchTool;
+    use crate::tool::{BoxFuture, Tool, ToolOutcome};
+
+    struct MockPromptTool {
+        name: &'static str,
+        instruction: &'static str,
+    }
+
+    impl Tool for MockPromptTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn declaration(&self) -> FunctionDeclaration {
+            FunctionDeclaration {
+                name: self.name.to_string(),
+                description: "mock prompt tool".to_string(),
+                parameters: json!({ "type": "object", "properties": {} }),
+                behavior: Some(FunctionBehavior::NonBlocking),
+            }
+        }
+
+        fn system_instruction(&self) -> Option<&str> {
+            Some(self.instruction)
+        }
+
+        fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+            Box::pin(async move { ToolOutcome::ok(json!({ "ok": true })) })
+        }
+    }
 
     #[test]
     fn prompt_includes_base_vietnamese_persona_and_timestamp() {
@@ -109,31 +137,17 @@ mod tests {
 
         let empty_tools = ToolRegistry::new();
         let without_tool = build_effective_system_instruction(&empty_tools, now, true, true);
-        assert!(!without_tool.contains("web_search"));
+        assert!(!without_tool.contains("custom_mock_guidance"));
 
         let mut with_tools = ToolRegistry::new();
-        let client = TavilyClient::new("tvly-key", "https://api.tavily.com/search").unwrap();
-        with_tools.register(WebSearchTool::new(client)).unwrap();
+        with_tools
+            .register(MockPromptTool {
+                name: "mock_tool",
+                instruction: "custom_mock_guidance: hãy dùng công cụ mô phỏng này.",
+            })
+            .unwrap();
 
         let with_tool = build_effective_system_instruction(&with_tools, now, true, true);
-        assert!(with_tool.contains("web_search"));
-    }
-
-    #[test]
-    fn prompt_includes_type_text_guidance_when_registered() {
-        let now = Local.with_ymd_and_hms(2026, 12, 14, 11, 15, 0).unwrap();
-
-        let empty_tools = ToolRegistry::new();
-        let without_type_text = build_effective_system_instruction(&empty_tools, now, true, true);
-        assert!(!without_type_text.contains(TYPE_TEXT_TOOL_NAME));
-
-        let mut with_tools = ToolRegistry::new();
-        with_tools.register(TypeTextTool::platform_default()).unwrap();
-
-        let with_type_text = build_effective_system_instruction(&with_tools, now, true, true);
-        assert!(with_type_text.contains(TYPE_TEXT_TOOL_NAME));
-        assert!(with_type_text.contains("Chỉ gọi công cụ type_text khi người dùng trực tiếp nhờ"));
-        assert!(with_type_text.contains("KHÔNG hỏi xác nhận lại"));
-        assert!(with_type_text.contains("KHÔNG đưa ký tự xuống dòng/Enter"));
+        assert!(with_tool.contains("custom_mock_guidance: hãy dùng công cụ mô phỏng này."));
     }
 }

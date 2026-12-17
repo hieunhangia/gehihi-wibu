@@ -13,14 +13,14 @@ use crate::config::AppConfig;
 use desktop_io::cursor::{GlobalCursorSample, GlobalCursorTracker};
 use desktop_io::screen::frame::create_screen_off_sentinel_jpeg;
 use desktop_io::screen::{ScreenCaptureConfig, ScreenCaptureEngine, ScreenEvent};
-use crate::session::runner::{SessionEvent, SessionHandle, StartSessionOptions, spawn_session};
-use crate::session::state::{ServerActivity, ServerActivityState};
-use crate::tools::ToolRegistry;
+use live_session::runner::{SessionEvent, SessionHandle, StartSessionOptions, spawn_session};
+use live_session::state::{ServerActivity, ServerActivityState};
+use live_session::ToolRegistry;
 
 const INPUT_LEVEL_THROTTLE: Duration = Duration::from_millis(50);
 const _: () = assert!(
     desktop_io::screen::frame::MAX_VIDEO_FRAME_BYTES
-        == crate::session::runner::MAX_VIDEO_FRAME_BYTES
+        == live_session::runner::MAX_VIDEO_FRAME_BYTES
 );
 const INPUT_LEVEL_DELTA_THRESHOLD: f32 = 0.015;
 const MEDIA_CHANNEL_CAPACITY: usize = 64;
@@ -242,6 +242,7 @@ pub struct RuntimeConfig {
     pub voice_fx_config: VoiceFxConfig,
     pub startup_error: Option<String>,
     pub tools: Arc<ToolRegistry>,
+    pub avatar_state_tx: Option<broadcast::Sender<AvatarStateCommand>>,
 }
 
 /// Format a polite Vietnamese notice when Gemini sends a `GoAway` pre-refresh warning.
@@ -1193,7 +1194,7 @@ async fn start_runtime(
     tracing::debug!(run_id, initial_screen_active, "start_runtime: screen ready");
 
     let (session, session_rx, session_join) = spawn_session(
-        app_cfg.clone(),
+        gemini_live::client::GeminiSessionConfig::from(app_cfg),
         Arc::clone(&runtime_cfg.tools),
         StartSessionOptions {
             voice_override: None,
@@ -1223,7 +1224,7 @@ async fn start_runtime(
         screen_rx: screen_rx_opt,
         cursor_tracker,
         cursor_rx,
-        avatar_state_rx: runtime_cfg.tools.subscribe_avatar_state(),
+        avatar_state_rx: runtime_cfg.avatar_state_tx.as_ref().map(|tx| tx.subscribe()),
         last_level: 0.0,
         last_level_at: None,
         screen_off_sentinel: None,
@@ -1374,6 +1375,7 @@ mod tests {
             voice_fx_config: VoiceFxConfig::default(),
             startup_error: Some("missing config".to_string()),
             tools: Arc::new(ToolRegistry::new()),
+            avatar_state_tx: None,
         };
 
         let mut bridge = RuntimeBridge::start(runtime_cfg, Some(wake)).expect("start bridge");
@@ -1426,6 +1428,7 @@ mod tests {
             voice_fx_config: VoiceFxConfig::default(),
             startup_error: None,
             tools: Arc::new(ToolRegistry::new()),
+            avatar_state_tx: None,
         };
 
         let mut bridge = RuntimeBridge::start(runtime_cfg, None).expect("start bridge");

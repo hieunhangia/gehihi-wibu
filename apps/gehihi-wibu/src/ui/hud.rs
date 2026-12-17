@@ -6,7 +6,7 @@ use egui::{
     Layout, Margin, Order, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke, Vec2,
 };
 
-use crate::session::ui_state::{ConnectionPhase, UiStatusKind, UiStatusTone};
+use live_session::ui_state::{ConnectionPhase, UiStatusKind, UiStatusTone};
 use crate::ui::controller::{NoticeBanner, NoticeKind};
 use crate::ui::theme;
 

@@ -8,13 +8,11 @@ use chrono::Local;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::config::AppConfig;
 use gemini_live::client::{self, GeminiReceiver, GeminiSender, GeminiSessionConfig};
 use gemini_live::protocol::{FunctionResponsePayload, GeminiEvent};
-use crate::session::prompt::{INITIAL_GREETING_TRIGGER, build_effective_system_instruction};
-use crate::session::state::{GoAwayDecision, ServerActivity, SessionState, ToolRunId};
-use crate::tools::ToolRegistry;
-use crate::tools::web_search::WEB_SEARCH_TOOL_NAME;
+use crate::prompt::{INITIAL_GREETING_TRIGGER, build_effective_system_instruction};
+use crate::state::{GoAwayDecision, ServerActivity, SessionState, ToolRunId};
+use crate::tool::ToolRegistry;
 
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -181,7 +179,7 @@ pub fn validate_video_frame_bytes(mime_type: &str, data: &[u8]) -> Result<&'stat
 
 /// Spawn the background live session task and return its control handle, event stream, and join handle.
 pub fn spawn_session(
-    config: AppConfig,
+    session_cfg: GeminiSessionConfig,
     tools: Arc<ToolRegistry>,
     opts: StartSessionOptions,
 ) -> (SessionHandle, mpsc::Receiver<SessionEvent>, JoinHandle<()>) {
@@ -194,7 +192,7 @@ pub fn spawn_session(
         shutdown_tx,
     };
     let join_handle = tokio::spawn(run_session(
-        config,
+        session_cfg,
         tools,
         opts,
         cmd_rx,
@@ -267,7 +265,7 @@ async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
 }
 
 async fn run_session(
-    config: AppConfig,
+    session_cfg: GeminiSessionConfig,
     tools: Arc<ToolRegistry>,
     opts: StartSessionOptions,
     mut cmd_rx: mpsc::Receiver<SessionCommand>,
@@ -279,7 +277,7 @@ async fn run_session(
     let mut silent_tool_handles: Vec<JoinHandle<()>> = Vec::new();
 
     run_session_inner(
-        &config,
+        session_cfg,
         &tools,
         &opts,
         &mut cmd_rx,
@@ -300,7 +298,7 @@ async fn run_session(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_session_inner(
-    config: &AppConfig,
+    mut session_cfg: GeminiSessionConfig,
     tools: &Arc<ToolRegistry>,
     opts: &StartSessionOptions,
     cmd_rx: &mut mpsc::Receiver<SessionCommand>,
@@ -310,7 +308,6 @@ async fn run_session_inner(
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
     silent_tool_handles: &mut Vec<JoinHandle<()>>,
 ) {
-    let mut session_cfg = GeminiSessionConfig::from(config);
     if let Some(voice) = opts
         .voice_override
         .as_deref()
@@ -387,7 +384,7 @@ async fn run_session_inner(
         SessionEvent::Ready {
             model: session_cfg.model.clone(),
             voice: session_cfg.voice.clone(),
-            web_search_enabled: tools.contains(WEB_SEARCH_TOOL_NAME),
+            web_search_enabled: tools.contains("web_search"),
         },
     )
     .await
@@ -978,23 +975,22 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     use super::*;
-    use crate::config::DEFAULT_TAVILY_API_URL;
     use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration, ThinkingLevel};
-    use crate::tools::{BoxFuture, Tool, ToolOutcome};
+    use crate::tool::{BoxFuture, Tool, ToolOutcome};
 
-    fn test_app_config(ws_url: String) -> AppConfig {
-        AppConfig {
-            gemini_api_key: "super-secret-gemini-key".to_string(),
-            gemini_model: "gemini-4-live".to_string(),
-            gemini_voice: "Aoede".to_string(),
-            gemini_ws_url: ws_url,
-            tavily_api_key: None,
-            tavily_api_url: DEFAULT_TAVILY_API_URL.to_string(),
-            gemini_language_code: None,
-            gemini_thinking_level: None,
-            gemini_proactive_video: true,
-            gemini_session_resumption: true,
-            gemini_greet_on_connect: true,
+    fn test_session_config(ws_url: String) -> GeminiSessionConfig {
+        GeminiSessionConfig {
+            ws_url,
+            api_key: "super-secret-gemini-key".to_string(),
+            model: "gemini-4-live".to_string(),
+            voice: "Aoede".to_string(),
+            language_code: None,
+            system_instruction: String::new(),
+            tool_declarations: Vec::new(),
+            thinking_level: None,
+            proactive_video: true,
+            enable_session_resumption: true,
+            session_resumption_handle: None,
         }
     }
 
@@ -1169,7 +1165,7 @@ mod tests {
             }
         });
 
-        let cfg = test_app_config(format!("ws://{addr}"));
+        let cfg = test_session_config(format!("ws://{addr}"));
         let tools = Arc::new(ToolRegistry::new());
         let (handle, mut rx, join) = spawn_session(
             cfg,
@@ -1359,8 +1355,8 @@ mod tests {
                 }
             });
 
-            let mut cfg = test_app_config(format!("ws://{addr}"));
-            cfg.gemini_thinking_level = thinking_level;
+            let mut cfg = test_session_config(format!("ws://{addr}"));
+            cfg.thinking_level = thinking_level;
 
             let mut reg = ToolRegistry::new();
             reg.register(MockTool {
@@ -1500,7 +1496,7 @@ mod tests {
             }
         });
 
-        let cfg = test_app_config(format!("ws://{addr}"));
+        let cfg = test_session_config(format!("ws://{addr}"));
         let (handle, mut rx, join) = spawn_session(
             cfg,
             Arc::new(ToolRegistry::new()),
@@ -1591,7 +1587,7 @@ mod tests {
                 }
             });
 
-            let cfg = test_app_config(format!("ws://{addr}"));
+            let cfg = test_session_config(format!("ws://{addr}"));
             let (handle, mut rx, join) = spawn_session(
                 cfg,
                 Arc::new(ToolRegistry::new()),
@@ -1675,7 +1671,7 @@ mod tests {
                 }
             });
 
-            let cfg = test_app_config(format!("ws://{addr}"));
+            let cfg = test_session_config(format!("ws://{addr}"));
             let (handle, mut rx, join) = spawn_session(
                 cfg,
                 Arc::new(ToolRegistry::new()),
@@ -1729,8 +1725,8 @@ mod tests {
                 }
             });
 
-            let mut cfg = test_app_config(format!("ws://{addr}"));
-            cfg.gemini_session_resumption = false;
+            let mut cfg = test_session_config(format!("ws://{addr}"));
+            cfg.enable_session_resumption = false;
             let (handle, mut rx, join) = spawn_session(
                 cfg,
                 Arc::new(ToolRegistry::new()),
@@ -1770,7 +1766,7 @@ mod tests {
                 while let Some(Ok(_)) = r.next().await {}
             });
 
-            let cfg = test_app_config(format!("ws://{addr}"));
+            let cfg = test_session_config(format!("ws://{addr}"));
             let (handle, mut rx, join) =
                 spawn_session(cfg, Arc::new(ToolRegistry::new()), StartSessionOptions::default());
 
@@ -1800,8 +1796,8 @@ mod tests {
                 .unwrap();
             });
 
-            let cfg = test_app_config(format!("ws://{addr}"));
-            let api_key = cfg.gemini_api_key.clone();
+            let cfg = test_session_config(format!("ws://{addr}"));
+            let api_key = cfg.api_key.clone();
             let (_handle, mut rx, join) =
                 spawn_session(cfg, Arc::new(ToolRegistry::new()), StartSessionOptions::default());
 
@@ -1906,7 +1902,7 @@ mod tests {
             }
         });
 
-        let cfg = test_app_config(format!("ws://{addr}"));
+        let cfg = test_session_config(format!("ws://{addr}"));
         let (handle, mut rx, join) = spawn_session(
             cfg,
             Arc::new(ToolRegistry::new()),
@@ -1964,7 +1960,54 @@ mod tests {
     #[tokio::test]
     async fn silent_tool_executes_without_busy_activity_or_tool_error() {
         use gemini_live::protocol::FunctionResponseScheduling;
-        use crate::tools::avatar_state::{SET_AVATAR_STATE_TOOL_NAME, SetAvatarStateTool};
+        use tokio::sync::broadcast;
+
+        const SILENT_STATE_TOOL_NAME: &str = "silent_state";
+
+        struct MockSilentTool {
+            tx: broadcast::Sender<String>,
+        }
+
+        impl Tool for MockSilentTool {
+            fn name(&self) -> &'static str {
+                SILENT_STATE_TOOL_NAME
+            }
+
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: SILENT_STATE_TOOL_NAME.to_string(),
+                    description: "mock silent state tool".to_string(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "mode": { "type": "string" }
+                        },
+                        "required": ["mode"]
+                    }),
+                    behavior: Some(FunctionBehavior::NonBlocking),
+                }
+            }
+
+            fn non_blocking_scheduling(&self) -> FunctionResponseScheduling {
+                FunctionResponseScheduling::Silent
+            }
+
+            fn reports_busy_activity(&self) -> bool {
+                false
+            }
+
+            fn execute<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async move {
+                    match args.get("mode").and_then(Value::as_str) {
+                        Some("happy") => {
+                            let _ = self.tx.send("happy".to_string());
+                            ToolOutcome::ok(json!({ "ok": true }))
+                        }
+                        other => ToolOutcome::err(format!("invalid mode: {other:?}")),
+                    }
+                })
+            }
+        }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1987,8 +2030,8 @@ mod tests {
                         "toolCall": {
                             "functionCalls": [{
                                 "id": "s-ok",
-                                "name": SET_AVATAR_STATE_TOOL_NAME,
-                                "args": { "emotion": "happy", "gesture": "nod" }
+                                "name": SILENT_STATE_TOOL_NAME,
+                                "args": { "mode": "happy" }
                             }]
                         }
                     })
@@ -2010,15 +2053,15 @@ mod tests {
                 true
             );
 
-            // 2. Failing silent tool call (invalid emotion)
+            // 2. Failing silent tool call (invalid mode)
             write
                 .send(Message::text(
                     json!({
                         "toolCall": {
                             "functionCalls": [{
                                 "id": "s-fail",
-                                "name": SET_AVATAR_STATE_TOOL_NAME,
-                                "args": { "emotion": "unknown_mood" }
+                                "name": SILENT_STATE_TOOL_NAME,
+                                "args": { "mode": "unknown_mood" }
                             }]
                         }
                     })
@@ -2051,13 +2094,13 @@ mod tests {
             }
         });
 
-        let cfg = test_app_config(format!("ws://{addr}"));
-        let (avatar_tool, mut avatar_rx) = SetAvatarStateTool::with_channel(8);
+        let cfg = test_session_config(format!("ws://{addr}"));
+        let (state_tx, mut state_rx) = broadcast::channel(8);
         let mut reg = ToolRegistry::new();
-        reg.register(avatar_tool).unwrap();
+        reg.register(MockSilentTool { tx: state_tx }).unwrap();
 
         assert_eq!(
-            reg.resolve_scheduling(SET_AVATAR_STATE_TOOL_NAME, None),
+            reg.resolve_scheduling(SILENT_STATE_TOOL_NAME, None),
             Some(FunctionResponseScheduling::Silent)
         );
 
@@ -2072,12 +2115,12 @@ mod tests {
 
         assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
 
-        // Wait until avatar_rx receives the valid command, then give failure response time to flush.
-        let cmd = tokio::time::timeout(Duration::from_secs(2), avatar_rx.recv())
+        // Wait until state_rx receives the valid event, then give failure response time to flush.
+        let mode = tokio::time::timeout(Duration::from_secs(2), state_rx.recv())
             .await
-            .expect("timed out waiting for avatar state command")
-            .expect("avatar_rx closed");
-        assert_eq!(cmd.emotion, crate::avatar::AvatarEmotion::Happy);
+            .expect("timed out waiting for silent state event")
+            .expect("state_rx closed");
+        assert_eq!(mode, "happy");
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         handle.request_stop();

@@ -721,7 +721,8 @@ mod tests {
             },
             voice_fx_config: voice_audio::voice_fx::VoiceFxConfig::default(),
             startup_error: None,
-            tools: std::sync::Arc::new(crate::tools::ToolRegistry::new()),
+            tools: std::sync::Arc::new(live_session::ToolRegistry::new()),
+            avatar_state_tx: None,
         };
 
         let mut state = AvatarAppState::new(runtime_cfg);

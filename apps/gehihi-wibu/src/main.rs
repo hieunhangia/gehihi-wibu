@@ -7,9 +7,9 @@ use tracing_subscriber::EnvFilter;
 use voice_audio::voice_fx::VoiceFxConfig;
 use gehihi_wibu::avatar::{AvatarConfig, VrmaLibrary};
 use gehihi_wibu::config::AppConfig;
-use gehihi_wibu::tools::ToolRegistry;
 use gehihi_wibu::ui::controller::RuntimeConfig;
 use gehihi_wibu::ui::shell::run_adaptive_desktop;
+use live_session::ToolRegistry;
 
 fn main() -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env()
@@ -26,13 +26,14 @@ fn main() -> anyhow::Result<()> {
     let voice_fx_config = VoiceFxConfig::from_env();
 
     let runtime_cfg = match AppConfig::from_env() {
-        Ok(cfg) => match ToolRegistry::from_config_with_avatar_clips(&cfg, action_clips) {
-            Ok(tools) => RuntimeConfig {
+        Ok(cfg) => match agent_tools::build_builtin_tools(&cfg.to_builtin_tools_config(action_clips)) {
+            Ok(bundle) => RuntimeConfig {
                 app_config: Some(cfg),
                 avatar_config,
                 voice_fx_config,
                 startup_error: None,
-                tools: Arc::new(tools),
+                tools: Arc::new(bundle.registry),
+                avatar_state_tx: Some(bundle.avatar_state_tx),
             },
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to initialize tool registry");
@@ -45,6 +46,7 @@ fn main() -> anyhow::Result<()> {
                             .to_string(),
                     ),
                     tools: Arc::new(ToolRegistry::new()),
+                    avatar_state_tx: None,
                 }
             }
         },
@@ -59,6 +61,7 @@ fn main() -> anyhow::Result<()> {
                         .to_string(),
                 ),
                 tools: Arc::new(ToolRegistry::new()),
+                avatar_state_tx: None,
             }
         }
     };

@@ -126,6 +126,18 @@ impl AppConfig {
     pub fn web_search_available(&self) -> bool {
         self.tavily_api_key.is_some()
     }
+
+    /// Build a `BuiltinToolsConfig` from this application configuration and discovered animation clips.
+    pub fn to_builtin_tools_config(
+        &self,
+        available_animation_clips: Vec<String>,
+    ) -> agent_tools::BuiltinToolsConfig {
+        agent_tools::BuiltinToolsConfig {
+            tavily_api_key: self.tavily_api_key.clone(),
+            tavily_api_url: self.tavily_api_url.clone(),
+            available_animation_clips,
+        }
+    }
 }
 
 impl From<&AppConfig> for GeminiSessionConfig {

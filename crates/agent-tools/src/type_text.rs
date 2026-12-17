@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
-use crate::tools::{BoxFuture, Tool, ToolOutcome};
+use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 use desktop_io::typing::{TextTyper, TypeTextResult, validate_printable_text};
 
 pub const TYPE_TEXT_TOOL_NAME: &str = "type_text";
@@ -121,7 +121,7 @@ mod tests {
     use anyhow::bail;
 
     use super::*;
-    use crate::tools::ToolRegistry;
+    use live_session::tool::ToolRegistry;
     use desktop_io::typing::MAX_TYPE_TEXT_CHARS;
 
     struct MockTyper {

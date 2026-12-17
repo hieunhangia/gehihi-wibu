@@ -1,7 +1,3 @@
-pub mod avatar_state;
-pub mod type_text;
-pub mod web_search;
-
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
@@ -11,15 +7,9 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-use crate::avatar::AvatarStateCommand;
-use crate::config::AppConfig;
 use gemini_live::protocol::{
     FunctionBehavior, FunctionCall, FunctionDeclaration, FunctionResponseScheduling, ThinkingLevel,
 };
-use tavily_client::TavilyClient;
-use crate::tools::avatar_state::SetAvatarStateTool;
-use crate::tools::type_text::TypeTextTool;
-use crate::tools::web_search::WebSearchTool;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -82,7 +72,6 @@ pub trait Tool: Send + Sync {
 pub struct ToolRegistry {
     ordered: Vec<Arc<dyn Tool>>,
     by_name: HashMap<&'static str, Arc<dyn Tool>>,
-    avatar_state_tx: Option<tokio::sync::broadcast::Sender<AvatarStateCommand>>,
 }
 
 impl fmt::Debug for ToolRegistry {
@@ -97,31 +86,6 @@ impl ToolRegistry {
     /// Create an empty tool registry.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Build a `ToolRegistry` from application configuration.
-    pub fn from_config(config: &AppConfig) -> Result<Self> {
-        Self::from_config_with_avatar_clips(config, Vec::new())
-    }
-
-    /// Build a `ToolRegistry` from application configuration and discovered `.vrma` action clips.
-    pub fn from_config_with_avatar_clips(
-        config: &AppConfig,
-        available_animation_clips: Vec<String>,
-    ) -> Result<Self> {
-        let mut registry = Self::new();
-        if let Some(api_key) = config.tavily_api_key.as_deref() {
-            let client = TavilyClient::new(api_key, &config.tavily_api_url)?;
-            registry.register(WebSearchTool::new(client))?;
-        }
-        registry.register(TypeTextTool::platform_default())?;
-        let (avatar_tx, _avatar_rx) = tokio::sync::broadcast::channel(32);
-        registry.avatar_state_tx = Some(avatar_tx.clone());
-        registry.register(SetAvatarStateTool::with_clips(
-            avatar_tx,
-            available_animation_clips,
-        ))?;
-        Ok(registry)
     }
 
     /// Register a concrete tool implementation.
@@ -188,12 +152,6 @@ impl ToolRegistry {
             .is_none_or(|t| t.reports_busy_activity())
     }
 
-    pub fn subscribe_avatar_state(
-        &self,
-    ) -> Option<tokio::sync::broadcast::Receiver<AvatarStateCommand>> {
-        self.avatar_state_tx.as_ref().map(|tx| tx.subscribe())
-    }
-
     /// Determine response scheduling for a tool call based on thinking level and behavior.
     pub fn resolve_scheduling(
         &self,
@@ -226,10 +184,6 @@ impl ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::DEFAULT_TAVILY_API_URL;
-    use crate::tools::avatar_state::SET_AVATAR_STATE_TOOL_NAME;
-    use crate::tools::type_text::TYPE_TEXT_TOOL_NAME;
-    use crate::tools::web_search::WEB_SEARCH_TOOL_NAME;
 
     struct DummyTool {
         name: &'static str,
@@ -273,55 +227,6 @@ mod tests {
         fn execute<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
             Box::pin(async move { ToolOutcome::ok(json!({ "echo": args })) })
         }
-    }
-
-    fn base_config(tavily_key: Option<&str>) -> AppConfig {
-        AppConfig {
-            gemini_api_key: "g-key".to_string(),
-            gemini_model: "gemini-4-live".to_string(),
-            gemini_voice: "Aoede".to_string(),
-            gemini_ws_url: "wss://example.com".to_string(),
-            tavily_api_key: tavily_key.map(ToString::to_string),
-            tavily_api_url: DEFAULT_TAVILY_API_URL.to_string(),
-            gemini_language_code: None,
-            gemini_thinking_level: None,
-            gemini_proactive_video: true,
-            gemini_session_resumption: true,
-            gemini_greet_on_connect: true,
-        }
-    }
-
-    #[test]
-    fn from_config_with_and_without_tavily_key() {
-        let without_search = ToolRegistry::from_config(&base_config(None)).unwrap();
-        assert!(!without_search.is_empty());
-        assert_eq!(without_search.len(), 2);
-        assert!(without_search.contains(TYPE_TEXT_TOOL_NAME));
-        assert!(without_search.contains(SET_AVATAR_STATE_TOOL_NAME));
-        assert!(!without_search.contains(WEB_SEARCH_TOOL_NAME));
-        assert!(without_search.subscribe_avatar_state().is_some());
-        assert!(!without_search.reports_busy_activity(SET_AVATAR_STATE_TOOL_NAME));
-        assert!(without_search.reports_busy_activity(TYPE_TEXT_TOOL_NAME));
-        assert_eq!(
-            without_search.names(),
-            vec![TYPE_TEXT_TOOL_NAME, SET_AVATAR_STATE_TOOL_NAME]
-        );
-
-        let with_search = ToolRegistry::from_config(&base_config(Some("tvly-123"))).unwrap();
-        assert!(!with_search.is_empty());
-        assert_eq!(with_search.len(), 3);
-        assert!(with_search.contains(WEB_SEARCH_TOOL_NAME));
-        assert!(with_search.contains(TYPE_TEXT_TOOL_NAME));
-        assert!(with_search.contains(SET_AVATAR_STATE_TOOL_NAME));
-        assert!(with_search.subscribe_avatar_state().is_some());
-        assert_eq!(
-            with_search.names(),
-            vec![
-                WEB_SEARCH_TOOL_NAME,
-                TYPE_TEXT_TOOL_NAME,
-                SET_AVATAR_STATE_TOOL_NAME
-            ]
-        );
     }
 
     #[test]

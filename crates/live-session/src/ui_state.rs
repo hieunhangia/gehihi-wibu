@@ -1,5 +1,5 @@
-use crate::session::state::{ServerActivity, ServerActivityState};
-use crate::tools::DEFAULT_TOOL_BUSY_STATUS_TEXT;
+use crate::state::{ServerActivity, ServerActivityState};
+use crate::tool::DEFAULT_TOOL_BUSY_STATUS_TEXT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConnectionPhase {

@@ -1,0 +1,19 @@
+[package]
+name = "agent-tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+avatar-core.workspace = true
+desktop-io = { workspace = true, default-features = false, features = ["typing"] }
+gemini-live.workspace = true
+live-session.workspace = true
+serde_json.workspace = true
+tavily-client.workspace = true
+tokio = { workspace = true, features = ["rt", "sync"] }
+tracing.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -12,7 +12,7 @@ use desktop_io::cursor::{
     AvatarAnchor, DEFAULT_EYE_VIEWPORT_UV, GlobalCursorSample, NormalizedGaze,
     cursor_to_gaze_with_eye_uv,
 };
-use crate::session::ui_state::{ConnectionPhase, DesktopUiState, UiStatusKind};
+use live_session::ui_state::{ConnectionPhase, DesktopUiState, UiStatusKind};
 use crate::ui::controller::{
     ControllerCommand, NoticeBanner, NoticeKind, RuntimeConfig, UiRuntimeEvent,
 };
@@ -404,7 +404,7 @@ impl AvatarAppState {
                 }
                 self.ui_state.subtitle.apply_delta(
                     &text,
-                    crate::session::ui_state::SubtitleSource::OutputTranscript,
+                    live_session::ui_state::SubtitleSource::OutputTranscript,
                 );
             }
             UiRuntimeEvent::TextDelta { run_id, text } => {
@@ -413,7 +413,7 @@ impl AvatarAppState {
                 }
                 self.ui_state.subtitle.apply_delta(
                     &text,
-                    crate::session::ui_state::SubtitleSource::TextDelta,
+                    live_session::ui_state::SubtitleSource::TextDelta,
                 );
             }
             UiRuntimeEvent::Interrupted { run_id } => {
@@ -597,8 +597,8 @@ mod tests {
     use voice_audio::voice_fx::VoiceFxConfig;
     use crate::avatar::AvatarConfig;
     use desktop_io::cursor::{CursorCoordinateSpace, GlobalCursorSample, WindowScreenRect};
-    use crate::session::state::ServerActivity;
-    use crate::tools::ToolRegistry;
+    use live_session::state::ServerActivity;
+    use live_session::ToolRegistry;
 
     struct TempDirGuard {
         path: PathBuf,
@@ -636,6 +636,7 @@ mod tests {
             voice_fx_config: VoiceFxConfig::default(),
             startup_error: startup_error.map(ToString::to_string),
             tools: Arc::new(ToolRegistry::new()),
+            avatar_state_tx: None,
         }
     }
 

@@ -2,7 +2,7 @@ use serde_json::{Value, json};
 
 use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
 use tavily_client::TavilyClient;
-use crate::tools::{BoxFuture, Tool, ToolOutcome};
+use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 
 pub const WEB_SEARCH_TOOL_NAME: &str = "web_search";
 

@@ -1,10 +1,12 @@
 [workspace]
 members = [
     "apps/gehihi-wibu",
+    "crates/agent-tools",
     "crates/avatar-core",
     "crates/avatar-wgpu",
     "crates/desktop-io",
     "crates/gemini-live",
+    "crates/live-session",
     "crates/tavily-client",
     "crates/voice-audio",
 ]
@@ -17,10 +19,12 @@ edition = "2024"
 
 [workspace.dependencies]
 # Workspace crates
+agent-tools = { path = "crates/agent-tools" }
 avatar-core = { path = "crates/avatar-core" }
 avatar-wgpu = { path = "crates/avatar-wgpu" }
 desktop-io = { path = "crates/desktop-io" }
 gemini-live = { path = "crates/gemini-live" }
+live-session = { path = "crates/live-session" }
 tavily-client = { path = "crates/tavily-client" }
 voice-audio = { path = "crates/voice-audio" }
 

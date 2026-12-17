@@ -25,6 +25,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agent-tools"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "avatar-core",
+ "chrono",
+ "desktop-io",
+ "gemini-live",
+ "live-session",
+ "serde_json",
+ "tavily-client",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1305,27 +1321,24 @@ dependencies = [
 name = "gehihi-wibu"
 version = "0.1.0"
 dependencies = [
+ "agent-tools",
  "anyhow",
  "avatar-core",
  "avatar-wgpu",
- "base64",
  "bytes",
- "chrono",
  "desktop-io",
  "dotenvy",
  "egui",
  "egui-wgpu",
  "egui-winit",
- "futures-util",
  "gemini-live",
  "image",
+ "live-session",
  "raw-window-handle",
- "serde",
  "serde_json",
  "smithay-client-toolkit 0.21.1",
  "tavily-client",
  "tokio",
- "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "voice-audio",
@@ -2110,6 +2123,23 @@ name = "litrs"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
+
+[[package]]
+name = "live-session"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "gemini-live",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
 
 [[package]]
 name = "lock_api"
