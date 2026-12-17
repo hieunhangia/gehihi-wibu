@@ -1,10 +1,10 @@
 [package]
 name = "avatar-wgpu"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
-avatar-core = { path = "../avatar-core" }
-bytemuck = { version = "1", features = ["derive"] }
-glam = "0.29"
-wgpu = "27"
+avatar-core.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+wgpu.workspace = true

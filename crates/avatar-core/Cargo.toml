@@ -1,17 +1,17 @@
 [package]
 name = "avatar-core"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 
 [dependencies]
-anyhow = "1.0"
-base64 = "0.23"
-bytemuck = { version = "1", features = ["derive"] }
-encoding_rs = "0.8"
-glam = "0.29"
-gltf = { version = "1.4", default-features = false, features = ["extras", "names", "utils"] }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png", "bmp", "tga"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-tracing = "0.1"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+anyhow.workspace = true
+base64.workspace = true
+bytemuck.workspace = true
+encoding_rs.workspace = true
+glam.workspace = true
+gltf.workspace = true
+image = { workspace = true, features = ["jpeg", "png", "bmp", "tga"] }
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+zip.workspace = true
