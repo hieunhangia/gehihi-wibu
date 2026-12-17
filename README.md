@@ -32,38 +32,56 @@ Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết
 
 ## 2. Kiến trúc Workspace & Cách thêm Plugin Tool mới
 
-### Cargo Workspace (3 crates)
+### Cargo Workspace (9 crates — mô hình DAG 4 tầng)
 
-- `.` (`gehihi-wibu`): Ứng dụng desktop native (`AvatarCatalog`, `AvatarAppState`, `NativeRenderer`, audio DSP, Gemini Live, screen capture, cursor/typing, HUD).
-- `crates/avatar-core`: Engine nhân vật 3D thuần CPU độc lập GPU hỗ trợ **VRM 0.0 / 1.0**, **PMX 2.0 / 2.1**, hoạt ảnh **VRMA 1.0**, vật lý Verlet **SpringBone**, và `AssetResolver` đa nền tảng.
-- `crates/avatar-wgpu`: Pipeline render 3D `wgpu` tái sử dụng với shader MToon, Toon LUT, Sphere/Matcap maps (`.sph`/`.spa`), và viền inverted-hull outline.
+Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "2024"`, `resolver = "3"`, `default-members = ["apps/gehihi-wibu"]`) theo đồ thị phụ thuộc 4 tầng một chiều (không phụ thuộc vòng):
 
-### Cấu trúc `src/`
+- **Tier 0 (không phụ thuộc crate nội bộ nào):**
+  - `crates/avatar-core`: Engine nhân vật 3D thuần CPU độc lập GPU hỗ trợ **VRM 0.0 / 1.0**, **PMX 2.0 / 2.1** (thư mục & `.zip`), hoạt ảnh **VRMA 1.0**, vật lý Verlet **SpringBone**, lip-sync và `AssetSource` đa nền tảng.
+  - `crates/gemini-live`: WebSocket client kết nối Gemini Live & giao thức `BidiGenerateContent`.
+  - `crates/tavily-client`: Async HTTP client gọi Tavily Search API.
+  - `crates/voice-audio`: Thu/phát âm thanh native `cpal`, DSP WebRTC `sonora` (AEC3/NS/AGC2), `EchoGuard` và bộ biến đổi giọng nói 24 kHz WSOLA `VoiceFx`.
+  - `crates/desktop-io`: Theo dõi con trỏ chuột toàn màn hình, chụp màn hình và tự động gõ văn bản an toàn đa nền tảng (với các Cargo features độc lập: `cursor`, `screen`, `typing`).
+- **Tier 1:**
+  - `crates/avatar-wgpu` *(phụ thuộc `avatar-core`)*: Pipeline render 3D `wgpu` tái sử dụng với shader MToon, Toon LUT, Sphere/Matcap maps (`.sph`/`.spa`), viền inverted-hull outline và blit.
+  - `crates/live-session` *(phụ thuộc `gemini-live`)*: Máy trạng thái phiên thoại, tạo system prompt & lời chào theo khung giờ, WebSocket reconnect runner, trạng thái chiếu UI (`DesktopUiState`) và framework plugin `Tool` / `ToolRegistry`.
+- **Tier 2:**
+  - `crates/agent-tools` *(phụ thuộc `live-session`, `gemini-live`, `tavily-client`, `avatar-core`, `desktop-io` với `features = ["typing"]`)*: Các tool tích hợp sẵn (`WebSearchTool`, `TypeTextTool`, `SetAvatarStateTool`) và hàm `build_builtin_tools`.
+- **Tier 3 (`default-members`):**
+  - `apps/gehihi-wibu`: Desktop shell gọn nhẹ chứa `config`, `avatar` (danh mục model & định dạng lỗi tiếng Việt) và `ui` (`wgpu` + `egui` + `winit` / Wayland `wlr-layer-shell`, `RuntimeBridge`, `LipSyncBridge`).
 
-- `src/main.rs`: Điểm vào ứng dụng, khởi tạo logger (`RUST_LOG`), đọc `AppConfig`, dựng `ToolRegistry` và chạy giao diện thích ứng.
-- `src/lib.rs`: Khai báo các module dùng chung của crate.
-- `src/config.rs`: Đọc và kiểm tra tính hợp lệ của toàn bộ biến cấu hình từ `.env` / môi trường.
-- `src/tavily.rs`: HTTP client gọi Tavily Search API.
-- `src/avatar/`: Tích hợp `avatar-core` vào ứng dụng desktop:
-  - `mod.rs`: Re-export kiểu dùng chung từ `avatar-core` và `AvatarBackend` (`AvatarModel` + `AvatarRig`).
-  - `catalog.rs`: Đọc `GEHIHI_AVATAR_DIR`, `GEHIHI_AVATAR_MODEL`, tự động tạo thư mục `avatars/`, quét `.vrm`, thư mục model PMX và gói `.zip` chứa PMX (bỏ qua `.pmx` rời), chọn model lúc khởi động và định dạng thông báo lỗi tiếng Việt (bao gồm lỗi thiếu `idle.vrma`).
-- `src/cursor/`: Theo dõi vị trí con trỏ chuột toàn màn hình (`mod.rs`, `linux.rs` cho Hyprland/X11/Wayland-PipeWire, `windows.rs` dùng `GetCursorPos`).
-- `src/typing/`: Tự động hóa gõ văn bản an toàn vào hệ điều hành (`mod.rs` kiểm tra ký tự in được, `wayland.rs` và `windows.rs` dán văn bản tại vị trí con trỏ).
-- `src/tools/`: Hệ thống plugin tool (`mod.rs` chứa `Tool` trait + `ToolRegistry`; `web_search.rs`, `avatar_state.rs`, `type_text.rs`).
-- `src/audio/`: Thu/phát âm thanh `cpal` (`engine.rs`), DSP AEC3/NS/AGC2 với `sonora` (`dsp.rs`), `EchoGuard` (`echo_guard.rs`), và biến đổi giọng nói (`voice_fx.rs`).
-- `src/gemini/`: Giao thức `BidiGenerateContent` (`protocol.rs`) và WebSocket client (`client.rs`) kết nối Gemini 4 Live.
-- `src/session/`: Điều phối vòng đời phiên thoại (`runner.rs`), prompt hệ thống & lời chào theo khung giờ (`prompt.rs`), trạng thái phiên & UI (`state.rs`, `ui_state.rs`).
-- `src/screen/`: Chụp màn hình đa nền tảng (`linux_wayland.rs`, `linux_x11.rs`, `windows.rs`), nén/lọc khung hình (`frame.rs`), và lưu trữ `restore_token` (`token_store.rs`).
-- `src/ui/`: Giao diện `wgpu` + `egui` (`shell.rs`, `winit_window.rs`, `wayland_layer.rs`, `app_state.rs`, `controller.rs`, `renderer.rs`, `hud.rs`, `gpu.rs`, `theme.rs`).
+### Cấu trúc thư mục Workspace
+
+```text
+.
+├── Cargo.toml                        # Virtual workspace root (9 members, default-members = ["apps/gehihi-wibu"])
+├── apps/gehihi-wibu/src/
+│   ├── main.rs                       # Điểm vào ứng dụng, khởi tạo logger (DEFAULT_LOG_FILTER / RUST_LOG), đọc AppConfig, dựng tool và chạy UI
+│   ├── lib.rs                        # Khai báo các module desktop (avatar, config, ui)
+│   ├── config.rs                     # Đọc và kiểm tra tính hợp lệ của toàn bộ biến cấu hình từ .env / môi trường
+│   ├── avatar/
+│   │   ├── mod.rs                    # Re-export từ avatar-core và AvatarBackend (AvatarModel + AvatarRig)
+│   │   └── catalog.rs                # Quét GEHIHI_AVATAR_DIR (.vrm, thư mục PMX, gói .zip), chọn model & định dạng lỗi tiếng Việt
+│   └── ui/                           # Giao diện wgpu + egui (shell.rs, winit_window.rs, wayland_layer.rs, app_state.rs, controller.rs, renderer.rs, hud.rs, gpu.rs, theme.rs)
+└── crates/
+    ├── avatar-core/src/              # assets.rs, humanoid.rs, lipsync.rs, loader.rs, model.rs, pose_engine.rs, rig.rs, spring.rs, state.rs, formats/{vrm,pmx,vrma}
+    ├── avatar-wgpu/src/              # pipeline.rs, texture.rs, shaders/{mtoon.wgsl,blit.wgsl}
+    ├── gemini-live/src/              # protocol.rs (BidiGenerateContent), client.rs (WebSocket client)
+    ├── tavily-client/src/            # lib.rs (Tavily Search HTTP client)
+    ├── voice-audio/src/              # engine.rs (cpal), dsp.rs (sonora AEC3/NS/AGC2), echo_guard.rs, voice_fx.rs
+    ├── desktop-io/src/               # cursor/ (feature cursor), screen/ (feature screen), typing/ (feature typing), token_store.rs (dùng chung cho screen & typing)
+    ├── live-session/src/             # runner.rs, prompt.rs, state.rs, ui_state.rs, tool.rs (Tool trait + ToolRegistry)
+    └── agent-tools/src/              # lib.rs (build_builtin_tools), web_search.rs, type_text.rs, avatar_state.rs
+```
 
 ### Hướng dẫn 2 bước thêm Plugin Tool mới
 
-1. **Tạo file tool mới tại `src/tools/<ten_tool>.rs`** và implement `trait Tool` (khai báo `name()`, `declaration()`, tùy chọn `system_instruction()`, `busy_status_text()`, `error_notice_text()`, `non_blocking_scheduling()`, `reports_busy_activity()`, và hàm `execute()`). Khai báo `pub mod <ten_tool>;` trong `src/tools/mod.rs`.
-2. **Đăng ký 1 dòng trong `ToolRegistry::from_config`** (`src/tools/mod.rs`):
+1. **Tạo file tool mới tại `crates/agent-tools/src/<ten_tool>.rs`** và implement `trait live_session::Tool` (khai báo `name()`, `declaration()`, tùy chọn `system_instruction()`, `busy_status_text()`, `error_notice_text()`, `non_blocking_scheduling()`, `reports_busy_activity()`, và hàm `execute()`). Khai báo `pub mod <ten_tool>;` trong `crates/agent-tools/src/lib.rs`.
+2. **Đăng ký 1 dòng trong `build_builtin_tools`** (`crates/agent-tools/src/lib.rs`):
    ```rust
    registry.register(MyNewTool::new(/* ... */))?;
    ```
-   Không cần chỉnh sửa vòng lặp `session` hay mã nguồn `ui` — hệ thống tự động gửi `FunctionDeclaration`, gộp `system_instruction`, hiển thị trạng thái bận và điều phối lời gọi hàm từ Gemini.
+   Không cần chỉnh sửa vòng lặp `live-session` hay mã nguồn `apps/gehihi-wibu/src/ui/` — hệ thống tự động gửi `FunctionDeclaration`, gộp `system_instruction`, hiển thị trạng thái bận và điều phối lời gọi hàm từ Gemini.
 
 ---
 
@@ -106,7 +124,7 @@ Sao chép `.env.example` thành `.env` và điền thông tin phù hợp:
 cp .env.example .env
 ```
 
-Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `src/config.rs`, `src/avatar/catalog.rs`, `src/avatar/pose_engine.rs`, `src/audio/voice_fx.rs`, `src/ui/shell.rs`, `src/ui/winit_window.rs`, `src/ui/gpu.rs`, `src/ui/renderer.rs` và `src/main.rs`:
+Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/gehihi-wibu/src/config.rs`, `apps/gehihi-wibu/src/avatar/catalog.rs`, `crates/avatar-core/src/pose_engine.rs`, `crates/voice-audio/src/voice_fx.rs`, `apps/gehihi-wibu/src/ui/shell.rs`, `apps/gehihi-wibu/src/ui/winit_window.rs`, `apps/gehihi-wibu/src/ui/gpu.rs`, `apps/gehihi-wibu/src/ui/renderer.rs` và `apps/gehihi-wibu/src/main.rs`:
 
 | Biến | Bắt buộc | Mặc định | Mô tả |
 | :--- | :---: | :--- | :--- |
@@ -132,11 +150,11 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 | `GEHIHI_VOICE_PITCH_SEMITONES` | Không | `0.0` | Dịch cao độ giọng theo nửa cung (`-12.0` .. `12.0`), không làm thay đổi tốc độ nói. |
 | `GEHIHI_VOICE_FORMANT_BRIGHTNESS` | Không | `0.0` | Tăng/giảm độ sáng và độ trong trẻo của giọng (`-1.0` .. `1.0`). |
 | `GEHIHI_VOICE_CHEST_CUT_DB` | Không | `0.0` | Cắt/tăng dải trầm giọng ngực ở ~180 Hz theo dB (`-12.0` .. `6.0`). |
-| `RUST_LOG` | Không | `info,gehihi_wibu=debug` | Bộ lọc mức log cho `tracing-subscriber`. |
+| `RUST_LOG` | Không | `info` + `debug` cho toàn bộ 9 crate workspace (`DEFAULT_LOG_FILTER`) | Bộ lọc mức log cho `tracing-subscriber`. |
 
 ### Biến đổi giọng nói Anime thời gian thực (Voice FX)
 
-Ứng dụng tích hợp bộ xử lý DSP thuần Rust (`src/audio/voice_fx.rs`) gồm **WSOLA pitch-shifting** (giữ nguyên tốc độ nói 1:1), **Catmull-Rom cubic resampling**, **RBJ Biquad EQ 3 băng tần**, và **soft limiter** ngay trên luồng phát 24 kHz (tương thích hoàn toàn với AEC3 và lip-sync).
+Ứng dụng tích hợp bộ xử lý DSP thuần Rust (`crates/voice-audio/src/voice_fx.rs`) gồm **WSOLA pitch-shifting** (giữ nguyên tốc độ nói 1:1), **Catmull-Rom cubic resampling**, **RBJ Biquad EQ 3 băng tần**, và **soft limiter** ngay trên luồng phát 24 kHz (tương thích hoàn toàn với AEC3 và lip-sync).
 
 - **Bật nhanh bằng preset trong `.env`:**
   - `GEHIHI_VOICE_FX_PRESET=anime_soft`: Nhẹ nhàng, tự nhiên (`+1.8` semitones, brightness `0.25`, chest cut `-3.0 dB`).
@@ -204,7 +222,7 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 
 ### Tối ưu Hiệu năng CPU / GPU
 
-- Đánh giá khung xương 1-pass không cấp phát heap trong vòng lặp 60 Hz (`VrmPoseEngine`).
+- Đánh giá khung xương 1-pass không cấp phát heap trong vòng lặp 60 Hz (`AvatarPoseEngine` / `VrmPoseEngine`).
 - Nén **`SparseMorphTarget`** chỉ tính toán và upload đúng dải đỉnh biến dạng bị bẩn (per-span dirty upload) của từng primitive thay đổi.
 - Cache camera uniforms trên GPU, dùng **SSAA thích ứng (`GEHIHI_VRM_SSAA=1|2`)** kết hợp **4× MSAA** và khử các lần chuyển trạng thái pipeline/material thừa trên `wgpu`.
 
@@ -217,12 +235,22 @@ cp .env.example .env
 cargo run
 ```
 
-Chạy kiểm tra mã nguồn và unit/integration test trên toàn bộ Cargo workspace (`gehihi-wibu`, `avatar-core`, `avatar-wgpu`):
+Nhờ cấu hình `default-members = ["apps/gehihi-wibu"]`, lệnh `cargo run` tại thư mục gốc sẽ khởi chạy trực tiếp ứng dụng `gehihi-wibu`.
+
+Chạy kiểm tra mã nguồn và unit/integration test trên toàn bộ 9 crates của Cargo workspace (`gehihi-wibu`, `agent-tools`, `avatar-core`, `avatar-wgpu`, `desktop-io`, `gemini-live`, `live-session`, `tavily-client`, `voice-audio`):
 
 ```bash
 cargo check --workspace --all-targets
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+```
+
+Kiểm tra riêng từng Cargo feature của `desktop-io` (`cursor`, `screen`, `typing`):
+
+```bash
+cargo check -p desktop-io --no-default-features --features cursor --all-targets
+cargo check -p desktop-io --no-default-features --features screen --all-targets
+cargo check -p desktop-io --no-default-features --features typing --all-targets
 ```
 
 ---

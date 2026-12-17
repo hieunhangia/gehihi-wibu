@@ -11,9 +11,11 @@ use gehihi_wibu::ui::controller::RuntimeConfig;
 use gehihi_wibu::ui::shell::run_adaptive_desktop;
 use live_session::ToolRegistry;
 
+const DEFAULT_LOG_FILTER: &str = "info,gehihi_wibu=debug,agent_tools=debug,avatar_core=debug,avatar_wgpu=debug,desktop_io=debug,gemini_live=debug,live_session=debug,tavily_client=debug,voice_audio=debug";
+
 fn main() -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,gehihi_wibu=debug"));
+        .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     dotenvy::dotenv().ok();
@@ -72,4 +74,14 @@ fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_log_filter_parses_cleanly() {
+        assert!(EnvFilter::try_new(DEFAULT_LOG_FILTER).is_ok());
+    }
 }
