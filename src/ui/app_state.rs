@@ -4,10 +4,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::avatar::{
-    AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarPose, GazeTarget, LipSyncSample,
-    LoadedAvatarAsset, LoadedAvatarPack2D, VrmModel, VrmRigState, VrmaLibrary,
-    format_avatar_load_error_vietnamese, format_missing_vrma_idle_error_vietnamese,
-    load_avatar_entry,
+    AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarPose, GazeTarget, LipSyncSample, VrmModel,
+    VrmRigState, VrmaLibrary, format_avatar_load_error_vietnamese,
+    format_missing_vrma_idle_error_vietnamese, load_avatar_entry,
 };
 use crate::cursor::{
     AvatarAnchor, DEFAULT_EYE_VIEWPORT_UV, GlobalCursorSample, cursor_to_gaze_with_eye_uv,
@@ -73,7 +72,7 @@ impl AvatarAppState {
                     &runtime_cfg.avatar_config.avatar_dir,
                 ) {
                     Ok(entry) => match load_avatar_entry(entry) {
-                        Ok(LoadedAvatarAsset::Vrm3D(model)) => {
+                        Ok(model) => {
                             if !vrma_library.has_required_idle() {
                                 tracing::warn!(
                                     animations_dir = %animations_dir.display(),
@@ -88,19 +87,12 @@ impl AvatarAppState {
                                     });
                                 }
                             } else {
-                                avatar_backend = Some(build_avatar_backend_from_asset(
-                                    LoadedAvatarAsset::Vrm3D(model),
+                                avatar_backend = Some(build_vrm_avatar_backend(
+                                    model,
                                     &avatar_pose,
                                     &vrma_library,
                                 ));
                             }
-                        }
-                        Ok(asset @ LoadedAvatarAsset::Pack2D(_)) => {
-                            avatar_backend = Some(build_avatar_backend_from_asset(
-                                asset,
-                                &avatar_pose,
-                                &vrma_library,
-                            ));
                         }
                         Err(err) => {
                             tracing::warn!(
@@ -223,10 +215,6 @@ impl AvatarAppState {
         self.window_scale
     }
 
-    pub fn set_avatar_2d_model(&mut self, pack: Arc<LoadedAvatarPack2D>) {
-        self.avatar_backend = Some(AvatarBackend::TwoD(pack));
-    }
-
     pub fn set_avatar_vrm_model(&mut self, model: Arc<VrmModel>) {
         let mut rig = VrmRigState::new(&model);
         rig.set_vrma_library(Arc::clone(&self.vrma_library));
@@ -237,7 +225,7 @@ impl AvatarAppState {
             theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT
         };
         let _ = rig.evaluate(&model, &self.avatar_pose, 1.0 / 60.0, aspect);
-        self.avatar_backend = Some(AvatarBackend::ThreeDVrm {
+        self.avatar_backend = Some(AvatarBackend {
             model,
             rig: Box::new(rig),
         });
@@ -261,17 +249,12 @@ impl AvatarAppState {
     }
 
     pub fn render_input(&self) -> Option<AvatarRenderInput<'_>> {
-        match &self.avatar_backend {
-            Some(AvatarBackend::TwoD(pack)) => Some(AvatarRenderInput::TwoD {
-                pack,
-                pose: self.avatar_pose,
-            }),
-            Some(AvatarBackend::ThreeDVrm { model, rig }) => Some(AvatarRenderInput::ThreeDVrm {
-                model,
-                snapshot: rig.latest_snapshot(),
-            }),
-            None => None,
-        }
+        self.avatar_backend
+            .as_ref()
+            .map(|backend| AvatarRenderInput {
+                model: &backend.model,
+                snapshot: backend.rig.latest_snapshot(),
+            })
     }
 
     pub fn toggle_session(&mut self) {
@@ -361,8 +344,10 @@ impl AvatarAppState {
         } else {
             theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT
         };
-        if let Some(AvatarBackend::ThreeDVrm { model, rig }) = &mut self.avatar_backend {
-            let _ = rig.evaluate(model, &self.avatar_pose, dt, aspect);
+        if let Some(backend) = &mut self.avatar_backend {
+            let _ = backend
+                .rig
+                .evaluate(&backend.model, &self.avatar_pose, dt, aspect);
         }
     }
 
@@ -480,9 +465,9 @@ impl AvatarAppState {
                     return;
                 }
                 if let Some(clip_name) = command.animation_clip.as_deref()
-                    && let Some(AvatarBackend::ThreeDVrm { rig, .. }) = &mut self.avatar_backend
+                    && let Some(backend) = &mut self.avatar_backend
                 {
-                    rig.play_vrma_clip(clip_name, false);
+                    backend.rig.play_vrma_clip(clip_name, false);
                 }
                 self.avatar_animator.apply_command(command);
             }
@@ -523,14 +508,14 @@ impl AvatarAppState {
     }
 
     fn avatar_eye_viewport_uv(&self) -> (f32, f32) {
-        if let Some(AvatarBackend::ThreeDVrm { model, .. }) = &self.avatar_backend {
+        if let Some(backend) = &self.avatar_backend {
             let (w, h) = self.window_size_logical();
             let aspect = if h > 0.0 {
                 w / h
             } else {
                 theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT
             };
-            model.framing.eye_viewport_uv(aspect)
+            backend.model.framing.eye_viewport_uv(aspect)
         } else {
             DEFAULT_EYE_VIEWPORT_UV
         }
@@ -572,27 +557,22 @@ impl AvatarAppState {
     }
 }
 
-fn build_avatar_backend_from_asset(
-    asset: LoadedAvatarAsset,
+fn build_vrm_avatar_backend(
+    model: Arc<VrmModel>,
     pose: &AvatarPose,
     vrma_library: &Arc<VrmaLibrary>,
 ) -> AvatarBackend {
-    match asset {
-        LoadedAvatarAsset::Pack2D(pack) => AvatarBackend::TwoD(pack),
-        LoadedAvatarAsset::Vrm3D(model) => {
-            let mut rig = VrmRigState::new(&model);
-            rig.set_vrma_library(Arc::clone(vrma_library));
-            let _ = rig.evaluate(
-                &model,
-                pose,
-                1.0 / 60.0,
-                theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT,
-            );
-            AvatarBackend::ThreeDVrm {
-                model,
-                rig: Box::new(rig),
-            }
-        }
+    let mut rig = VrmRigState::new(&model);
+    rig.set_vrma_library(Arc::clone(vrma_library));
+    let _ = rig.evaluate(
+        &model,
+        pose,
+        1.0 / 60.0,
+        theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT,
+    );
+    AvatarBackend {
+        model,
+        rig: Box::new(rig),
     }
 }
 
@@ -1161,39 +1141,8 @@ mod tests {
 
         let app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
         assert!(
-            matches!(
-                app.render_input(),
-                Some(AvatarRenderInput::ThreeDVrm { .. })
-            ),
-            "expected ThreeDVrm backend when idle.vrma is present"
-        );
-        assert!(app.notice.is_none(), "expected no error notice");
-    }
-
-    #[test]
-    fn startup_pack2d_without_idle_vrma_mounts_2d_backend_cleanly() {
-        let tmp = TempDirGuard::new("pack2d_no_vrma");
-        let pack_dir = tmp.path.join("my_pack");
-        fs::create_dir_all(&pack_dir).unwrap();
-        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 200, 180, 255]));
-        img.save(pack_dir.join("head.png")).unwrap();
-        let manifest = serde_json::json!({
-            "version": 1,
-            "name": "Test2D",
-            "canvas_width": 64.0,
-            "canvas_height": 64.0,
-            "layers": [{ "id": "head", "file": "head.png", "role": "head" }]
-        });
-        fs::write(
-            pack_dir.join("avatar.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
-
-        let app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
-        assert!(
-            matches!(app.render_input(), Some(AvatarRenderInput::TwoD { .. })),
-            "expected TwoD backend without requiring idle.vrma"
+            app.render_input().is_some(),
+            "expected 3D VRM backend when idle.vrma is present"
         );
         assert!(app.notice.is_none(), "expected no error notice");
     }

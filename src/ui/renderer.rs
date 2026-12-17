@@ -2,8 +2,6 @@ use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
-use crate::avatar::pack2d::{Layer2DRole, Layer2DSpec, LoadedAvatarPack2D, layer_visible_for_pose};
-use crate::avatar::state::AvatarPose;
 use crate::avatar::vrm::{AlphaMode, VrmFrameSnapshot, VrmGpuSkinAttr, VrmGpuVertex, VrmModel};
 
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -194,63 +192,6 @@ fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-const PACK2D_WGSL: &str = r#"
-struct Pack2DUniforms {
-    encode_srgb: f32,
-    _pad0: f32,
-    _pad1: f32,
-    _pad2: f32,
-};
-
-@group(0) @binding(0)
-var<uniform> pack2d: Pack2DUniforms;
-
-@group(1) @binding(0)
-var layer_tex: texture_2d<f32>;
-@group(1) @binding(1)
-var layer_sampler: sampler;
-
-struct VsIn {
-    @location(0) pos: vec2<f32>,
-    @location(1) uv: vec2<f32>,
-};
-
-struct VsOut {
-    @builtin(position) clip_pos: vec4<f32>,
-    @location(0) uv: vec2<f32>,
-};
-
-fn linear_to_srgb_channel(c: f32) -> f32 {
-    let clamped = clamp(c, 0.0, 1.0);
-    if (clamped <= 0.0031308) {
-        return clamped * 12.92;
-    }
-    return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055;
-}
-
-@vertex
-fn vs_pack2d(in: VsIn) -> VsOut {
-    var out: VsOut;
-    out.clip_pos = vec4<f32>(in.pos, 0.0, 1.0);
-    out.uv = in.uv;
-    return out;
-}
-
-@fragment
-fn fs_pack2d(in: VsOut) -> @location(0) vec4<f32> {
-    let texel = textureSample(layer_tex, layer_sampler, in.uv);
-    if (pack2d.encode_srgb > 0.5) {
-        let srgb = vec3<f32>(
-            linear_to_srgb_channel(texel.r),
-            linear_to_srgb_channel(texel.g),
-            linear_to_srgb_channel(texel.b),
-        );
-        return vec4<f32>(srgb * texel.a, texel.a);
-    }
-    return vec4<f32>(texel.rgb * texel.a, texel.a);
-}
-"#;
-
 /// Build a `wgpu::InstanceDescriptor` configured for transparent swapchains on the target OS.
 pub fn build_transparent_instance_descriptor_for_os<F>(
     target_os: &str,
@@ -325,15 +266,9 @@ pub fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::Te
 }
 
 /// Avatar state passed to [`NativeRenderer::render_frame`] for the current frame.
-pub enum AvatarRenderInput<'a> {
-    TwoD {
-        pack: &'a LoadedAvatarPack2D,
-        pose: AvatarPose,
-    },
-    ThreeDVrm {
-        model: &'a VrmModel,
-        snapshot: &'a VrmFrameSnapshot,
-    },
+pub struct AvatarRenderInput<'a> {
+    pub model: &'a VrmModel,
+    pub snapshot: &'a VrmFrameSnapshot,
 }
 
 #[repr(C)]
@@ -387,13 +322,6 @@ struct BlitUniforms {
     encode_srgb: f32,
     filter_radius: f32,
     _pad: [f32; 2],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct EncodeSrgbUniform {
-    encode_srgb: f32,
-    _pad: [f32; 3],
 }
 
 struct MaterialGpu {
@@ -1382,560 +1310,6 @@ fn create_offscreen_targets(
     (msaa_color_view, color_view, depth_view, blit_bind_group)
 }
 
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct Vertex2D {
-    pos: [f32; 2],
-    uv: [f32; 2],
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Rect2D {
-    x: f32,
-    y: f32,
-    width: f32,
-    height: f32,
-}
-
-fn compute_pack_content_bounds(pack: &LoadedAvatarPack2D) -> Rect2D {
-    let canvas_w = if pack.canvas_width.is_finite() {
-        pack.canvas_width.max(1.0)
-    } else {
-        1.0
-    };
-    let canvas_h = if pack.canvas_height.is_finite() {
-        pack.canvas_height.max(1.0)
-    } else {
-        1.0
-    };
-
-    let mut min_x = 0.0_f32;
-    let mut min_y = 0.0_f32;
-    let mut max_x = canvas_w;
-    let mut max_y = canvas_h;
-
-    for layer in &pack.layers {
-        let spec = &layer.spec;
-        let cx = canvas_w * spec.anchor[0] + spec.offset[0];
-        let cy = canvas_h * spec.anchor[1] + spec.offset[1];
-        let w = (layer.width as f32) * spec.scale;
-        let h = (layer.height as f32) * spec.scale;
-        let left = cx - w * spec.anchor[0];
-        let right = left + w;
-        let top = cy - h * spec.anchor[1];
-        let bottom = top + h;
-
-        if left.is_finite()
-            && right.is_finite()
-            && top.is_finite()
-            && bottom.is_finite()
-            && w.is_finite()
-            && h.is_finite()
-        {
-            min_x = min_x.min(left);
-            min_y = min_y.min(top);
-            max_x = max_x.max(right);
-            max_y = max_y.max(bottom);
-        }
-    }
-
-    Rect2D {
-        x: min_x,
-        y: min_y,
-        width: (max_x - min_x).max(1.0),
-        height: (max_y - min_y).max(1.0),
-    }
-}
-
-fn compute_custom_layer_placement_in_content(
-    bounds: [f32; 2],
-    canvas: [f32; 2],
-    content_bounds: Rect2D,
-    layer_size: [u32; 2],
-    spec: &Layer2DSpec,
-) -> (f32, [f32; 2], Rect2D) {
-    let [bounds_w, bounds_h] = bounds;
-    let [canvas_width, canvas_height] = canvas;
-    let [layer_width, layer_height] = layer_size;
-    let safe_bounds_w = if bounds_w.is_finite() {
-        bounds_w.max(0.0)
-    } else {
-        0.0
-    };
-    let safe_bounds_h = if bounds_h.is_finite() {
-        bounds_h.max(0.0)
-    } else {
-        0.0
-    };
-    let content_w = if content_bounds.width.is_finite() {
-        content_bounds.width.max(1.0)
-    } else {
-        1.0
-    };
-    let content_h = if content_bounds.height.is_finite() {
-        content_bounds.height.max(1.0)
-    } else {
-        1.0
-    };
-    let content_x = if content_bounds.x.is_finite() {
-        content_bounds.x
-    } else {
-        0.0
-    };
-    let content_y = if content_bounds.y.is_finite() {
-        content_bounds.y
-    } else {
-        0.0
-    };
-
-    let scale = (safe_bounds_w / content_w)
-        .min(safe_bounds_h / content_h)
-        .max(0.01);
-    let ox = (safe_bounds_w - content_w * scale) * 0.5 - content_x * scale;
-    let oy = (safe_bounds_h - content_h * scale) * 0.5 - content_y * scale;
-    let pivot = [
-        ox + (canvas_width * spec.anchor[0] + spec.offset[0]) * scale,
-        oy + (canvas_height * spec.anchor[1] + spec.offset[1]) * scale,
-    ];
-    let safe_layer_scale = if spec.scale.is_finite() && spec.scale > 0.0 {
-        spec.scale
-    } else {
-        1.0
-    };
-    let draw_w = (layer_width as f32) * safe_layer_scale * scale;
-    let draw_h = (layer_height as f32) * safe_layer_scale * scale;
-    let local_rect = Rect2D {
-        x: -draw_w * spec.anchor[0],
-        y: -draw_h * spec.anchor[1],
-        width: draw_w,
-        height: draw_h,
-    };
-    (scale, pivot, local_rect)
-}
-
-fn layer_role_transform(spec: &Layer2DSpec, pose: &AvatarPose, scale: f32) -> ([f32; 2], f32) {
-    match spec.role {
-        Layer2DRole::Background | Layer2DRole::Effect => ([0.0, 0.0], 0.0),
-        Layer2DRole::Body => (
-            [
-                pose.body_sway * 3.0 * scale,
-                (-pose.breath * 3.5 - pose.gesture_shrug * 6.0) * scale,
-            ],
-            0.0,
-        ),
-        Layer2DRole::Head
-        | Layer2DRole::EyeWhite
-        | Layer2DRole::Eyelid
-        | Layer2DRole::Eyebrow
-        | Layer2DRole::Mouth
-        | Layer2DRole::Accessory => {
-            let hx = (pose.head_yaw * 18.0 + pose.body_sway * 4.0) * scale;
-            let hy = (-pose.head_pitch * 14.0 - pose.breath * 3.0) * scale;
-            ([hx, hy], pose.head_roll)
-        }
-        Layer2DRole::Pupil => {
-            let hx = (pose.head_yaw * 18.0 + pose.body_sway * 4.0) * scale;
-            let hy = (-pose.head_pitch * 14.0 - pose.breath * 3.0) * scale;
-            let [rx, ry] = spec.eye_range.unwrap_or([6.0, 4.0]);
-            (
-                [hx + pose.eye_x * rx * scale, hy - pose.eye_y * ry * scale],
-                pose.head_roll,
-            )
-        }
-        Layer2DRole::BackHair | Layer2DRole::FrontHair => {
-            let hx = (pose.head_yaw * 18.0 + pose.body_sway * 4.0) * scale;
-            let hy = (-pose.head_pitch * 14.0 - pose.breath * 3.0) * scale;
-            let factor = if spec.sway_factor > 0.0 {
-                spec.sway_factor
-            } else {
-                0.5
-            };
-            (
-                [hx, hy],
-                pose.head_roll + (-pose.head_roll * 0.35 + pose.body_sway * 0.05) * factor,
-            )
-        }
-        Layer2DRole::HandWave => (
-            [0.0, (1.0 - pose.gesture_wave) * 30.0 * scale],
-            pose.gesture_wave_phase.sin() * 0.35 * pose.gesture_wave,
-        ),
-    }
-}
-
-struct CachedLayer2D {
-    _texture: wgpu::Texture,
-    bind_group: wgpu::BindGroup,
-}
-
-struct DrawSlice2D {
-    layer_index: usize,
-    first_vertex: u32,
-}
-
-struct NativePack2DPipeline {
-    pipeline: wgpu::RenderPipeline,
-    uniform_bind_group: wgpu::BindGroup,
-    layer_bgl: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-
-    cached_pack_id: Option<u64>,
-    cached_layers: Vec<CachedLayer2D>,
-
-    vertex_buffer: Option<wgpu::Buffer>,
-    vertex_capacity_bytes: usize,
-    draw_slices: Vec<DrawSlice2D>,
-    scratch_vertices: Vec<Vertex2D>,
-}
-
-impl NativePack2DPipeline {
-    fn new(device: &wgpu::Device, surface_format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("native_pack2d_shader"),
-            source: wgpu::ShaderSource::Wgsl(PACK2D_WGSL.into()),
-        });
-
-        let uniform_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("native_pack2d_uniform_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-
-        let layer_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("native_pack2d_layer_bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-            ],
-        });
-
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("native_pack2d_layout"),
-            bind_group_layouts: &[&uniform_bgl, &layer_bgl],
-            push_constant_ranges: &[],
-        });
-
-        let vertex_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<Vertex2D>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &[
-                wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x2,
-                    offset: 0,
-                    shader_location: 0,
-                },
-                wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x2,
-                    offset: 8,
-                    shader_location: 1,
-                },
-            ],
-        };
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("native_pack2d_pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_pack2d"),
-                buffers: &[vertex_layout],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_pack2d"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: surface_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
-        let uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("native_pack2d_uniforms"),
-            contents: bytemuck::bytes_of(&EncodeSrgbUniform {
-                encode_srgb: if surface_format.is_srgb() { 0.0 } else { 1.0 },
-                _pad: [0.0; 3],
-            }),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let uniform_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("native_pack2d_uniform_bg"),
-            layout: &uniform_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: uniform_buffer.as_entire_binding(),
-            }],
-        });
-
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("native_pack2d_sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::FilterMode::Nearest,
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            ..Default::default()
-        });
-
-        Self {
-            pipeline,
-            uniform_bind_group,
-            layer_bgl,
-            sampler,
-            cached_pack_id: None,
-            cached_layers: Vec::new(),
-            vertex_buffer: None,
-            vertex_capacity_bytes: 0,
-            draw_slices: Vec::new(),
-            scratch_vertices: Vec::new(),
-        }
-    }
-
-    fn rebuild_pack_textures(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        pack: &LoadedAvatarPack2D,
-    ) {
-        self.cached_layers.clear();
-        self.cached_layers.reserve(pack.layers.len());
-
-        for layer in &pack.layers {
-            let w = layer.width.max(1);
-            let h = layer.height.max(1);
-            let tex = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("native_pack2d_layer_tex"),
-                size: wgpu::Extent3d {
-                    width: w,
-                    height: h,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-
-            if layer.width > 0
-                && layer.height > 0
-                && layer.rgba.len() >= (layer.width * layer.height * 4) as usize
-            {
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &tex,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    &layer.rgba[..(layer.width * layer.height * 4) as usize],
-                    wgpu::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(4 * layer.width),
-                        rows_per_image: Some(layer.height),
-                    },
-                    wgpu::Extent3d {
-                        width: layer.width,
-                        height: layer.height,
-                        depth_or_array_layers: 1,
-                    },
-                );
-            }
-
-            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("native_pack2d_layer_bg"),
-                layout: &self.layer_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            });
-            self.cached_layers.push(CachedLayer2D {
-                _texture: tex,
-                bind_group,
-            });
-        }
-
-        self.cached_pack_id = Some(pack.id);
-    }
-
-    fn prepare(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        pack: &LoadedAvatarPack2D,
-        pose: &AvatarPose,
-        width_logical: f32,
-        height_logical: f32,
-    ) {
-        self.draw_slices.clear();
-
-        if !width_logical.is_finite()
-            || !height_logical.is_finite()
-            || width_logical <= 0.0
-            || height_logical <= 0.0
-        {
-            return;
-        }
-
-        if self.cached_pack_id != Some(pack.id) {
-            self.rebuild_pack_textures(device, queue, pack);
-        }
-
-        let content_bounds = compute_pack_content_bounds(pack);
-        self.scratch_vertices.clear();
-        let needed_verts = pack.layers.len() * 6;
-        if self.scratch_vertices.capacity() < needed_verts {
-            self.scratch_vertices
-                .reserve(needed_verts - self.scratch_vertices.capacity());
-        }
-
-        for (layer_index, layer) in pack.layers.iter().enumerate() {
-            if layer.width == 0 || layer.height == 0 || !layer_visible_for_pose(&layer.spec, pose) {
-                continue;
-            }
-
-            let (scale, pivot, local_rect) = compute_custom_layer_placement_in_content(
-                [width_logical, height_logical],
-                [pack.canvas_width, pack.canvas_height],
-                content_bounds,
-                [layer.width, layer.height],
-                &layer.spec,
-            );
-
-            if local_rect.width <= 0.0 || local_rect.height <= 0.0 {
-                continue;
-            }
-
-            let (role_offset, angle) = layer_role_transform(&layer.spec, pose, scale);
-            let origin_x = pivot[0] + role_offset[0];
-            let origin_y = pivot[1] + role_offset[1];
-            let (sin_a, cos_a) = angle.sin_cos();
-
-            let to_ndc = |lx: f32, ly: f32| -> [f32; 2] {
-                let rx = lx * cos_a - ly * sin_a + origin_x;
-                let ry = lx * sin_a + ly * cos_a + origin_y;
-                [
-                    (rx / width_logical) * 2.0 - 1.0,
-                    1.0 - (ry / height_logical) * 2.0,
-                ]
-            };
-
-            let x0 = local_rect.x;
-            let y0 = local_rect.y;
-            let x1 = local_rect.x + local_rect.width;
-            let y1 = local_rect.y + local_rect.height;
-
-            let tl = Vertex2D {
-                pos: to_ndc(x0, y0),
-                uv: [0.0, 0.0],
-            };
-            let tr = Vertex2D {
-                pos: to_ndc(x1, y0),
-                uv: [1.0, 0.0],
-            };
-            let br = Vertex2D {
-                pos: to_ndc(x1, y1),
-                uv: [1.0, 1.0],
-            };
-            let bl = Vertex2D {
-                pos: to_ndc(x0, y1),
-                uv: [0.0, 1.0],
-            };
-
-            let first_vertex = self.scratch_vertices.len() as u32;
-            self.scratch_vertices
-                .extend_from_slice(&[tl, bl, br, tl, br, tr]);
-            self.draw_slices.push(DrawSlice2D {
-                layer_index,
-                first_vertex,
-            });
-        }
-
-        if self.scratch_vertices.is_empty() {
-            return;
-        }
-
-        let bytes = bytemuck::cast_slice(&self.scratch_vertices);
-        if bytes.len() > self.vertex_capacity_bytes || self.vertex_buffer.is_none() {
-            let new_cap = bytes.len().next_power_of_two().max(1024);
-            self.vertex_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("native_pack2d_vertices"),
-                size: new_cap as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }));
-            self.vertex_capacity_bytes = new_cap;
-        }
-
-        if let Some(vb) = &self.vertex_buffer {
-            queue.write_buffer(vb, 0, bytes);
-        }
-    }
-
-    fn render(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.draw_slices.is_empty() {
-            return;
-        }
-        let Some(vb) = &self.vertex_buffer else {
-            return;
-        };
-
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-        pass.set_vertex_buffer(0, vb.slice(..));
-
-        for slice in &self.draw_slices {
-            if let Some(cached) = self.cached_layers.get(slice.layer_index) {
-                pass.set_bind_group(1, &cached.bind_group, &[]);
-                pass.draw(slice.first_vertex..(slice.first_vertex + 6), 0..1);
-            }
-        }
-    }
-}
-
 /// Native `wgpu` + `egui-wgpu` rendering engine for transparent desktop windows.
 pub struct NativeRenderer {
     _instance: wgpu::Instance,
@@ -1944,12 +1318,11 @@ pub struct NativeRenderer {
     queue: wgpu::Queue,
     surface_config: wgpu::SurfaceConfiguration,
     vrm_pipeline: NativeVrmPipeline,
-    pack2d_pipeline: NativePack2DPipeline,
     egui_renderer: egui_wgpu::Renderer,
 }
 
 impl NativeRenderer {
-    /// Initialize a native transparent `wgpu` surface, 2D/3D avatar pipelines, and `egui` renderer.
+    /// Initialize a native transparent `wgpu` surface, 3D VRM avatar pipeline, and `egui` renderer.
     pub fn new(
         target: impl Into<wgpu::SurfaceTarget<'static>>,
         width_px: u32,
@@ -2063,7 +1436,6 @@ impl NativeRenderer {
         );
 
         let vrm_pipeline = NativeVrmPipeline::new(&device, &queue, format);
-        let pack2d_pipeline = NativePack2DPipeline::new(&device, format);
         let egui_renderer =
             egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
 
@@ -2074,7 +1446,6 @@ impl NativeRenderer {
             queue,
             surface_config,
             vrm_pipeline,
-            pack2d_pipeline,
             egui_renderer,
         })
     }
@@ -2108,7 +1479,7 @@ impl NativeRenderer {
         self.surface.configure(&self.device, &self.surface_config);
     }
 
-    /// Render a single frame containing the optional 2D/3D avatar and the `egui` HUD overlay.
+    /// Render a single frame containing the optional 3D VRM avatar and the `egui` HUD overlay.
     pub fn render_frame(
         &mut self,
         avatar: Option<AvatarRenderInput<'_>>,
@@ -2136,35 +1507,20 @@ impl NativeRenderer {
                 label: Some("native_frame_encoder"),
             });
 
-        let draw_vrm = match avatar {
-            Some(AvatarRenderInput::ThreeDVrm { model, snapshot }) => {
-                self.vrm_pipeline.prepare(
-                    &self.device,
-                    &self.queue,
-                    model,
-                    snapshot,
-                    [self.surface_config.width, self.surface_config.height],
-                    safe_ppp,
-                );
-                self.vrm_pipeline.render_offscreen(&mut encoder, model);
-                true
-            }
-            Some(AvatarRenderInput::TwoD { pack, pose }) => {
-                let logical_w = self.surface_config.width as f32 / safe_ppp;
-                let logical_h = self.surface_config.height as f32 / safe_ppp;
-                self.pack2d_pipeline.prepare(
-                    &self.device,
-                    &self.queue,
-                    pack,
-                    &pose,
-                    logical_w,
-                    logical_h,
-                );
-                false
-            }
-            None => false,
+        let draw_vrm = if let Some(AvatarRenderInput { model, snapshot }) = avatar {
+            self.vrm_pipeline.prepare(
+                &self.device,
+                &self.queue,
+                model,
+                snapshot,
+                [self.surface_config.width, self.surface_config.height],
+                safe_ppp,
+            );
+            self.vrm_pipeline.render_offscreen(&mut encoder, model);
+            true
+        } else {
+            false
         };
-        let draw_pack2d = matches!(avatar, Some(AvatarRenderInput::TwoD { .. }));
 
         for (id, image_delta) in &full_output.textures_delta.set {
             self.egui_renderer
@@ -2203,8 +1559,6 @@ impl NativeRenderer {
 
             if draw_vrm {
                 self.vrm_pipeline.render_blit(&mut pass);
-            } else if draw_pack2d {
-                self.pack2d_pipeline.render(&mut pass);
             }
 
             let mut pass_static = pass.forget_lifetime();
@@ -2227,10 +1581,8 @@ impl NativeRenderer {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use super::*;
-    use crate::avatar::pack2d::LoadedLayer2D;
 
     fn map_lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs
@@ -2320,74 +1672,6 @@ mod tests {
             Some(wgpu::TextureFormat::Bgra8UnormSrgb)
         );
         assert_eq!(select_surface_format(&[]), None);
-    }
-
-    #[test]
-    fn pack2d_contain_fit_matches_avatar_canvas_for_portrait_wide_and_narrow() {
-        let pack = LoadedAvatarPack2D {
-            id: 1,
-            name: "FullBody2D".to_string(),
-            canvas_width: 512.0,
-            canvas_height: 512.0,
-            layers: vec![LoadedLayer2D {
-                spec: Layer2DSpec {
-                    id: "layer".to_string(),
-                    file: "layer.png".to_string(),
-                    z_index: 0,
-                    role: Layer2DRole::Head,
-                    anchor: [0.5, 0.5],
-                    offset: [0.0, 0.0],
-                    scale: 1.0,
-                    eye_range: None,
-                    sway_factor: 0.0,
-                    emotion_filter: None,
-                    mouth_shape: None,
-                    blink_state: None,
-                },
-                width: 512,
-                height: 1024,
-                rgba: Arc::from([255_u8, 255, 255, 255]),
-            }],
-        };
-
-        let content_bounds = compute_pack_content_bounds(&pack);
-        let layer = &pack.layers[0];
-
-        // 1. Portrait 260x320: fits vertically (height 1024 is constraining)
-        let (scale_p, pivot_p, rect_p) = compute_custom_layer_placement_in_content(
-            [260.0, 320.0],
-            [pack.canvas_width, pack.canvas_height],
-            content_bounds,
-            [layer.width, layer.height],
-            &layer.spec,
-        );
-        assert!((scale_p - 320.0 / 1024.0).abs() < 1e-5);
-        assert!((pivot_p[1] + rect_p.y - 0.0).abs() < 1e-4);
-        assert!((pivot_p[1] + rect_p.y + rect_p.height - 320.0).abs() < 1e-4);
-
-        // 2. Wide landscape 800x320: fits vertically
-        let (scale_w, pivot_w, rect_w) = compute_custom_layer_placement_in_content(
-            [800.0, 320.0],
-            [pack.canvas_width, pack.canvas_height],
-            content_bounds,
-            [layer.width, layer.height],
-            &layer.spec,
-        );
-        assert!((scale_w - 320.0 / 1024.0).abs() < 1e-5);
-        assert!((pivot_w[1] + rect_w.y - 0.0).abs() < 1e-4);
-        assert!((pivot_w[1] + rect_w.y + rect_w.height - 320.0).abs() < 1e-4);
-
-        // 3. Narrow 100x500: fits horizontally
-        let (scale_n, pivot_n, rect_n) = compute_custom_layer_placement_in_content(
-            [100.0, 500.0],
-            [pack.canvas_width, pack.canvas_height],
-            content_bounds,
-            [layer.width, layer.height],
-            &layer.spec,
-        );
-        assert!((scale_n - 100.0 / 512.0).abs() < 1e-5);
-        assert!((pivot_n[0] + rect_n.x - 0.0).abs() < 1e-4);
-        assert!((pivot_n[0] + rect_n.x + rect_n.width - 100.0).abs() < 1e-4);
     }
 
     #[test]

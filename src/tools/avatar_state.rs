@@ -14,7 +14,7 @@ use crate::tools::{BoxFuture, Tool, ToolOutcome};
 pub const SET_AVATAR_STATE_TOOL_NAME: &str = "set_avatar_state";
 
 pub const AVATAR_STATE_SYSTEM_INSTRUCTION: &str = "\
-Em có một avatar 2D/3D sống động hiển thị trực tiếp trên màn hình máy tính của senpai. \
+Em có một avatar 3D VRM sống động hiển thị trực tiếp trên màn hình máy tính của senpai. \
 Hãy gọi công cụ set_avatar_state một cách tự nhiên khi cảm xúc, tâm trạng hoặc trạng thái hoạt động của em thực sự thay đổi \
 (ví dụ: happy, excited, thinking, focused, playful, surprised, concerned, confused, sad, neutral) \
 hoặc khi một cử chỉ đầu ngắn (nod, shake_head, tilt_head) phù hợp với câu nói. \

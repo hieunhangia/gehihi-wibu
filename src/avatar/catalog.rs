@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 
-use crate::avatar::pack2d::{LoadedAvatarPack2D, parse_manifest_json};
 use crate::avatar::vrm::VrmModel;
 
 pub const DEFAULT_AVATAR_DIR: &str = "avatars";
@@ -69,25 +68,13 @@ impl AvatarConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AvatarEntryKind {
-    CustomPack2D(PathBuf),
-    Vrm3D(PathBuf),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvatarEntry {
     pub label: String,
-    pub kind: AvatarEntryKind,
-}
-
-#[derive(Debug, Clone)]
-pub enum LoadedAvatarAsset {
-    Pack2D(Arc<LoadedAvatarPack2D>),
-    Vrm3D(Arc<VrmModel>),
+    pub path: PathBuf,
 }
 
 impl AvatarEntry {
-    /// Returns `true` if `query` matches this entry's label, file name/stem (VRM), or folder name (2D pack)
+    /// Returns `true` if `query` matches this entry's label or VRM file name/stem
     /// ASCII case-insensitively.
     pub fn matches_query(&self, query: &str) -> bool {
         let q = query.trim();
@@ -97,32 +84,22 @@ impl AvatarEntry {
         if self.label.eq_ignore_ascii_case(q) {
             return true;
         }
-        match &self.kind {
-            AvatarEntryKind::Vrm3D(path) => {
-                let name_matches = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.eq_ignore_ascii_case(q));
-                let stem_matches = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(q));
-                name_matches || stem_matches
-            }
-            AvatarEntryKind::CustomPack2D(dir) => dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case(q)),
-        }
+        let name_matches = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(q));
+        let stem_matches = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(q));
+        name_matches || stem_matches
     }
 
     /// Compares two entries by source identity, canonicalizing paths when possible.
     pub fn is_same_source(&self, other: &Self) -> bool {
-        match (&self.kind, &other.kind) {
-            (AvatarEntryKind::CustomPack2D(a), AvatarEntryKind::CustomPack2D(b))
-            | (AvatarEntryKind::Vrm3D(a), AvatarEntryKind::Vrm3D(b)) => paths_match(a, b),
-            _ => false,
-        }
+        paths_match(&self.path, &other.path)
     }
 }
 
@@ -136,28 +113,10 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn pack_label_from_dir(dir: &Path) -> String {
-    let manifest_path = dir.join("avatar.json");
-    if let Ok(raw) = fs::read_to_string(&manifest_path)
-        && let Ok(manifest) = parse_manifest_json(&raw)
-    {
-        let trimmed = manifest.name.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    dir.file_name()
-        .and_then(|n| n.to_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Pack 2D")
-        .to_string()
-}
-
-/// Classifies a filesystem path into a supported avatar catalog entry.
+/// Classifies a filesystem path into a supported 3D VRM avatar catalog entry.
 pub fn classify_avatar_path(path: &Path) -> Result<AvatarEntry> {
     if !path.exists() {
-        bail!("Không tìm thấy tệp hoặc thư mục avatar: {}", path.display());
+        bail!("Không tìm thấy tệp avatar: {}", path.display());
     }
 
     if path.is_file() {
@@ -175,40 +134,20 @@ pub fn classify_avatar_path(path: &Path) -> Result<AvatarEntry> {
                 .to_string();
             return Ok(AvatarEntry {
                 label,
-                kind: AvatarEntryKind::Vrm3D(path.to_path_buf()),
-            });
-        }
-
-        let is_avatar_json = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("avatar.json"));
-        if is_avatar_json && let Some(parent) = path.parent() {
-            let label = pack_label_from_dir(parent);
-            return Ok(AvatarEntry {
-                label,
-                kind: AvatarEntryKind::CustomPack2D(parent.to_path_buf()),
+                path: path.to_path_buf(),
             });
         }
 
         bail!(
-            "Định dạng tệp chưa được hỗ trợ (cần .vrm hoặc avatar.json): {}",
+            "Định dạng tệp chưa được hỗ trợ (chỉ hỗ trợ tệp .vrm): {}",
             path.display()
         );
     }
 
-    if path.is_dir() {
-        if path.join("avatar.json").is_file() {
-            let label = pack_label_from_dir(path);
-            return Ok(AvatarEntry {
-                label,
-                kind: AvatarEntryKind::CustomPack2D(path.to_path_buf()),
-            });
-        }
-        bail!("Thư mục không chứa tệp avatar.json");
-    }
-
-    bail!("Đường dẫn avatar không hợp lệ: {}", path.display());
+    bail!(
+        "Đường dẫn avatar phải là tệp .vrm hợp lệ: {}",
+        path.display()
+    );
 }
 
 #[derive(Debug, Clone, Default)]
@@ -217,8 +156,8 @@ pub struct AvatarCatalog {
 }
 
 impl AvatarCatalog {
-    /// Ensures `dir` exists (creating it if missing) and scans immediate `.vrm` files
-    /// and 2D pack subdirectories containing `avatar.json`, sorted deterministically.
+    /// Ensures `dir` exists (creating it if missing) and scans immediate `.vrm` files,
+    /// sorted deterministically.
     pub fn ensure_and_discover(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)
             .with_context(|| format!("Không thể tạo thư mục model \"{}\"", dir.display()))?;
@@ -232,15 +171,11 @@ impl AvatarCatalog {
         let mut discovered = Vec::new();
         for item in read_dir.flatten() {
             let path = item.path();
-            let is_candidate = if path.is_file() {
-                path.extension()
+            let is_candidate = path.is_file()
+                && path
+                    .extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("vrm"))
-            } else if path.is_dir() {
-                path.join("avatar.json").is_file()
-            } else {
-                false
-            };
+                    .is_some_and(|e| e.eq_ignore_ascii_case("vrm"));
 
             if is_candidate && let Ok(entry) = classify_avatar_path(&path) {
                 discovered.push(entry);
@@ -291,7 +226,7 @@ impl AvatarCatalog {
 
         match self.entries.len() {
             0 => Err(format!(
-                "Chưa có model nào trong thư mục \"{}\". Hãy thêm 1 file .vrm hoặc thư mục pack 2D (có avatar.json) vào đây nhé.",
+                "Chưa có model 3D VRM nào trong thư mục \"{}\". Hãy thêm 1 tệp .vrm vào đây nhé.",
                 dir.display()
             )),
             1 => Ok(&self.entries[0]),
@@ -340,23 +275,12 @@ impl AvatarCatalog {
 }
 
 fn entry_sort_path(entry: &AvatarEntry) -> String {
-    match &entry.kind {
-        AvatarEntryKind::CustomPack2D(p) | AvatarEntryKind::Vrm3D(p) => {
-            p.to_string_lossy().to_ascii_lowercase()
-        }
-    }
+    entry.path.to_string_lossy().to_ascii_lowercase()
 }
 
-/// Loads the avatar asset for a catalog entry.
-pub fn load_avatar_entry(entry: &AvatarEntry) -> Result<LoadedAvatarAsset> {
-    match &entry.kind {
-        AvatarEntryKind::CustomPack2D(dir) => {
-            LoadedAvatarPack2D::load_from_dir(dir).map(|p| LoadedAvatarAsset::Pack2D(Arc::new(p)))
-        }
-        AvatarEntryKind::Vrm3D(path) => {
-            VrmModel::load_from_path(path).map(|m| LoadedAvatarAsset::Vrm3D(Arc::new(m)))
-        }
-    }
+/// Loads the 3D VRM avatar model for a catalog entry.
+pub fn load_avatar_entry(entry: &AvatarEntry) -> Result<Arc<VrmModel>> {
+    VrmModel::load_from_path(&entry.path).map(Arc::new)
 }
 
 /// Formats avatar loading errors into concise, user-friendly Vietnamese messages.
@@ -370,9 +294,9 @@ pub fn format_avatar_load_error_vietnamese(label: &str, err: &anyhow::Error) -> 
         return format!("Không tìm thấy model \"{label}\". Bạn kiểm tra lại đường dẫn nhé.");
     }
 
-    if lower.contains("chưa được hỗ trợ") || lower.contains("không chứa tệp avatar.json") {
+    if lower.contains("chưa được hỗ trợ") || lower.contains("phải là tệp .vrm") {
         return format!(
-            "Định dạng \"{label}\" chưa hỗ trợ. Hãy chọn file .vrm hoặc thư mục pack 2D có avatar.json."
+            "Định dạng \"{label}\" chưa hỗ trợ. Hệ thống chỉ hỗ trợ tệp 3D VRM (.vrm)."
         );
     }
 
@@ -386,19 +310,7 @@ pub fn format_avatar_load_error_vietnamese(label: &str, err: &anyhow::Error) -> 
         );
     }
 
-    if lower.contains("avatar.json")
-        || lower.contains("manifest")
-        || lower.contains("layer")
-        || lower.contains("png")
-        || lower.contains("image")
-        || lower.contains("dimension")
-    {
-        return format!(
-            "Không thể tải pack 2D \"{label}\". Kiểm tra lại avatar.json và các ảnh PNG bên trong nhé."
-        );
-    }
-
-    format!("Không thể tải model \"{label}\". Bạn thử lại với file .vrm hoặc pack 2D hợp lệ nhé.")
+    format!("Không thể tải model 3D VRM \"{label}\". Bạn thử lại với tệp .vrm hợp lệ nhé.")
 }
 
 /// Formats an error message in Vietnamese when a 3D VRM avatar is missing its mandatory `idle.vrma`.
@@ -440,11 +352,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
-    }
-
-    fn write_tiny_png(path: &Path) {
-        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 200, 180, 255]));
-        img.save(path).unwrap();
     }
 
     fn build_minimal_vrm_bytes() -> Vec<u8> {
@@ -494,29 +401,6 @@ mod tests {
         glb
     }
 
-    fn write_sample_pack2d(dir: &Path, name: &str) {
-        fs::create_dir_all(dir).unwrap();
-        write_tiny_png(&dir.join("head.png"));
-        let manifest = serde_json::json!({
-            "version": 1,
-            "name": name,
-            "canvas_width": 64.0,
-            "canvas_height": 64.0,
-            "layers": [
-                {
-                    "id": "head",
-                    "file": "head.png",
-                    "role": "head"
-                }
-            ]
-        });
-        fs::write(
-            dir.join("avatar.json"),
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
-    }
-
     fn map_lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs
             .iter()
@@ -549,7 +433,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_avatar_path_handles_vrm_pack2d_manifest_and_rejects_invalid() {
+    fn classify_avatar_path_handles_vrm_and_rejects_invalid() {
         let tmp = TempDirGuard::new("classify");
 
         // Mixed-case .VRM file
@@ -557,32 +441,28 @@ mod tests {
         fs::write(&vrm_path, build_minimal_vrm_bytes()).unwrap();
         let vrm_entry = classify_avatar_path(&vrm_path).unwrap();
         assert_eq!(vrm_entry.label, "MikaChan");
-        assert!(matches!(vrm_entry.kind, AvatarEntryKind::Vrm3D(_)));
-
-        // 2D pack folder and direct avatar.json file
-        let pack_dir = tmp.path.join("chibi_pack");
-        write_sample_pack2d(&pack_dir, "Chibi Sora");
-        let dir_entry = classify_avatar_path(&pack_dir).unwrap();
-        assert_eq!(dir_entry.label, "Chibi Sora");
-        assert!(matches!(dir_entry.kind, AvatarEntryKind::CustomPack2D(_)));
-
-        let manifest_entry = classify_avatar_path(&pack_dir.join("avatar.json")).unwrap();
-        assert_eq!(manifest_entry.label, "Chibi Sora");
-        assert!(dir_entry.is_same_source(&manifest_entry));
+        assert_eq!(vrm_entry.path, vrm_path);
 
         // Reject missing path
         let missing = tmp.path.join("does_not_exist.vrm");
         assert!(classify_avatar_path(&missing).is_err());
 
-        // Reject unsupported file extension
+        // Reject unsupported file extensions (including legacy avatar.json)
         let txt_path = tmp.path.join("notes.txt");
         fs::write(&txt_path, "hello").unwrap();
         assert!(classify_avatar_path(&txt_path).is_err());
 
-        // Reject directory without avatar.json
+        let legacy_dir = tmp.path.join("legacy_folder");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let manifest_path = legacy_dir.join("avatar.json");
+        fs::write(&manifest_path, "{}").unwrap();
+        assert!(classify_avatar_path(&manifest_path).is_err());
+
+        // Reject directories (both empty and containing avatar.json)
         let empty_dir = tmp.path.join("empty_folder");
         fs::create_dir_all(&empty_dir).unwrap();
         assert!(classify_avatar_path(&empty_dir).is_err());
+        assert!(classify_avatar_path(&legacy_dir).is_err());
     }
 
     #[test]
@@ -597,17 +477,19 @@ mod tests {
         assert_eq!(empty_catalog.len(), 0);
         assert!(empty_catalog.is_empty());
 
-        // Populated dir with .vrm, 2D pack, and unrelated files
+        // Populated dir with .vrm files, unrelated files, and a subdirectory (ignored)
         let models_dir = tmp.path.join("avatars");
         fs::create_dir_all(&models_dir).unwrap();
-        let beta_vrm = models_dir.join("Beta.vrm");
-        fs::write(&beta_vrm, build_minimal_vrm_bytes()).unwrap();
-        write_sample_pack2d(&models_dir.join("alpha_dir"), "Alpha 2D");
+        fs::write(models_dir.join("Beta.vrm"), build_minimal_vrm_bytes()).unwrap();
+        fs::write(models_dir.join("Alpha.vrm"), build_minimal_vrm_bytes()).unwrap();
         fs::write(models_dir.join("readme.txt"), "ignored").unwrap();
+        let subdir = models_dir.join("ignored_subdir");
+        fs::create_dir_all(&subdir).unwrap();
+        fs::write(subdir.join("avatar.json"), "{}").unwrap();
 
         let catalog = AvatarCatalog::ensure_and_discover(&models_dir).unwrap();
         assert_eq!(catalog.len(), 2);
-        assert_eq!(catalog.entries()[0].label, "Alpha 2D");
+        assert_eq!(catalog.entries()[0].label, "Alpha");
         assert_eq!(catalog.entries()[1].label, "Beta");
     }
 
@@ -621,7 +503,7 @@ mod tests {
         let err_empty = empty_catalog
             .resolve_selected_entry(None, &empty_dir)
             .unwrap_err();
-        assert!(err_empty.contains("Chưa có model nào"));
+        assert!(err_empty.contains("Chưa có model 3D VRM nào"));
 
         // 1 model + None -> Ok (auto-selected)
         let one_dir = tmp.path.join("one_avatar");
@@ -658,21 +540,21 @@ mod tests {
         let two_dir = tmp.path.join("two_avatars");
         fs::create_dir_all(&two_dir).unwrap();
         fs::write(two_dir.join("Beta.vrm"), build_minimal_vrm_bytes()).unwrap();
-        write_sample_pack2d(&two_dir.join("alpha_folder"), "Alpha 2D");
+        fs::write(two_dir.join("Alpha.vrm"), build_minimal_vrm_bytes()).unwrap();
         let two_catalog = AvatarCatalog::ensure_and_discover(&two_dir).unwrap();
 
         let err_multi = two_catalog.resolve_selected_entry(None, &two_dir).unwrap_err();
-        assert!(err_multi.contains("Alpha 2D"));
+        assert!(err_multi.contains("Alpha"));
         assert!(err_multi.contains("Beta"));
         assert!(err_multi.contains("GEHIHI_AVATAR_MODEL"));
 
-        // 2 models + matching query by folder name / label / filename -> Ok
+        // 2 models + matching query by stem / filename -> Ok
         assert_eq!(
             two_catalog
-                .resolve_selected_entry(Some("ALPHA_FOLDER"), &two_dir)
+                .resolve_selected_entry(Some("ALPHA"), &two_dir)
                 .unwrap()
                 .label,
-            "Alpha 2D"
+            "Alpha"
         );
         assert_eq!(
             two_catalog
@@ -684,28 +566,26 @@ mod tests {
     }
 
     #[test]
-    fn load_avatar_entry_loads_pack2d_and_minimal_vrm() {
+    fn load_avatar_entry_loads_minimal_vrm() {
         let tmp = TempDirGuard::new("load");
-
-        let pack_dir = tmp.path.join("pack");
-        write_sample_pack2d(&pack_dir, "Test Pack");
-        let pack_entry = classify_avatar_path(&pack_dir).unwrap();
-        match load_avatar_entry(&pack_entry).unwrap() {
-            LoadedAvatarAsset::Pack2D(pack) => {
-                assert_eq!(pack.name, "Test Pack");
-                assert_eq!(pack.layers.len(), 1);
-            }
-            other => panic!("expected Pack2D, got {other:?}"),
-        }
 
         let vrm_path = tmp.path.join("mini.vrm");
         fs::write(&vrm_path, build_minimal_vrm_bytes()).unwrap();
         let vrm_entry = classify_avatar_path(&vrm_path).unwrap();
-        match load_avatar_entry(&vrm_entry).unwrap() {
-            LoadedAvatarAsset::Vrm3D(model) => {
-                assert_eq!(model.name, "CatalogTestVrm");
-            }
-            other => panic!("expected Vrm3D, got {other:?}"),
-        }
+        let model = load_avatar_entry(&vrm_entry).unwrap();
+        assert_eq!(model.name, "CatalogTestVrm");
+    }
+
+    #[test]
+    fn format_avatar_load_error_vietnamese_is_vrm_only() {
+        let unsupported = anyhow::anyhow!("Định dạng tệp chưa được hỗ trợ (chỉ hỗ trợ tệp .vrm)");
+        let msg_unsupported = format_avatar_load_error_vietnamese("ModelA", &unsupported);
+        assert!(msg_unsupported.contains("3D VRM"));
+        assert!(!msg_unsupported.contains("2D"));
+
+        let generic = anyhow::anyhow!("some generic error");
+        let msg_generic = format_avatar_load_error_vietnamese("ModelB", &generic);
+        assert!(msg_generic.contains("3D VRM"));
+        assert!(!msg_generic.contains("2D"));
     }
 }

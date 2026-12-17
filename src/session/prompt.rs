@@ -85,18 +85,21 @@ mod tests {
         let now = Local.with_ymd_and_hms(2026, 12, 14, 11, 15, 0).unwrap();
 
         let active_proactive = build_effective_system_instruction(&tools, now, true, true);
-        assert!(active_proactive.contains("SCREEN OFF"));
+        assert!(active_proactive.contains(SCREEN_ACTIVE_BASE_GUIDANCE));
         assert!(active_proactive.contains("ĐANG ĐƯỢC CHIA SẺ"));
         assert!(active_proactive.contains(SCREEN_ACTIVE_PROACTIVE_GUIDANCE));
+        assert!(!active_proactive.contains(SCREEN_INACTIVE_GUIDANCE));
 
         let active_quiet = build_effective_system_instruction(&tools, now, false, true);
-        assert!(active_quiet.contains("SCREEN OFF"));
+        assert!(active_quiet.contains(SCREEN_ACTIVE_BASE_GUIDANCE));
         assert!(active_quiet.contains("ĐANG ĐƯỢC CHIA SẺ"));
         assert!(!active_quiet.contains(SCREEN_ACTIVE_PROACTIVE_GUIDANCE));
+        assert!(!active_quiet.contains(SCREEN_INACTIVE_GUIDANCE));
 
         let inactive_proactive = build_effective_system_instruction(&tools, now, true, false);
-        assert!(inactive_proactive.contains("SCREEN OFF"));
+        assert!(inactive_proactive.contains(SCREEN_INACTIVE_GUIDANCE));
         assert!(inactive_proactive.contains("ĐANG TẮT"));
+        assert!(!inactive_proactive.contains(SCREEN_ACTIVE_BASE_GUIDANCE));
         assert!(!inactive_proactive.contains(SCREEN_ACTIVE_PROACTIVE_GUIDANCE));
     }
 
@@ -129,8 +132,8 @@ mod tests {
 
         let with_type_text = build_effective_system_instruction(&with_tools, now, true, true);
         assert!(with_type_text.contains(TYPE_TEXT_TOOL_NAME));
-        assert!(with_type_text.contains("KHÔNG tự ý gọi type_text"));
+        assert!(with_type_text.contains("Chỉ gọi công cụ type_text khi người dùng trực tiếp nhờ"));
         assert!(with_type_text.contains("KHÔNG hỏi xác nhận lại"));
-        assert!(with_type_text.contains("không bao giờ tự bấm Enter"));
+        assert!(with_type_text.contains("KHÔNG đưa ký tự xuống dòng/Enter"));
     }
 }

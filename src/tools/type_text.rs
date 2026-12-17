@@ -206,8 +206,9 @@ mod tests {
 
         let instruction = tool.system_instruction().unwrap();
         assert!(instruction.contains("type_text"));
-        assert!(instruction.contains("KHÔNG tự ý gọi"));
+        assert!(instruction.contains("Chỉ gọi công cụ type_text khi người dùng trực tiếp nhờ"));
         assert!(instruction.contains("KHÔNG hỏi xác nhận lại"));
+        assert!(instruction.contains("KHÔNG đưa ký tự xuống dòng/Enter"));
 
         assert_eq!(tool.busy_status_text(), TYPE_TEXT_BUSY_STATUS_TEXT);
         assert!(!tool.busy_status_text().is_empty());
