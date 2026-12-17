@@ -1,3 +1,4 @@
+pub mod assets;
 pub mod formats;
 pub mod humanoid;
 pub mod lipsync;
@@ -7,6 +8,8 @@ pub mod pose_engine;
 pub mod rig;
 pub mod spring;
 pub mod state;
+
+pub use assets::AssetResolver;
 
 pub use formats::vrm::{VrmLoader, VrmVersion, load_vrm_from_bytes, load_vrm_from_path};
 pub use formats::vrma::{

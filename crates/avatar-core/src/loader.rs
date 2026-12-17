@@ -51,6 +51,14 @@ impl AvatarLoaderRegistry {
             .map(|loader| loader.as_ref())
     }
 
+    pub fn can_load_path(&self, path: &Path) -> bool {
+        self.find_loader(path).is_some()
+    }
+
+    pub fn format_name_for_path(&self, path: &Path) -> Option<&'static str> {
+        self.find_loader(path).map(|l| l.format_name())
+    }
+
     pub fn load_from_path(&self, path: &Path) -> Result<AvatarModel> {
         let Some(loader) = self.find_loader(path) else {
             bail!(
@@ -153,7 +161,14 @@ mod tests {
         let vrm_loader = registry.find_loader(Path::new("character.VRM"));
         assert!(vrm_loader.is_some());
         assert_eq!(vrm_loader.unwrap().format_name(), "VRM");
+        assert!(registry.can_load_path(Path::new("character.VRM")));
+        assert_eq!(
+            registry.format_name_for_path(Path::new("character.VRM")),
+            Some("VRM")
+        );
         assert!(registry.find_loader(Path::new("character.obj")).is_none());
+        assert!(!registry.can_load_path(Path::new("character.obj")));
+        assert_eq!(registry.format_name_for_path(Path::new("character.obj")), None);
 
         let tmp = TempDirGuard::new("dispatch");
         let vrm_path = tmp.path.join("test.vrm");

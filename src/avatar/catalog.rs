@@ -67,34 +67,78 @@ impl AvatarConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AvatarSourceKind {
+    Vrm,
+    Pmx,
+}
+
+impl AvatarSourceKind {
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        if ext.eq_ignore_ascii_case("vrm") {
+            Some(Self::Vrm)
+        } else if ext.eq_ignore_ascii_case("pmx") {
+            Some(Self::Pmx)
+        } else {
+            None
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Vrm => "VRM",
+            Self::Pmx => "PMX",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvatarEntry {
     pub label: String,
     pub path: PathBuf,
+    pub kind: AvatarSourceKind,
 }
 
 impl AvatarEntry {
-    /// Returns `true` if `query` matches this entry's label or VRM file name/stem
-    /// ASCII case-insensitively.
+    /// Returns `true` if `query` matches this entry's label, file name/stem,
+    /// or `<parent_dir>/<file_name|file_stem>` ASCII case-insensitively.
     pub fn matches_query(&self, query: &str) -> bool {
-        let q = query.trim();
+        let q = query.trim().replace('\\', "/");
         if q.is_empty() {
             return false;
         }
-        if self.label.eq_ignore_ascii_case(q) {
+        if self.label.eq_ignore_ascii_case(&q) {
             return true;
         }
-        let name_matches = self
+
+        let file_name = self.path.file_name().and_then(|n| n.to_str());
+        let file_stem = self.path.file_stem().and_then(|s| s.to_str());
+        if file_name.is_some_and(|n| n.eq_ignore_ascii_case(&q))
+            || file_stem.is_some_and(|s| s.eq_ignore_ascii_case(&q))
+        {
+            return true;
+        }
+
+        if let Some(parent_name) = self
             .path
-            .file_name()
+            .parent()
+            .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case(q));
-        let stem_matches = self
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case(q));
-        name_matches || stem_matches
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(name) = file_name
+                && format!("{parent_name}/{name}").eq_ignore_ascii_case(&q)
+            {
+                return true;
+            }
+            if let Some(stem) = file_stem
+                && format!("{parent_name}/{stem}").eq_ignore_ascii_case(&q)
+            {
+                return true;
+            }
+        }
+
+        false
     }
 
     /// Compares two entries by source identity, canonicalizing paths when possible.
@@ -113,39 +157,98 @@ fn paths_match(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Classifies a filesystem path into a supported 3D VRM avatar catalog entry.
+fn path_stem_or_fallback(path: &Path, fallback: &str) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback)
+        .to_string()
+}
+
+fn scan_immediate_pmx_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let read_dir = fs::read_dir(dir)
+        .with_context(|| format!("Không thể đọc thư mục model \"{}\"", dir.display()))?;
+    let mut pmx_files: Vec<(String, PathBuf)> = read_dir
+        .flatten()
+        .filter_map(|item| {
+            let path = item.path();
+            if !path.is_file() {
+                return None;
+            }
+            let is_pmx = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| AvatarSourceKind::from_extension(e) == Some(AvatarSourceKind::Pmx));
+            if !is_pmx {
+                return None;
+            }
+            let sort_key = item.file_name().to_string_lossy().to_ascii_lowercase();
+            Some((sort_key, path))
+        })
+        .collect();
+    pmx_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(pmx_files.into_iter().map(|(_, path)| path).collect())
+}
+
+/// Classifies a filesystem path into a supported 3D avatar catalog entry (`.vrm`, `.pmx`,
+/// or a model directory containing a single `.pmx` file).
 pub fn classify_avatar_path(path: &Path) -> Result<AvatarEntry> {
     if !path.exists() {
         bail!("Không tìm thấy tệp avatar: {}", path.display());
     }
 
     if path.is_file() {
-        let ext_is_vrm = path
+        if let Some(kind) = path
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("vrm"));
-        if ext_is_vrm {
-            let label = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("VRM 3D")
-                .to_string();
+            .and_then(AvatarSourceKind::from_extension)
+        {
+            let label = path_stem_or_fallback(path, "Avatar 3D");
             return Ok(AvatarEntry {
                 label,
                 path: path.to_path_buf(),
+                kind,
             });
         }
 
         bail!(
-            "Định dạng tệp chưa được hỗ trợ (chỉ hỗ trợ tệp .vrm): {}",
+            "Định dạng tệp chưa được hỗ trợ (chỉ hỗ trợ tệp .vrm hoặc .pmx): {}",
             path.display()
         );
     }
 
+    if path.is_dir() {
+        let pmx_files = scan_immediate_pmx_files(path)?;
+        return match pmx_files.len() {
+            0 => bail!(
+                "Đường dẫn avatar phải là tệp .vrm/.pmx hợp lệ hoặc thư mục chứa tệp .pmx: {}",
+                path.display()
+            ),
+            1 => {
+                let pmx_path = pmx_files.into_iter().next().unwrap();
+                let dir_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| path_stem_or_fallback(&pmx_path, "Avatar 3D"));
+                Ok(AvatarEntry {
+                    label: dir_name,
+                    path: pmx_path,
+                    kind: AvatarSourceKind::Pmx,
+                })
+            }
+            _ => bail!(
+                "Thư mục chứa nhiều tệp .pmx, vui lòng chỉ định rõ một tệp .pmx cụ thể: {}",
+                path.display()
+            ),
+        };
+    }
+
     bail!(
-        "Đường dẫn avatar phải là tệp .vrm hợp lệ: {}",
+        "Đường dẫn avatar phải là tệp .vrm/.pmx hợp lệ hoặc thư mục chứa tệp .pmx: {}",
         path.display()
     );
 }
@@ -156,7 +259,8 @@ pub struct AvatarCatalog {
 }
 
 impl AvatarCatalog {
-    /// Ensures `dir` exists (creating it if missing) and scans immediate `.vrm` files,
+    /// Ensures `dir` exists (creating it if missing) and scans immediate `.vrm`/`.pmx`
+    /// files as well as `.pmx` model subdirectories (skipping `animations/`),
     /// sorted deterministically.
     pub fn ensure_and_discover(dir: &Path) -> Result<Self> {
         fs::create_dir_all(dir)
@@ -171,14 +275,51 @@ impl AvatarCatalog {
         let mut discovered = Vec::new();
         for item in read_dir.flatten() {
             let path = item.path();
-            let is_candidate = path.is_file()
-                && path
+            if path.is_file() {
+                let is_supported = path
                     .extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("vrm"));
+                    .and_then(AvatarSourceKind::from_extension)
+                    .is_some();
+                if is_supported && let Ok(entry) = classify_avatar_path(&path) {
+                    discovered.push(entry);
+                }
+            } else if path.is_dir() {
+                let Some(subdir_name) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                if subdir_name.eq_ignore_ascii_case(avatar_core::DEFAULT_ANIMATIONS_SUBDIR) {
+                    continue;
+                }
 
-            if is_candidate && let Ok(entry) = classify_avatar_path(&path) {
-                discovered.push(entry);
+                let Ok(pmx_files) = scan_immediate_pmx_files(&path) else {
+                    continue;
+                };
+                match pmx_files.len() {
+                    0 => {}
+                    1 => {
+                        discovered.push(AvatarEntry {
+                            label: subdir_name.to_string(),
+                            path: pmx_files.into_iter().next().unwrap(),
+                            kind: AvatarSourceKind::Pmx,
+                        });
+                    }
+                    _ => {
+                        for pmx_file in pmx_files {
+                            let stem = path_stem_or_fallback(&pmx_file, "model");
+                            discovered.push(AvatarEntry {
+                                label: format!("{subdir_name}/{stem}"),
+                                path: pmx_file,
+                                kind: AvatarSourceKind::Pmx,
+                            });
+                        }
+                    }
+                }
             }
         }
 
@@ -203,7 +344,12 @@ impl AvatarCatalog {
         dir: &Path,
     ) -> Result<&'a AvatarEntry, String> {
         if let Some(name) = configured_model.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(entry) = self.entries.iter().find(|e| e.matches_query(name)) {
+            if let Some(entry) = self
+                .entries
+                .iter()
+                .find(|e| e.label.eq_ignore_ascii_case(name))
+                .or_else(|| self.entries.iter().find(|e| e.matches_query(name)))
+            {
                 return Ok(entry);
             }
             if self.entries.is_empty() {
@@ -226,7 +372,7 @@ impl AvatarCatalog {
 
         match self.entries.len() {
             0 => Err(format!(
-                "Chưa có model 3D VRM nào trong thư mục \"{}\". Hãy thêm 1 tệp .vrm vào đây nhé.",
+                "Chưa có model 3D (.vrm hoặc .pmx) nào trong thư mục \"{}\". Hãy thêm 1 tệp .vrm hoặc thư mục model .pmx vào đây nhé.",
                 dir.display()
             )),
             1 => Ok(&self.entries[0]),
@@ -296,9 +442,18 @@ pub fn format_avatar_load_error_vietnamese(label: &str, err: &anyhow::Error) -> 
         return format!("Không tìm thấy model \"{label}\". Bạn kiểm tra lại đường dẫn nhé.");
     }
 
-    if lower.contains("chưa được hỗ trợ") || lower.contains("phải là tệp .vrm") {
+    if lower.contains("chưa được hỗ trợ")
+        || lower.contains("phải là tệp .vrm")
+        || lower.contains("phải là tệp .pmx")
+    {
         return format!(
-            "Định dạng \"{label}\" chưa hỗ trợ. Hệ thống chỉ hỗ trợ tệp 3D VRM (.vrm)."
+            "Định dạng \"{label}\" chưa hỗ trợ. Hệ thống hỗ trợ tệp 3D VRM (.vrm) và PMX (.pmx)."
+        );
+    }
+
+    if lower.contains("pmx") || lower.contains("mmd") {
+        return format!(
+            "Không thể tải model 3D PMX \"{label}\". Tệp có thể bị hỏng, sai định dạng PMX hoặc thiếu texture đi kèm."
         );
     }
 
@@ -312,13 +467,13 @@ pub fn format_avatar_load_error_vietnamese(label: &str, err: &anyhow::Error) -> 
         );
     }
 
-    format!("Không thể tải model 3D VRM \"{label}\". Bạn thử lại với tệp .vrm hợp lệ nhé.")
+    format!("Không thể tải model 3D \"{label}\". Bạn thử lại với tệp .vrm hoặc .pmx hợp lệ nhé.")
 }
 
-/// Formats an error message in Vietnamese when a 3D VRM avatar is missing its mandatory `idle.vrma`.
+/// Formats an error message in Vietnamese when a 3D avatar is missing its mandatory `idle.vrma`.
 pub fn format_missing_vrma_idle_error_vietnamese(animations_dir: &Path) -> String {
     format!(
-        "Model 3D VRM bắt buộc phải có tệp hoạt ảnh \"idle.vrma\" trong thư mục \"{}\". Hãy đặt ít nhất tệp idle.vrma (chuẩn VRM Animation 1.0) vào thư mục này rồi khởi động lại ứng dụng.",
+        "Model 3D bắt buộc phải có tệp hoạt ảnh \"idle.vrma\" trong thư mục \"{}\". Hãy đặt ít nhất tệp idle.vrma (chuẩn VRM Animation 1.0) vào thư mục này rồi khởi động lại ứng dụng.",
         animations_dir.display()
     )
 }
@@ -435,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_avatar_path_handles_vrm_and_rejects_invalid() {
+    fn classify_avatar_path_handles_vrm_pmx_folders_and_rejects_invalid() {
         let tmp = TempDirGuard::new("classify");
 
         // Mixed-case .VRM file
@@ -444,6 +599,32 @@ mod tests {
         let vrm_entry = classify_avatar_path(&vrm_path).unwrap();
         assert_eq!(vrm_entry.label, "MikaChan");
         assert_eq!(vrm_entry.path, vrm_path);
+        assert_eq!(vrm_entry.kind, AvatarSourceKind::Vrm);
+
+        // Mixed-case .PMX file
+        let pmx_path = tmp.path.join("Kaito.PMX");
+        fs::write(&pmx_path, b"PMX ").unwrap();
+        let pmx_entry = classify_avatar_path(&pmx_path).unwrap();
+        assert_eq!(pmx_entry.label, "Kaito");
+        assert_eq!(pmx_entry.path, pmx_path);
+        assert_eq!(pmx_entry.kind, AvatarSourceKind::Pmx);
+
+        // Directory with 1 .pmx file -> label = dir name
+        let single_pmx_dir = tmp.path.join("miku_folder");
+        fs::create_dir_all(&single_pmx_dir).unwrap();
+        let single_pmx_file = single_pmx_dir.join("model.pmx");
+        fs::write(&single_pmx_file, b"PMX ").unwrap();
+        let dir_entry = classify_avatar_path(&single_pmx_dir).unwrap();
+        assert_eq!(dir_entry.label, "miku_folder");
+        assert_eq!(dir_entry.path, single_pmx_file);
+        assert_eq!(dir_entry.kind, AvatarSourceKind::Pmx);
+
+        // Directory with >1 .pmx files -> Err (must specify exact file)
+        let multi_pmx_dir = tmp.path.join("multi_pmx");
+        fs::create_dir_all(&multi_pmx_dir).unwrap();
+        fs::write(multi_pmx_dir.join("normal.pmx"), b"PMX ").unwrap();
+        fs::write(multi_pmx_dir.join("winter.pmx"), b"PMX ").unwrap();
+        assert!(classify_avatar_path(&multi_pmx_dir).is_err());
 
         // Reject missing path
         let missing = tmp.path.join("does_not_exist.vrm");
@@ -460,7 +641,7 @@ mod tests {
         fs::write(&manifest_path, "{}").unwrap();
         assert!(classify_avatar_path(&manifest_path).is_err());
 
-        // Reject directories (both empty and containing avatar.json)
+        // Reject empty or non-PMX directories
         let empty_dir = tmp.path.join("empty_folder");
         fs::create_dir_all(&empty_dir).unwrap();
         assert!(classify_avatar_path(&empty_dir).is_err());
@@ -468,7 +649,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_and_discover_auto_creates_missing_dir_and_returns_sorted_entries() {
+    fn ensure_and_discover_discovers_vrm_and_pmx_while_skipping_animations_and_empty_dirs() {
         let tmp = TempDirGuard::new("discover");
 
         // Missing dir -> auto-created and returns 0 entries
@@ -479,24 +660,56 @@ mod tests {
         assert_eq!(empty_catalog.len(), 0);
         assert!(empty_catalog.is_empty());
 
-        // Populated dir with .vrm files, unrelated files, and a subdirectory (ignored)
+        // Populated dir with .vrm, immediate .pmx, single-PMX subdir, multi-PMX subdir,
+        // reserved animations/ dir (with a stray .pmx inside), and legacy empty/non-PMX dir.
         let models_dir = tmp.path.join("avatars");
         fs::create_dir_all(&models_dir).unwrap();
         fs::write(models_dir.join("Beta.vrm"), build_minimal_vrm_bytes()).unwrap();
         fs::write(models_dir.join("Alpha.vrm"), build_minimal_vrm_bytes()).unwrap();
+        fs::write(models_dir.join("SoloPmx.pmx"), b"PMX ").unwrap();
         fs::write(models_dir.join("readme.txt"), "ignored").unwrap();
-        let subdir = models_dir.join("ignored_subdir");
-        fs::create_dir_all(&subdir).unwrap();
-        fs::write(subdir.join("avatar.json"), "{}").unwrap();
+
+        let single_subdir = models_dir.join("rin");
+        fs::create_dir_all(&single_subdir).unwrap();
+        fs::write(single_subdir.join("Rin_Act2.PMX"), b"PMX ").unwrap();
+
+        let multi_subdir = models_dir.join("miku");
+        fs::create_dir_all(&multi_subdir).unwrap();
+        fs::write(multi_subdir.join("winter.pmx"), b"PMX ").unwrap();
+        fs::write(multi_subdir.join("normal.pmx"), b"PMX ").unwrap();
+
+        // Reserved animations directory MUST be skipped even if a .pmx is inside
+        let anim_dir = models_dir.join(avatar_core::DEFAULT_ANIMATIONS_SUBDIR);
+        fs::create_dir_all(&anim_dir).unwrap();
+        fs::write(anim_dir.join("stray.pmx"), b"PMX ").unwrap();
+
+        // Legacy/empty directories are silently ignored
+        let legacy_subdir = models_dir.join("ignored_subdir");
+        fs::create_dir_all(&legacy_subdir).unwrap();
+        fs::write(legacy_subdir.join("avatar.json"), "{}").unwrap();
+        fs::create_dir_all(models_dir.join("empty_subdir")).unwrap();
 
         let catalog = AvatarCatalog::ensure_and_discover(&models_dir).unwrap();
-        assert_eq!(catalog.len(), 2);
-        assert_eq!(catalog.entries()[0].label, "Alpha");
-        assert_eq!(catalog.entries()[1].label, "Beta");
+        let labels_and_kinds: Vec<(&str, AvatarSourceKind)> = catalog
+            .entries()
+            .iter()
+            .map(|e| (e.label.as_str(), e.kind))
+            .collect();
+        assert_eq!(
+            labels_and_kinds,
+            vec![
+                ("Alpha", AvatarSourceKind::Vrm),
+                ("Beta", AvatarSourceKind::Vrm),
+                ("miku/normal", AvatarSourceKind::Pmx),
+                ("miku/winter", AvatarSourceKind::Pmx),
+                ("rin", AvatarSourceKind::Pmx),
+                ("SoloPmx", AvatarSourceKind::Pmx),
+            ]
+        );
     }
 
     #[test]
-    fn resolve_selected_entry_enforces_strict_selection_rules() {
+    fn resolve_selected_entry_enforces_strict_selection_and_exact_label_precedence() {
         let tmp = TempDirGuard::new("resolve");
         let empty_dir = tmp.path.join("empty_avatars");
         let empty_catalog = AvatarCatalog::ensure_and_discover(&empty_dir).unwrap();
@@ -505,7 +718,7 @@ mod tests {
         let err_empty = empty_catalog
             .resolve_selected_entry(None, &empty_dir)
             .unwrap_err();
-        assert!(err_empty.contains("Chưa có model 3D VRM nào"));
+        assert!(err_empty.contains("Chưa có model 3D (.vrm hoặc .pmx) nào"));
 
         // 1 model + None -> Ok (auto-selected)
         let one_dir = tmp.path.join("one_avatar");
@@ -565,6 +778,32 @@ mod tests {
                 .label,
             "Beta"
         );
+
+        // Exact label precedence: "a_other" has "miku.pmx", while folder "miku" has "model.pmx".
+        // Querying "miku" must select the folder with label "miku" over "a_other/miku.pmx".
+        let prec_dir = tmp.path.join("precedence");
+        fs::create_dir_all(prec_dir.join("a_other")).unwrap();
+        fs::write(prec_dir.join("a_other").join("miku.pmx"), b"PMX ").unwrap();
+        fs::create_dir_all(prec_dir.join("miku")).unwrap();
+        fs::write(prec_dir.join("miku").join("model.pmx"), b"PMX ").unwrap();
+
+        let prec_catalog = AvatarCatalog::ensure_and_discover(&prec_dir).unwrap();
+        let selected_miku = prec_catalog
+            .resolve_selected_entry(Some("miku"), &prec_dir)
+            .unwrap();
+        assert_eq!(selected_miku.label, "miku");
+        assert!(selected_miku.path.ends_with("model.pmx"));
+
+        // Parent/file query with Windows backslashes works too
+        let selected_other = prec_catalog
+            .resolve_selected_entry(Some(r"a_other\miku.pmx"), &prec_dir)
+            .unwrap();
+        assert_eq!(selected_other.label, "a_other");
+
+        let selected_other_stem = prec_catalog
+            .resolve_selected_entry(Some("A_OTHER/MIKU"), &prec_dir)
+            .unwrap();
+        assert_eq!(selected_other_stem.label, "a_other");
     }
 
     #[test]
@@ -579,15 +818,29 @@ mod tests {
     }
 
     #[test]
-    fn format_avatar_load_error_vietnamese_is_vrm_only() {
-        let unsupported = anyhow::anyhow!("Định dạng tệp chưa được hỗ trợ (chỉ hỗ trợ tệp .vrm)");
+    fn format_avatar_load_error_vietnamese_handles_vrm_pmx_and_unsupported() {
+        let unsupported = anyhow::anyhow!(
+            "Định dạng tệp chưa được hỗ trợ (chỉ hỗ trợ tệp .vrm hoặc .pmx)"
+        );
         let msg_unsupported = format_avatar_load_error_vietnamese("ModelA", &unsupported);
-        assert!(msg_unsupported.contains("3D VRM"));
+        assert!(msg_unsupported.contains(".vrm"));
+        assert!(msg_unsupported.contains(".pmx"));
         assert!(!msg_unsupported.contains("2D"));
+
+        let pmx_err = anyhow::anyhow!("Invalid PMX magic header");
+        let msg_pmx = format_avatar_load_error_vietnamese("Miku", &pmx_err);
+        assert!(msg_pmx.contains("PMX"));
+        assert!(msg_pmx.contains("Miku"));
+
+        let vrm_err = anyhow::anyhow!("Broken glTF / VRM humanoid node");
+        let msg_vrm = format_avatar_load_error_vietnamese("Aria", &vrm_err);
+        assert!(msg_vrm.contains("VRM"));
+        assert!(msg_vrm.contains("Aria"));
 
         let generic = anyhow::anyhow!("some generic error");
         let msg_generic = format_avatar_load_error_vietnamese("ModelB", &generic);
-        assert!(msg_generic.contains("3D VRM"));
+        assert!(msg_generic.contains(".vrm"));
+        assert!(msg_generic.contains(".pmx"));
         assert!(!msg_generic.contains("2D"));
     }
 }
