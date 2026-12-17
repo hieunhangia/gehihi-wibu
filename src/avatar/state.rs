@@ -12,6 +12,10 @@ pub const MAX_EMOTION_DURATION_SEC: f32 = 15.0;
 const BLINK_DURATION_SEC: f32 = 0.22;
 const GESTURE_CROSSFADE_SEC: f32 = 0.22;
 const DEFAULT_SEED: u64 = 0x5EED_CAFE_1234_5678;
+const HEAD_YAW_GAZE_RAD: f32 = 0.65;
+const HEAD_PITCH_GAZE_RAD: f32 = 0.42;
+const HEAD_ROLL_GAZE_RAD: f32 = 0.14;
+const HEAD_SPRING_OMEGA: f32 = 8.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -533,14 +537,15 @@ impl AvatarAnimator {
 
         let gesture_out = self.step_gesture(dt);
 
-        let target_yaw = eye_target_x * 0.28 + body_sway * 0.035 + gesture_out.head_yaw;
+        let target_yaw = eye_target_x * HEAD_YAW_GAZE_RAD + body_sway * 0.035 + gesture_out.head_yaw;
         let target_pitch =
-            eye_target_y * 0.18 + (breath - 0.5) * 0.03 + gesture_out.head_pitch;
-        let target_roll = -eye_target_x * 0.06 + body_sway * 0.025 + gesture_out.head_roll;
+            eye_target_y * HEAD_PITCH_GAZE_RAD + (breath - 0.5) * 0.03 + gesture_out.head_pitch;
+        let target_roll =
+            -eye_target_x * HEAD_ROLL_GAZE_RAD + body_sway * 0.025 + gesture_out.head_roll;
 
-        let head_yaw = self.head_yaw_spring.step(target_yaw, 6.5, dt);
-        let head_pitch = self.head_pitch_spring.step(target_pitch, 6.5, dt);
-        let head_roll = self.head_roll_spring.step(target_roll, 6.5, dt);
+        let head_yaw = self.head_yaw_spring.step(target_yaw, HEAD_SPRING_OMEGA, dt);
+        let head_pitch = self.head_pitch_spring.step(target_pitch, HEAD_SPRING_OMEGA, dt);
+        let head_roll = self.head_roll_spring.step(target_roll, HEAD_SPRING_OMEGA, dt);
 
         self.step_emotions(dt);
         self.step_lip_sync(dt);
@@ -932,7 +937,7 @@ mod tests {
             pose = anim.step(dt);
         }
 
-        let norm_head_yaw = (pose.head_yaw / 0.28).clamp(-1.5, 1.5);
+        let norm_head_yaw = (pose.head_yaw / HEAD_YAW_GAZE_RAD).clamp(-1.5, 1.5);
         assert!(
             pose.eye_x > norm_head_yaw,
             "expected eye_x ({}) to lead normalized head_yaw ({})",
@@ -951,7 +956,9 @@ mod tests {
         );
         assert!((pose.eye_x - 1.0).abs() < 0.02);
         assert!((pose.eye_y - 0.5).abs() < 0.02);
-        assert!((pose.head_yaw - 0.28).abs() < 0.06);
+        assert!((pose.head_yaw - HEAD_YAW_GAZE_RAD).abs() < 0.06);
+        assert!((pose.head_pitch - 0.5 * HEAD_PITCH_GAZE_RAD).abs() < 0.06);
+        assert!((pose.head_roll + HEAD_ROLL_GAZE_RAD).abs() < 0.06);
     }
 
     #[test]

@@ -171,11 +171,11 @@ pub fn cursor_to_gaze_with_eye_uv(
 
     let dx = sample.x - ax;
     let dy_up = ay - sample.y;
-    let scale_x = (sample.screen_width * 0.45).max(320.0 * unit_scale);
-    let scale_y = (sample.screen_height * 0.45).max(240.0 * unit_scale);
+    let scale_x = (sample.screen_width * 0.36).max(260.0 * unit_scale);
+    let scale_y = (sample.screen_height * 0.36).max(200.0 * unit_scale);
 
-    let x = ((dx / scale_x) * 1.15).tanh().clamp(-1.0, 1.0);
-    let y = ((dy_up / scale_y) * 1.15).tanh().clamp(-1.0, 1.0);
+    let x = ((dx / scale_x) * 1.25).tanh().clamp(-1.0, 1.0);
+    let y = ((dy_up / scale_y) * 1.25).tanh().clamp(-1.0, 1.0);
 
     GazeTarget { x, y, active: true }
 }

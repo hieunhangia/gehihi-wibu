@@ -487,34 +487,57 @@ impl VrmPoseEngine {
 
         let has_eye_bones = calibration.bone_nodes[HumanoidBone::LeftEye.index()].is_some()
             || calibration.bone_nodes[HumanoidBone::RightEye.index()].is_some();
+        let has_neck_bone = calibration.bone_nodes[HumanoidBone::Neck.index()].is_some();
+        let (neck_share, head_share) = if has_neck_bone {
+            (0.35, 0.65)
+        } else {
+            (0.0, 1.0)
+        };
+        let torso_follow_bone = if calibration.bone_nodes[HumanoidBone::UpperChest.index()].is_some()
+        {
+            Some(HumanoidBone::UpperChest)
+        } else if calibration.bone_nodes[HumanoidBone::Chest.index()].is_some() {
+            Some(HumanoidBone::Chest)
+        } else {
+            None
+        };
 
         {
             let mut gaze = NormalizedPose::default();
-            gaze.set_bone(
-                HumanoidBone::Neck,
-                Quat::from_rotation_y(head_yaw * 0.35)
-                    * Quat::from_rotation_x(-head_pitch * 0.35)
-                    * Quat::from_rotation_z(-head_roll * 0.35),
-            );
+            let mut gaze_mask = BoneMask::from_bone(HumanoidBone::Head)
+                .union(BoneMask::EYES)
+                .union(BoneMask::JAW);
+
+            if let Some(torso_bone) = torso_follow_bone {
+                gaze.set_bone(
+                    torso_bone,
+                    Quat::from_rotation_y(head_yaw * 0.15)
+                        * Quat::from_rotation_x(-head_pitch * 0.10),
+                );
+                gaze_mask = gaze_mask.with(torso_bone);
+            }
+            if has_neck_bone {
+                gaze.set_bone(
+                    HumanoidBone::Neck,
+                    Quat::from_rotation_y(head_yaw * neck_share)
+                        * Quat::from_rotation_x(-head_pitch * neck_share)
+                        * Quat::from_rotation_z(-head_roll * neck_share),
+                );
+                gaze_mask = gaze_mask.with(HumanoidBone::Neck);
+            }
             gaze.set_bone(
                 HumanoidBone::Head,
-                Quat::from_rotation_y(head_yaw * 0.65)
-                    * Quat::from_rotation_x(-head_pitch * 0.65)
-                    * Quat::from_rotation_z(-head_roll * 0.65),
+                Quat::from_rotation_y(head_yaw * head_share)
+                    * Quat::from_rotation_x(-head_pitch * head_share)
+                    * Quat::from_rotation_z(-head_roll * head_share),
             );
             let eye_rot =
-                Quat::from_rotation_y(eye_x * 0.24) * Quat::from_rotation_x(-eye_y * 0.16);
+                Quat::from_rotation_y(eye_x * 0.30) * Quat::from_rotation_x(-eye_y * 0.20);
             gaze.set_bone(HumanoidBone::LeftEye, eye_rot);
             gaze.set_bone(HumanoidBone::RightEye, eye_rot);
             gaze.set_bone(HumanoidBone::Jaw, Quat::from_rotation_x(mouth_open * 0.14));
 
-            out.blend_additive(
-                &gaze,
-                1.0,
-                BoneMask::HEAD_NECK
-                    .union(BoneMask::EYES)
-                    .union(BoneMask::JAW),
-            );
+            out.blend_additive(&gaze, 1.0, gaze_mask);
         }
 
         let w = &pose.emotion_weights;
@@ -1301,5 +1324,63 @@ mod tests {
         }
         assert!(max_delta < 0.18, "unexpectedly large per-frame delta: {max_delta}");
         assert!(prev.abs_diff_eq(q_idle, 0.02));
+    }
+
+    #[test]
+    fn gaze_transfers_full_rotation_to_head_when_neck_missing_and_applies_torso_follow() {
+        let mut cal_no_neck = test_calibration();
+        cal_no_neck.bone_nodes[HumanoidBone::Neck.index()] = None;
+        cal_no_neck.bone_nodes[HumanoidBone::UpperChest.index()] = None;
+
+        let mut engine = VrmPoseEngine::new();
+        let mut lib = VrmaLibrary::new();
+        lib.insert(
+            "idle",
+            Arc::new(make_test_vrma_clip(
+                "idle",
+                1.0,
+                HumanoidBone::Hips,
+                Quat::IDENTITY,
+                Quat::IDENTITY,
+            )),
+        );
+        engine.set_vrma_library(Arc::new(lib));
+
+        let pose = AvatarPose {
+            head_yaw: 0.6,
+            head_pitch: 0.4,
+            head_roll: -0.1,
+            ..Default::default()
+        };
+
+        // Without Neck and UpperChest: Head receives 100%, Chest receives torso follow (0.15 yaw, 0.10 pitch)
+        let out_no_neck = engine.evaluate(&pose, &cal_no_neck, 1.0 / 60.0);
+        let expected_head = Quat::from_rotation_y(0.6)
+            * Quat::from_rotation_x(-0.4)
+            * Quat::from_rotation_z(0.1);
+        assert!(
+            out_no_neck.bone_rotations[HumanoidBone::Head.index()].abs_diff_eq(expected_head, 1e-4),
+            "expected Head to receive 100% gaze rotation when Neck is absent"
+        );
+        let expected_chest =
+            Quat::from_rotation_y(0.6 * 0.15) * Quat::from_rotation_x(-0.4 * 0.10);
+        assert!(
+            out_no_neck.bone_rotations[HumanoidBone::Chest.index()]
+                .abs_diff_eq(expected_chest, 1e-4),
+            "expected Chest fallback to receive subtle torso follow"
+        );
+
+        // With UpperChest present: UpperChest receives torso follow instead of Chest
+        let cal_full = test_calibration();
+        let out_full = engine.evaluate(&pose, &cal_full, 1.0 / 60.0);
+        assert!(
+            out_full.bone_rotations[HumanoidBone::UpperChest.index()]
+                .abs_diff_eq(expected_chest, 1e-4),
+            "expected UpperChest to receive subtle torso follow"
+        );
+        assert!(
+            out_full.bone_rotations[HumanoidBone::Chest.index()].abs_diff_eq(Quat::IDENTITY, 1e-5),
+            "expected Chest to stay untouched when UpperChest is mapped"
+        );
     }
 }
