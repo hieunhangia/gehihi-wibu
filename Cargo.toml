@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/avatar-core"]
+members = [".", "crates/avatar-core", "crates/avatar-wgpu"]
 resolver = "3"
 
 [package]
@@ -10,8 +10,8 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0"
 avatar-core = { path = "crates/avatar-core" }
+avatar-wgpu = { path = "crates/avatar-wgpu" }
 base64 = "0.23"
-bytemuck = { version = "1", features = ["derive"] }
 bytes = "1.10"
 chrono = "0.4"
 cpal = "0.18"
@@ -20,7 +20,6 @@ egui = { version = "0.33", default-features = false, features = ["default_fonts"
 egui-wgpu = { version = "0.33", default-features = false }
 egui-winit = { version = "0.33", default-features = false }
 futures-util = "0.3"
-glam = "0.29"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 raw-window-handle = "0.6"
 reqwest = { version = "0.13", features = ["json"] }

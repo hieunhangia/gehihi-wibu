@@ -231,6 +231,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "avatar-wgpu"
+version = "0.1.0"
+dependencies = [
+ "avatar-core",
+ "bytemuck",
+ "glam",
+ "wgpu",
+]
+
+[[package]]
 name = "aws-lc-rs"
 version = "1.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1256,8 +1266,8 @@ dependencies = [
  "anyhow",
  "ashpd",
  "avatar-core",
+ "avatar-wgpu",
  "base64",
- "bytemuck",
  "bytes",
  "chrono",
  "cpal",
@@ -1266,7 +1276,6 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "futures-util",
- "glam",
  "image",
  "pipewire",
  "raw-window-handle",

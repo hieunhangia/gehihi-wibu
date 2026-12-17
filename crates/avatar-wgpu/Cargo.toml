@@ -1,0 +1,10 @@
+[package]
+name = "avatar-wgpu"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+avatar-core = { path = "../avatar-core" }
+bytemuck = { version = "1", features = ["derive"] }
+glam = "0.29"
+wgpu = "27"
