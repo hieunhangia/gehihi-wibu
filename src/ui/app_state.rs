@@ -1146,4 +1146,431 @@ mod tests {
         );
         assert!(app.notice.is_none(), "expected no error notice");
     }
+
+    fn build_minimal_pmx_bytes_for_startup(texture_rel_path: &str) -> Vec<u8> {
+        use crate::avatar::formats::pmx::{
+            PmxBone, PmxBoneFlags, PmxBoneTail, PmxDocument, PmxEnvBlendMode, PmxHeader,
+            PmxMaterial, PmxMaterialFlags, PmxModelInfo, PmxMorph, PmxMorphKind, PmxSkinWeight,
+            PmxTextEncoding, PmxToonRef, PmxVertex, PmxVertexMorphOffset,
+        };
+
+        let f_rot = PmxBoneFlags(0x0002 | 0x0008 | 0x0010);
+        let doc = PmxDocument {
+            header: PmxHeader {
+                version: 2.0,
+                encoding: PmxTextEncoding::Utf8,
+                additional_vec4_count: 0,
+                vertex_index_size: 2,
+                texture_index_size: 1,
+                material_index_size: 1,
+                bone_index_size: 1,
+                morph_index_size: 1,
+                rigid_body_index_size: 1,
+            },
+            info: PmxModelInfo {
+                name_local: "ミク".to_string(),
+                name_universal: "MikuStartupTest".to_string(),
+                comment_local: String::new(),
+                comment_universal: String::new(),
+            },
+            vertices: vec![
+                PmxVertex {
+                    position: [-0.5, 18.0, -1.0],
+                    normal: [0.0, 0.0, -1.0],
+                    uv: [0.0, 0.0],
+                    skin: PmxSkinWeight::Bdef1 { bone: Some(1) },
+                    edge_scale: 1.0,
+                },
+                PmxVertex {
+                    position: [0.0, 19.0, -1.0],
+                    normal: [0.0, 0.0, -1.0],
+                    uv: [0.5, 1.0],
+                    skin: PmxSkinWeight::Bdef1 { bone: Some(1) },
+                    edge_scale: 1.0,
+                },
+                PmxVertex {
+                    position: [0.5, 18.0, -1.0],
+                    normal: [0.0, 0.0, -1.0],
+                    uv: [1.0, 0.0],
+                    skin: PmxSkinWeight::Bdef1 { bone: Some(1) },
+                    edge_scale: 1.0,
+                },
+            ],
+            indices: vec![0, 1, 2],
+            textures: vec![texture_rel_path.to_string()],
+            materials: vec![PmxMaterial {
+                name_local: "顔".to_string(),
+                name_universal: "Face".to_string(),
+                diffuse: [1.0, 1.0, 1.0, 1.0],
+                specular: [0.0; 3],
+                specular_strength: 0.0,
+                ambient: [0.6, 0.6, 0.6],
+                flags: PmxMaterialFlags(0x10),
+                edge_color: [0.1, 0.1, 0.1, 1.0],
+                edge_scale: 1.0,
+                texture_index: Some(0),
+                env_texture_index: None,
+                env_blend_mode: PmxEnvBlendMode::Disabled,
+                toon: PmxToonRef::Shared(0),
+                memo: String::new(),
+                index_count: 3,
+            }],
+            bones: vec![
+                PmxBone {
+                    name_local: "腰".to_string(),
+                    name_universal: "hips".to_string(),
+                    position: [0.0, 10.0, 0.0],
+                    parent_index: None,
+                    layer: 0,
+                    flags: f_rot,
+                    tail: PmxBoneTail::Offset([0.0, 1.0, 0.0]),
+                    inherit: None,
+                    fixed_axis: None,
+                    local_axes: None,
+                    external_parent_key: None,
+                    ik: None,
+                },
+                PmxBone {
+                    name_local: "頭".to_string(),
+                    name_universal: "head".to_string(),
+                    position: [0.0, 17.5, 0.0],
+                    parent_index: Some(0),
+                    layer: 0,
+                    flags: f_rot,
+                    tail: PmxBoneTail::Offset([0.0, 2.0, 0.0]),
+                    inherit: None,
+                    fixed_axis: None,
+                    local_axes: None,
+                    external_parent_key: None,
+                    ik: None,
+                },
+                PmxBone {
+                    name_local: "左目".to_string(),
+                    name_universal: "eye_L".to_string(),
+                    position: [0.4, 18.5, -0.8],
+                    parent_index: Some(1),
+                    layer: 0,
+                    flags: f_rot,
+                    tail: PmxBoneTail::Offset([0.0, 0.0, -0.5]),
+                    inherit: None,
+                    fixed_axis: None,
+                    local_axes: None,
+                    external_parent_key: None,
+                    ik: None,
+                },
+                PmxBone {
+                    name_local: "右目".to_string(),
+                    name_universal: "eye_R".to_string(),
+                    position: [-0.4, 18.5, -0.8],
+                    parent_index: Some(1),
+                    layer: 0,
+                    flags: f_rot,
+                    tail: PmxBoneTail::Offset([0.0, 0.0, -0.5]),
+                    inherit: None,
+                    fixed_axis: None,
+                    local_axes: None,
+                    external_parent_key: None,
+                    ik: None,
+                },
+            ],
+            morphs: vec![
+                PmxMorph {
+                    name_local: "あ".to_string(),
+                    name_universal: "a".to_string(),
+                    panel: 3,
+                    kind: PmxMorphKind::Vertex(vec![PmxVertexMorphOffset {
+                        vertex_index: 0,
+                        translation: [0.0, -0.5, -0.25],
+                    }]),
+                },
+                PmxMorph {
+                    name_local: "笑い".to_string(),
+                    name_universal: "happy".to_string(),
+                    panel: 2,
+                    kind: PmxMorphKind::Vertex(vec![PmxVertexMorphOffset {
+                        vertex_index: 2,
+                        translation: [0.25, 0.5, 0.0],
+                    }]),
+                },
+            ],
+            rigid_bodies: Vec::new(),
+            joints: Vec::new(),
+        };
+
+        let mut buf = Vec::new();
+        let push_i32 = |b: &mut Vec<u8>, v: i32| b.extend_from_slice(&v.to_le_bytes());
+        let push_f32 = |b: &mut Vec<u8>, v: f32| b.extend_from_slice(&v.to_le_bytes());
+        let push_vec2 = |b: &mut Vec<u8>, v: [f32; 2]| {
+            push_f32(b, v[0]);
+            push_f32(b, v[1]);
+        };
+        let push_vec3 = |b: &mut Vec<u8>, v: [f32; 3]| {
+            push_f32(b, v[0]);
+            push_f32(b, v[1]);
+            push_f32(b, v[2]);
+        };
+        let push_vec4 = |b: &mut Vec<u8>, v: [f32; 4]| {
+            push_f32(b, v[0]);
+            push_f32(b, v[1]);
+            push_f32(b, v[2]);
+            push_f32(b, v[3]);
+        };
+        let push_text = |b: &mut Vec<u8>, s: &str| {
+            let bytes = s.as_bytes();
+            push_i32(b, bytes.len() as i32);
+            b.extend_from_slice(bytes);
+        };
+        let push_i8_opt = |b: &mut Vec<u8>, v: Option<usize>| match v {
+            Some(idx) => b.push(idx as u8),
+            None => b.push(0xFF),
+        };
+
+        buf.extend_from_slice(b"PMX ");
+        push_f32(&mut buf, 2.0);
+        buf.extend_from_slice(&[8, 1, 0, 2, 1, 1, 1, 1, 1]);
+        push_text(&mut buf, &doc.info.name_local);
+        push_text(&mut buf, &doc.info.name_universal);
+        push_text(&mut buf, &doc.info.comment_local);
+        push_text(&mut buf, &doc.info.comment_universal);
+
+        push_i32(&mut buf, doc.vertices.len() as i32);
+        for v in &doc.vertices {
+            push_vec3(&mut buf, v.position);
+            push_vec3(&mut buf, v.normal);
+            push_vec2(&mut buf, v.uv);
+            match v.skin {
+                PmxSkinWeight::Bdef1 { bone } => {
+                    buf.push(0);
+                    push_i8_opt(&mut buf, bone);
+                }
+                _ => unreachable!(),
+            }
+            push_f32(&mut buf, v.edge_scale);
+        }
+
+        push_i32(&mut buf, doc.indices.len() as i32);
+        for &idx in &doc.indices {
+            buf.extend_from_slice(&(idx as u16).to_le_bytes());
+        }
+
+        push_i32(&mut buf, doc.textures.len() as i32);
+        for tex in &doc.textures {
+            push_text(&mut buf, tex);
+        }
+
+        push_i32(&mut buf, doc.materials.len() as i32);
+        for mat in &doc.materials {
+            push_text(&mut buf, &mat.name_local);
+            push_text(&mut buf, &mat.name_universal);
+            push_vec4(&mut buf, mat.diffuse);
+            push_vec3(&mut buf, mat.specular);
+            push_f32(&mut buf, mat.specular_strength);
+            push_vec3(&mut buf, mat.ambient);
+            buf.push(mat.flags.0);
+            push_vec4(&mut buf, mat.edge_color);
+            push_f32(&mut buf, mat.edge_scale);
+            push_i8_opt(&mut buf, mat.texture_index);
+            push_i8_opt(&mut buf, mat.env_texture_index);
+            buf.push(0);
+            buf.push(1);
+            buf.push(0);
+            push_text(&mut buf, &mat.memo);
+            push_i32(&mut buf, mat.index_count as i32);
+        }
+
+        push_i32(&mut buf, doc.bones.len() as i32);
+        for b in &doc.bones {
+            push_text(&mut buf, &b.name_local);
+            push_text(&mut buf, &b.name_universal);
+            push_vec3(&mut buf, b.position);
+            push_i8_opt(&mut buf, b.parent_index);
+            push_i32(&mut buf, b.layer);
+            buf.extend_from_slice(&b.flags.0.to_le_bytes());
+            match b.tail {
+                PmxBoneTail::Offset(off) => push_vec3(&mut buf, off),
+                PmxBoneTail::Bone(idx) => push_i8_opt(&mut buf, idx),
+            }
+        }
+
+        push_i32(&mut buf, doc.morphs.len() as i32);
+        for m in &doc.morphs {
+            push_text(&mut buf, &m.name_local);
+            push_text(&mut buf, &m.name_universal);
+            buf.push(m.panel);
+            match &m.kind {
+                PmxMorphKind::Vertex(offs) => {
+                    buf.push(1);
+                    push_i32(&mut buf, offs.len() as i32);
+                    for o in offs {
+                        buf.extend_from_slice(&(o.vertex_index as u16).to_le_bytes());
+                        push_vec3(&mut buf, o.translation);
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        push_i32(&mut buf, 0); // display frames
+        push_i32(&mut buf, 0); // rigid bodies
+        push_i32(&mut buf, 0); // joints
+        buf
+    }
+
+    fn write_pmx_folder_fixture(root: &Path, with_idle_vrma: bool) {
+        let miku_dir = root.join("miku");
+        let tex_dir = miku_dir.join("tex");
+        fs::create_dir_all(&tex_dir).unwrap();
+
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([240, 210, 200, 255]));
+        img.write_to(
+            &mut fs::File::create(tex_dir.join("face.png")).unwrap(),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+
+        fs::write(
+            miku_dir.join("miku.pmx"),
+            build_minimal_pmx_bytes_for_startup("tex/face.png"),
+        )
+        .unwrap();
+
+        if with_idle_vrma {
+            let anim_dir = root.join("animations");
+            fs::create_dir_all(&anim_dir).unwrap();
+            fs::write(
+                anim_dir.join("idle.vrma"),
+                build_minimal_idle_vrma_bytes_for_startup(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn startup_pmx_folder_with_idle_vrma_mounts_and_tracks_cursor_and_lipsync() {
+        let tmp = TempDirGuard::new("pmx_with_idle_vrma");
+        write_pmx_folder_fixture(&tmp.path, true);
+
+        let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        assert!(app.notice.is_none(), "expected no error notice");
+        let initial_input = app
+            .render_input()
+            .expect("expected PMX backend to mount when idle.vrma is present");
+        assert_eq!(initial_input.model.format, crate::avatar::AvatarFormat::Pmx);
+        assert_eq!(initial_input.model.textures.len(), 1);
+
+        activate_test_app(&mut app);
+
+        app.handle_runtime_event(UiRuntimeEvent::PlaybackChanged {
+            run_id: 1,
+            playing: true,
+        });
+        app.handle_runtime_event(UiRuntimeEvent::OutputLipSync {
+            run_id: 1,
+            sample: LipSyncSample {
+                openness: 0.9,
+                vowels: crate::avatar::VowelWeights {
+                    aa: 1.0,
+                    ..Default::default()
+                },
+            },
+        });
+        app.handle_runtime_event(UiRuntimeEvent::AvatarCommand {
+            run_id: 1,
+            command: crate::avatar::AvatarStateCommand {
+                emotion: crate::avatar::AvatarEmotion::Happy,
+                intensity: 1.0,
+                gesture: crate::avatar::AvatarGesture::Nod,
+                duration_sec: 4.0,
+                animation_clip: None,
+            },
+        });
+        app.handle_runtime_event(UiRuntimeEvent::CursorSample(GlobalCursorSample {
+            x: 100.0,
+            y: 100.0,
+            screen_width: 1920.0,
+            screen_height: 1080.0,
+            coord_space: CursorCoordinateSpace::Physical,
+            window_rect: None,
+        }));
+
+        let mut now = Instant::now();
+        for _ in 0..10 {
+            now += Duration::from_millis(16);
+            app.tick(now);
+        }
+
+        let pose = app.avatar_pose();
+        assert!(
+            pose.vowels.aa > 0.1,
+            "expected responsive Aa lip-sync weight, got {}",
+            pose.vowels.aa
+        );
+        assert!(
+            pose.eye_x.abs() > 0.02 || pose.eye_y.abs() > 0.02,
+            "expected responsive cursor gaze, got ({}, {})",
+            pose.eye_x,
+            pose.eye_y
+        );
+
+        let render_input = app.render_input().expect("render_input should remain present");
+        assert_eq!(render_input.model.format, crate::avatar::AvatarFormat::Pmx);
+        assert!(render_input.snapshot.morph_revision > 0);
+        for mat in &render_input.snapshot.skin_matrices {
+            for col in mat {
+                assert!(col.iter().all(|f| f.is_finite()));
+            }
+        }
+    }
+
+    #[test]
+    fn startup_pmx_without_idle_vrma_refuses_to_mount_and_shows_error_notice() {
+        let tmp = TempDirGuard::new("pmx_missing_idle_vrma");
+        write_pmx_folder_fixture(&tmp.path, false);
+
+        let app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        assert!(
+            app.render_input().is_none(),
+            "PMX without idle.vrma must refuse to mount backend"
+        );
+        let notice = app.notice.expect("expected missing idle.vrma error notice");
+        assert_eq!(notice.kind, NoticeKind::Error);
+        assert!(notice.message.contains("idle.vrma"));
+    }
+
+    #[test]
+    fn app_state_hot_swaps_between_vrm_and_pmx_models() {
+        let tmp = TempDirGuard::new("hot_swap_vrm_pmx");
+        let anim_dir = tmp.path.join("animations");
+        fs::create_dir_all(&anim_dir).unwrap();
+        fs::write(
+            anim_dir.join("idle.vrma"),
+            build_minimal_idle_vrma_bytes_for_startup(),
+        )
+        .unwrap();
+
+        let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        let vrm = build_full_body_vrm_model();
+        let pmx = Arc::new(
+            crate::avatar::load_pmx_from_bytes(&build_minimal_pmx_bytes_for_startup(""))
+                .expect("minimal PMX should load"),
+        );
+
+        app.set_avatar_model(Arc::clone(&vrm));
+        let vrm_input = app.render_input().expect("VRM render_input expected");
+        assert!(matches!(
+            vrm_input.model.format,
+            crate::avatar::AvatarFormat::Vrm0 | crate::avatar::AvatarFormat::Vrm1
+        ));
+
+        app.set_avatar_model(Arc::clone(&pmx));
+        app.tick(Instant::now());
+        let pmx_input = app.render_input().expect("PMX render_input expected");
+        assert_eq!(pmx_input.model.format, crate::avatar::AvatarFormat::Pmx);
+        assert_eq!(pmx_input.snapshot.model_id, pmx.id);
+        for mat in &pmx_input.snapshot.skin_matrices {
+            for col in mat {
+                assert!(col.iter().all(|f| f.is_finite()));
+            }
+        }
+    }
 }

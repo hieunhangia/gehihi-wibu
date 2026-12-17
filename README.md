@@ -1,6 +1,6 @@
 # gehihi-wibu
 
-Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết nối trực tiếp với **Gemini 4 Live** (`BidiGenerateContent`) qua giọng nói hai chiều, chia sẻ màn hình theo thời gian thực và khử tiếng vọng thuần Rust, hiển thị cùng nhân vật 3D VRM trong suốt gọn nhẹ, sống động.
+Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết nối trực tiếp với **Gemini 4 Live** (`BidiGenerateContent`) qua giọng nói hai chiều, chia sẻ màn hình theo thời gian thực và khử tiếng vọng thuần Rust, hiển thị cùng nhân vật 3D VRM / PMX trong suốt gọn nhẹ, sống động.
 
 ---
 
@@ -18,8 +18,8 @@ Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết
 - **Lớp phủ trong suốt native (`wgpu` + `egui`):**
   - Render trực tiếp bằng **`wgpu` + `egui` (`egui-wgpu` / `egui-winit`)**, kích thước cơ sở **`260×320`** với các mức phóng nhanh (`0.5x`, `1x`, `1.3x`, `1.6x`, `2x`) và bảng điều khiển HUD phong cách *Warm Porcelain* rõ nét.
   - Hiển thị chính xác từng trạng thái của trợ lý: *Sẵn sàng*, *Kết nối...*, *Đang nghe*, *Suy nghĩ...*, *Đang xử lý*, *Đang nói*, *Tắt mic*, *Kết nối lại*, *Đang dừng*...
-- **Hệ thống hoạt ảnh 3D VRM 0.0 / 1.0 & `.vrma` (100% VRMA-driven):**
-  - Cơ thể nhân vật 3D được điều khiển hoàn toàn từ hoạt ảnh **`.vrma`** (VRM Animation 1.0) qua bộ retarget chuẩn hóa **55 xương** (gồm 30 xương ngón tay & `Jaw`): **bắt buộc có `idle.vrma`**, hỗ trợ tùy chọn vòng lặp trạng thái (`listening.vrma`, `thinking.vrma`, `speaking.vrma`) và tự động nhận diện mọi clip hành động `.vrma` để Gemini Live chủ động kích hoạt.
+- **Hệ thống hoạt ảnh 3D VRM 0.0 / 1.0, PMX 2.0 / 2.1 & `.vrma` (100% VRMA-driven):**
+  - Hỗ trợ song song **VRM 0.0 / 1.0 (`.vrm`)** và **MMD PMX 2.0 / 2.1 (`.pmx`)** dùng chung một thư viện hoạt ảnh **`.vrma`** (VRM Animation 1.0) qua bộ retarget chuẩn hóa **55 xương** (gồm 30 xương ngón tay & `Jaw`): **bắt buộc có `idle.vrma`**, hỗ trợ tùy chọn vòng lặp trạng thái (`listening.vrma`, `thinking.vrma`, `speaking.vrma`) và tự động nhận diện mọi clip hành động `.vrma` để Gemini Live chủ động kích hoạt.
   - Kết hợp tầng phản xạ thời gian thực (ánh mắt & đầu/cổ dõi theo con trỏ chuột, chớp mắt, lip-sync 5 nguyên âm + `Jaw`, **10 cảm xúc khuôn mặt**, cử chỉ đầu) và vật lý **SpringBone có va chạm** (Sphere & Capsule colliders).
 - **Thích ứng luôn nổi (`Always-on-Top`) trên mọi môi trường:**
   - **Windows:** Cửa sổ `winit` trong suốt luôn nổi trên cùng (`AlwaysOnTop`), bản release ẩn cửa sổ console đen.
@@ -30,7 +30,13 @@ Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết
 
 ---
 
-## 2. Kiến trúc thư mục & Cách thêm Plugin Tool mới
+## 2. Kiến trúc Workspace & Cách thêm Plugin Tool mới
+
+### Cargo Workspace (3 crates)
+
+- `.` (`gehihi-wibu`): Ứng dụng desktop native (`AvatarCatalog`, `AvatarAppState`, `NativeRenderer`, audio DSP, Gemini Live, screen capture, cursor/typing, HUD).
+- `crates/avatar-core`: Engine nhân vật 3D thuần CPU độc lập GPU hỗ trợ **VRM 0.0 / 1.0**, **PMX 2.0 / 2.1**, hoạt ảnh **VRMA 1.0**, vật lý Verlet **SpringBone**, và `AssetResolver` đa nền tảng.
+- `crates/avatar-wgpu`: Pipeline render 3D `wgpu` tái sử dụng với shader MToon, Toon LUT, Sphere/Matcap maps (`.sph`/`.spa`), và viền inverted-hull outline.
 
 ### Cấu trúc `src/`
 
@@ -38,16 +44,9 @@ Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết
 - `src/lib.rs`: Khai báo các module dùng chung của crate.
 - `src/config.rs`: Đọc và kiểm tra tính hợp lệ của toàn bộ biến cấu hình từ `.env` / môi trường.
 - `src/tavily.rs`: HTTP client gọi Tavily Search API.
-- `src/avatar/`: Hệ thống avatar 3D VRM và hoạt ảnh gồm 9 module:
-  - `mod.rs`: Export các kiểu dùng chung và `AvatarBackend` (3D VRM).
-  - `catalog.rs`: Đọc `GEHIHI_AVATAR_DIR`, `GEHIHI_AVATAR_MODEL`, tự động tạo thư mục `avatars/`, chọn model lúc khởi động và định dạng thông báo lỗi tiếng Việt (bao gồm lỗi thiếu `idle.vrma`).
-  - `humanoid.rs`: Chuẩn hóa 55 xương `HumanoidBone`, 18 `ExpressionKey` (gồm `BlinkLeft`/`BlinkRight`), hiệu chuẩn T-pose `RigCalibration` và `NormalizedPose`.
-  - `pose_engine.rs`: `VrmPoseEngine` kiến trúc **2 tầng** — Tầng 1: 100% VRMA cho cơ thể + `GEHIHI_VRM_ARM_CLEARANCE`; Tầng 2: ánh mắt, đầu/cổ, chớp mắt, lip-sync 5 nguyên âm + `Jaw` và 10 cảm xúc thời gian thực.
-  - `spring.rs`: Mô phỏng vật lý `SpringBoneSystem` / `SpringBoneRuntime` có va chạm Sphere & Capsule colliders.
-  - `vrma.rs`: Bộ giải mã & retarget hoạt ảnh VRM Animation 1.0 (`.vrma`) với nội suy `STEP` / `LINEAR` / `CUBICSPLINE`, `REQUIRED_IDLE_CLIP`, `RESERVED_LOOP_CLIPS`, `VrmaLibrary` và quét động danh sách clip hành động.
-  - `vrm.rs`: Giải mã glTF/VRM 0.0 & 1.0, `SparseMorphTarget`, skinning, camera framing và dữ liệu render GPU.
-  - `state.rs`: `AvatarAnimator`, 10 `AvatarEmotion`, 6 biến thể `AvatarGesture` (`none`, `nod`, `shake_head`, `tilt_head`, `wave`, `shrug`), crossfade cử chỉ, chớp mắt và lò xo ánh mắt.
-  - `lipsync.rs`: Phân tích năng lượng giọng nói thành 5 nguyên âm (`aa`, `ih`, `ou`, `ee`, `oh`) và độ mở miệng.
+- `src/avatar/`: Tích hợp `avatar-core` vào ứng dụng desktop:
+  - `mod.rs`: Re-export kiểu dùng chung từ `avatar-core` và `AvatarBackend` (`AvatarModel` + `AvatarRig`).
+  - `catalog.rs`: Đọc `GEHIHI_AVATAR_DIR`, `GEHIHI_AVATAR_MODEL`, tự động tạo thư mục `avatars/`, quét `.vrm` / `.pmx` (cả file rời và thư mục model PMX), chọn model lúc khởi động và định dạng thông báo lỗi tiếng Việt (bao gồm lỗi thiếu `idle.vrma`).
 - `src/cursor/`: Theo dõi vị trí con trỏ chuột toàn màn hình (`mod.rs`, `linux.rs` cho Hyprland/X11/Wayland-PipeWire, `windows.rs` dùng `GetCursorPos`).
 - `src/typing/`: Tự động hóa gõ văn bản an toàn vào hệ điều hành (`mod.rs` kiểm tra ký tự in được, `wayland.rs` và `windows.rs` dán văn bản tại vị trí con trỏ).
 - `src/tools/`: Hệ thống plugin tool (`mod.rs` chứa `Tool` trait + `ToolRegistry`; `web_search.rs`, `avatar_state.rs`, `type_text.rs`).
@@ -127,8 +126,8 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 | `GEHIHI_GPU_MODE` | Không | `auto` | Ưu tiên chọn adapter GPU trên `wgpu`: `auto` (ưu tiên GPU rời hoạt động tốt, fallback iGPU), `discrete` (`high`/`dedicated`), hoặc `integrated` (`low`/`igpu`). |
 | `GEHIHI_VRM_SSAA` | Không | *(thích ứng)* | Ghi đè siêu lấy mẫu offscreen cho VRM 3D (`1` hoặc `2`). Mặc định thích ứng tự động: `2×` SSAA khi cửa sổ nhỏ DPI thấp, `1×` sắc nét khi HiDPI `>= 1.5` hoặc kích thước cạnh `>= 900 px`. |
 | `GEHIHI_VRM_ARM_CLEARANCE` | Không | `0.0` | Góc mở rộng vai ra ngoài cộng thêm theo độ (`0.0` .. `30.0`) lên lớp `.vrma` để hạn chế tay chạm vào váy xòe hoặc tay áo rộng trên một số model VRM. |
-| `GEHIHI_AVATAR_DIR` | Không | `<app_dir>/avatars` | Thư mục chứa các model 3D `.vrm` và thư mục con `animations/` (`.vrma`); tự động tạo nếu chưa có. **Lưu ý:** Thư mục `animations/` bắt buộc phải có `idle.vrma`. |
-| `GEHIHI_AVATAR_MODEL` | Tùy số lượng | *(trống)* | Tên model mặc định (tên hiển thị hoặc tên file `.vrm` có/không có đuôi). Tự chọn nếu chỉ có 1 model; bắt buộc nếu có từ 2 model trở lên. |
+| `GEHIHI_AVATAR_DIR` | Không | `<app_dir>/avatars` | Thư mục chứa các model 3D (`.vrm`, `.pmx` hoặc thư mục con `.pmx`) và thư mục con `animations/` (`.vrma`); tự động tạo nếu chưa có. **Lưu ý:** Thư mục `animations/` bắt buộc phải có `idle.vrma`. |
+| `GEHIHI_AVATAR_MODEL` | Tùy số lượng | *(trống)* | Tên model mặc định (tên file `.vrm`/`.pmx`, tên hiển thị hoặc `<thư_mục>/<tên_pmx>`). Tự chọn nếu chỉ có 1 model; bắt buộc nếu có từ 2 model trở lên. |
 | `GEHIHI_VOICE_FX_PRESET` | Không | `off` | Preset biến đổi giọng anime thời gian thực (`off`, `anime_soft`, `anime_cute`, `anime_bright`, `custom`). |
 | `GEHIHI_VOICE_PITCH_SEMITONES` | Không | `0.0` | Dịch cao độ giọng theo nửa cung (`-12.0` .. `12.0`), không làm thay đổi tốc độ nói. |
 | `GEHIHI_VOICE_FORMANT_BRIGHTNESS` | Không | `0.0` | Tăng/giảm độ sáng và độ trong trẻo của giọng (`-1.0` .. `1.0`). |
@@ -147,31 +146,35 @@ Bảng tổng hợp toàn bộ biến môi trường được hỗ trợ trong `
 
 ---
 
-## 5. Nhân vật 3D VRM & Hệ thống Hoạt ảnh VRMA
+## 5. Nhân vật 3D VRM / PMX & Hệ thống Hoạt ảnh VRMA
 
-Ứng dụng hiển thị trợ lý dưới dạng nhân vật 3D VRM nổi trong suốt kích thước cơ sở `260×320` (phóng/thu linh hoạt `0.5x`, `1x`, `1.3x`, `1.6x`, `2x`) từ thư mục `avatars/` nằm cùng cấp với tệp chạy ứng dụng (tự động tạo thư mục này khi khởi động nếu chưa có):
+Ứng dụng hiển thị trợ lý dưới dạng nhân vật 3D nổi trong suốt kích thước cơ sở `260×320` (phóng/thu linh hoạt `0.5x`, `1x`, `1.3x`, `1.6x`, `2x`) từ thư mục `avatars/` nằm cùng cấp với tệp chạy ứng dụng (tự động tạo thư mục này khi khởi động nếu chưa có):
 
 - **Định dạng được hỗ trợ:**
   - **3D VRM 0.0 / 1.0 (`.vrm`):** Nạp trực tiếp file `.vrm` xuất từ VRoid Studio / VRoid Hub bằng bộ giải mã glTF/VRM & shader `wgpu` MToon thuần Rust.
+  - **3D MMD PMX 2.0 / 2.1 (`.pmx`):** Nạp file `.pmx` đơn lẻ hoặc theo thư mục model (ví dụ `avatars/miku/miku.pmx` kèm `tex/`), hỗ trợ giải mã texture ngoài **PNG / JPEG / BMP / TGA** qua `AssetResolver` (không phân biệt hoa/thường), **Toon LUT**, **Sphere/Matcap maps (`.sph`/`.spa` nhân/cộng)**, viền **inverted-hull outline**, tự động ánh xạ xương & biểu cảm **JP/EN** (`腰`, `頭`, `あ`, `笑い`, group morphs, append/twist bones), chuyển đổi RigidBody/Joint sang **SpringBone**, và dùng chung thư viện hoạt ảnh **`.vrma`**.
 
 - **Quy tắc chọn và nạp model khi khởi động:**
   - **Tự động tạo `<app_dir>/avatars`:** Khi mở app, hệ thống tự tạo thư mục `avatars/` cùng cấp tệp thực thi (hoặc thư mục chỉ định bởi `GEHIHI_AVATAR_DIR`) nếu chưa tồn tại.
-  - **Chỉ có 1 model trong thư mục:** App tự động chọn và nạp ngay model đó mà không cần cấu hình thêm.
-  - **Có từ 2 model trở lên (hoặc muốn chỉ định rõ):** Bắt buộc đặt `GEHIHI_AVATAR_MODEL=<tên_model>` trong `.env` (khớp tên hiển thị hoặc tên file `.vrm` có/không có đuôi). Nếu thiếu hoặc nhập sai tên, app sẽ hiển thị thông báo hướng dẫn chi tiết.
+  - **Chỉ có 1 model trong thư mục:** App tự động chọn và nạp ngay model đó mà không cần cấu hình thêm (hỗ trợ cả file `.vrm`, file `.pmx` hoặc thư mục chứa `.pmx`).
+  - **Có từ 2 model trở lên (hoặc muốn chỉ định rõ):** Bắt buộc đặt `GEHIHI_AVATAR_MODEL=<tên_model>` trong `.env` (khớp tên thư mục như `miku`, `<thư_mục>/<variant>`, hoặc tên file `.vrm`/`.pmx` có/không có đuôi). Nếu thiếu hoặc nhập sai tên, app sẽ hiển thị thông báo hướng dẫn chi tiết.
 
 - **Theo dõi ánh mắt toàn màn hình (Global Cursor Eye-Tracking):**
   - Nhân vật tự động liếc mắt và xoay nhẹ đầu theo vị trí con trỏ chuột toàn hệ thống trên **Windows** (`GetCursorPos`), **Linux Hyprland / X11**, và **Wayland** (`PipeWire` `MetaCursor`).
 
-### Yêu cầu bắt buộc đối với model 3D VRM (`avatars/animations/idle.vrma`)
+### Yêu cầu bắt buộc đối với model 3D (`avatars/animations/idle.vrma`)
 
-- Khi sử dụng model **3D `.vrm`**, thư mục `<avatar_dir>/animations/` (mặc định `avatars/animations/`, tự động tạo khi khởi động) **bắt buộc phải có tệp `idle.vrma`** hợp lệ chuẩn VRM Animation 1.0 (`VRMC_vrm_animation`).
-- Nếu thiếu hoặc tệp `idle.vrma` bị hỏng, ứng dụng sẽ **không nạp model 3D VRM** và hiển thị thông báo lỗi tiếng Việt chỉ rõ đường dẫn thư mục `animations/` cần đặt tệp.
+- Khi sử dụng model **3D (`.vrm` hoặc `.pmx`)**, thư mục `<avatar_dir>/animations/` (mặc định `avatars/animations/`, tự động tạo khi khởi động) **bắt buộc phải có tệp `idle.vrma`** hợp lệ chuẩn VRM Animation 1.0 (`VRMC_vrm_animation`).
+- Nếu thiếu hoặc tệp `idle.vrma` bị hỏng, ứng dụng sẽ **không nạp model 3D** và hiển thị thông báo lỗi tiếng Việt chỉ rõ đường dẫn thư mục `animations/` cần đặt tệp.
 - Cấu trúc thư mục mẫu:
   ```text
   avatars/
-  ├── MyAvatar.vrm
+  ├── MyAvatar.vrm           # Model VRM 0.0 / 1.0 (tùy chọn)
+  ├── miku/                  # Thư mục model PMX 2.0 / 2.1 (chọn bằng GEHIHI_AVATAR_MODEL=miku)
+  │   ├── miku.pmx
+  │   └── tex/               # Texture ngoài (.png, .jpg, .bmp, .tga, .sph, .spa, toon...)
   └── animations/
-      ├── idle.vrma          # BẮT BUỘC cho model 3D VRM (dáng đứng chờ lặp mượt)
+      ├── idle.vrma          # BẮT BUỘC cho mọi model 3D VRM & PMX (dáng đứng chờ lặp mượt)
       ├── listening.vrma     # Tùy chọn: vòng lặp khi đang nghe
       ├── thinking.vrma      # Tùy chọn: vòng lặp khi đang suy nghĩ / chạy tool
       ├── speaking.vrma      # Tùy chọn: vòng lặp khi đang nói chuyện
@@ -213,12 +216,12 @@ cp .env.example .env
 cargo run
 ```
 
-Chạy kiểm tra mã nguồn và unit test:
+Chạy kiểm tra mã nguồn và unit/integration test trên toàn bộ Cargo workspace (`gehihi-wibu`, `avatar-core`, `avatar-wgpu`):
 
 ```bash
-cargo check --all-targets
-cargo clippy --all-targets
-cargo test
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets
+cargo test --workspace
 ```
 
 ---

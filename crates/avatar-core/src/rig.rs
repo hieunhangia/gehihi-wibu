@@ -87,9 +87,23 @@ impl AvatarRig {
     }
 
     fn sync_snapshot_for_model(&mut self, model: &AvatarModel) {
-        if self.latest.model_id != model.id
+        let model_changed = self.latest.model_id != model.id;
+        if model_changed
             || self.latest.morph_patches.len() != model.gpu_mesh.morph_spans.len()
         {
+            if model_changed {
+                self.spring_runtime.reset();
+                self.last_morph_weights
+                    .resize_with(model.gpu_mesh.morph_spans.len(), Vec::new);
+                for (dst, span) in self
+                    .last_morph_weights
+                    .iter_mut()
+                    .zip(&model.gpu_mesh.morph_spans)
+                {
+                    dst.clear();
+                    dst.resize(span.sparse_targets.len(), 0.0);
+                }
+            }
             self.latest.morph_patches.clear();
             self.latest
                 .morph_patches
@@ -231,8 +245,8 @@ impl AvatarRig {
         dt_sec: f32,
         viewport_aspect: f32,
     ) -> &FrameSnapshot {
-        self.evaluate_normalized_worlds(model, pose, dt_sec);
         self.sync_snapshot_for_model(model);
+        self.evaluate_normalized_worlds(model, pose, dt_sec);
 
         // Build compact skin + node matrices in-place for GPU Linear Blend Skinning
         self.latest.skin_matrices.clear();
