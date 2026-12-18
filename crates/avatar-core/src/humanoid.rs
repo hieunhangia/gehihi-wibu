@@ -516,6 +516,62 @@ impl ExpressionKey {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExpressionOverrideType {
+    #[default]
+    None,
+    Block,
+    Blend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExpressionMetadata {
+    pub is_binary: bool,
+    pub override_blink: ExpressionOverrideType,
+    pub override_look_at: ExpressionOverrideType,
+    pub override_mouth: ExpressionOverrideType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LookAtRangeConfig {
+    pub horizontal_outer_rad: f32,
+    pub horizontal_inner_rad: f32,
+    pub vertical_up_rad: f32,
+    pub vertical_down_rad: f32,
+}
+
+impl Default for LookAtRangeConfig {
+    fn default() -> Self {
+        let h = 8.0_f32.to_radians();
+        let v = 10.0_f32.to_radians();
+        Self {
+            horizontal_outer_rad: h,
+            horizontal_inner_rad: h,
+            vertical_up_rad: v,
+            vertical_down_rad: v,
+        }
+    }
+}
+
+impl LookAtRangeConfig {
+    pub fn from_degrees(h_outer: f32, h_inner: f32, v_up: f32, v_down: f32) -> Self {
+        let deg_to_rad = |deg: f32, fallback: f32| -> f32 {
+            if deg.is_finite() {
+                deg.clamp(0.0, 45.0).to_radians()
+            } else {
+                fallback
+            }
+        };
+        let def = Self::default();
+        Self {
+            horizontal_outer_rad: deg_to_rad(h_outer, def.horizontal_outer_rad),
+            horizontal_inner_rad: deg_to_rad(h_inner, def.horizontal_inner_rad),
+            vertical_up_rad: deg_to_rad(v_up, def.vertical_up_rad),
+            vertical_down_rad: deg_to_rad(v_down, def.vertical_down_rad),
+        }
+    }
+}
+
 /// Character pose in Canonical Normalized Humanoid Space:
 /// +Y up, +Z toward camera/character-forward, +X character-left/viewer-right.
 /// T-pose is `Quat::IDENTITY` on every bone.
@@ -690,6 +746,9 @@ pub struct RigCalibration {
     pub bone_tpose_world: [Quat; HumanoidBone::COUNT],
     pub parent_tpose_world_inv: [Quat; HumanoidBone::COUNT],
     pub hips_rest_height: f32,
+    pub hips_parent_world_scale_inv: Vec3,
+    pub expression_meta: [ExpressionMetadata; ExpressionKey::COUNT],
+    pub look_at: LookAtRangeConfig,
 }
 
 impl RigCalibration {
@@ -816,6 +875,22 @@ impl RigCalibration {
             .filter(|y| y.is_finite() && *y > 0.05)
             .unwrap_or(0.85);
 
+        let hips_parent_world_scale_inv = bone_nodes[HumanoidBone::Hips.index()]
+            .and_then(|hips_idx| nodes.get(hips_idx).and_then(|n| n.parent))
+            .and_then(|p_idx| world.get(p_idx))
+            .map(|m| {
+                let (s, _, _) = m.to_scale_rotation_translation();
+                let inv = |c: f32| {
+                    if c.is_finite() && c.abs() > 1e-5 {
+                        1.0 / c
+                    } else {
+                        1.0
+                    }
+                };
+                Vec3::new(inv(s.x), inv(s.y), inv(s.z))
+            })
+            .unwrap_or(Vec3::ONE);
+
         Self {
             root_facing_rot,
             bone_nodes,
@@ -824,6 +899,9 @@ impl RigCalibration {
             bone_tpose_world,
             parent_tpose_world_inv,
             hips_rest_height,
+            hips_parent_world_scale_inv,
+            expression_meta: [ExpressionMetadata::default(); ExpressionKey::COUNT],
+            look_at: LookAtRangeConfig::default(),
         }
     }
 
@@ -851,8 +929,9 @@ impl RigCalibration {
             && pose.hips_translation.length_squared() > 1e-12
             && let Some(hips_idx) = self.bone_nodes[HumanoidBone::Hips.index()]
         {
-            out_local_trans[hips_idx] +=
+            let local_delta =
                 self.parent_tpose_world_inv[HumanoidBone::Hips.index()] * pose.hips_translation;
+            out_local_trans[hips_idx] += local_delta * self.hips_parent_world_scale_inv;
         }
     }
 

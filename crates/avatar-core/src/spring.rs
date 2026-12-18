@@ -81,12 +81,25 @@ struct SpringJointState {
     current_tail: Vec3,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SpringBoneRuntime {
     joint_states: Vec<SpringJointState>,
     rest_local_rots: Vec<Quat>,
     world_colliders: Vec<WorldCollider>,
+    prev_sub_dt: f32,
     initialized: bool,
+}
+
+impl Default for SpringBoneRuntime {
+    fn default() -> Self {
+        Self {
+            joint_states: Vec::new(),
+            rest_local_rots: Vec::new(),
+            world_colliders: Vec::new(),
+            prev_sub_dt: 1.0 / 60.0,
+            initialized: false,
+        }
+    }
 }
 
 impl SpringBoneRuntime {
@@ -102,11 +115,13 @@ impl SpringBoneRuntime {
                 };
                 system.colliders.len()
             ],
+            prev_sub_dt: 1.0 / 60.0,
             initialized: false,
         }
     }
 
     pub fn reset(&mut self) {
+        self.prev_sub_dt = 1.0 / 60.0;
         self.initialized = false;
     }
 
@@ -227,6 +242,15 @@ impl SpringBoneRuntime {
         let root_mat = Mat4::from_quat(root_facing_rot);
 
         for _ in 0..substeps {
+            const REF_FPS: f32 = 60.0;
+            let dt_scale = sub_dt * REF_FPS;
+            let dt_ratio = if self.prev_sub_dt > 1e-5 {
+                (sub_dt / self.prev_sub_dt).clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            let force_dt = sub_dt * dt_scale;
+
             let mut state_idx = 0;
             for chain in &system.chains {
                 let (center_to_world, world_to_center) = match chain.center_node {
@@ -268,9 +292,15 @@ impl SpringBoneRuntime {
                         None => prev_stored,
                     };
 
-                    let inertia = (cur_world - prev_world) * (1.0 - joint.drag);
-                    let stiffness_force = rest_dir * (joint.stiffness * sub_dt);
-                    let gravity_force = joint.gravity_dir * (joint.gravity_power * sub_dt);
+                    let base_retention = (1.0 - joint.drag).clamp(0.0, 1.0);
+                    let retention = if base_retention <= 0.0 {
+                        0.0
+                    } else {
+                        base_retention.powf(dt_scale)
+                    };
+                    let inertia = (cur_world - prev_world) * (dt_ratio * retention);
+                    let stiffness_force = rest_dir * (joint.stiffness * force_dt);
+                    let gravity_force = joint.gravity_dir * (joint.gravity_power * force_dt);
                     let mut next_tail = cur_world + inertia + stiffness_force + gravity_force;
                     next_tail = constrain_length(head_world, next_tail, rest_dir, joint.bone_length);
 
@@ -320,6 +350,7 @@ impl SpringBoneRuntime {
                     state_idx += 1;
                 }
             }
+            self.prev_sub_dt = sub_dt;
         }
 
         evaluate_world_matrices(
@@ -794,5 +825,93 @@ mod tests {
                 assert!(q.is_finite());
             }
         }
+    }
+
+    #[test]
+    fn spring_bone_trajectory_is_consistent_across_30hz_60hz_and_120hz() {
+        let nodes = vec![
+            AvatarNode {
+                name: "root".to_string(),
+                parent: None,
+                translation: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+                ..Default::default()
+            },
+            AvatarNode {
+                name: "hair_0".to_string(),
+                parent: Some(0),
+                translation: Vec3::new(0.0, 1.0, 0.0),
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+                ..Default::default()
+            },
+        ];
+        let topo_order = vec![0, 1];
+        let local_trans = vec![Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0)];
+
+        let system = SpringBoneSystem {
+            colliders: Vec::new(),
+            collider_groups: Vec::new(),
+            chains: vec![SpringChain {
+                joints: vec![SpringJoint {
+                    node_index: 1,
+                    hit_radius: 0.02,
+                    stiffness: 1.0,
+                    drag: 0.4,
+                    gravity_power: 0.8,
+                    gravity_dir: Vec3::X,
+                    bone_axis: Vec3::NEG_Y,
+                    bone_length: 0.2,
+                }],
+                collider_groups: Vec::new(),
+                center_node: None,
+            }],
+        };
+
+        let simulate = |dt: f32, steps: usize| -> Vec3 {
+            let mut runtime = SpringBoneRuntime::new(&system);
+            let mut local_rots = vec![Quat::IDENTITY, Quat::IDENTITY];
+            let mut world = vec![Mat4::IDENTITY, Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0))];
+            // Initialize
+            runtime.step(
+                &system,
+                &nodes,
+                &topo_order,
+                Quat::IDENTITY,
+                &local_trans,
+                &mut local_rots,
+                &mut world,
+                dt,
+            );
+            for _ in 0..steps {
+                local_rots = vec![Quat::IDENTITY, Quat::IDENTITY];
+                runtime.step(
+                    &system,
+                    &nodes,
+                    &topo_order,
+                    Quat::IDENTITY,
+                    &local_trans,
+                    &mut local_rots,
+                    &mut world,
+                    dt,
+                );
+            }
+            let head = world[1].w_axis.truncate();
+            head + world[1].transform_vector3(Vec3::NEG_Y * 0.2)
+        };
+
+        let tail_30 = simulate(1.0 / 30.0, 15);
+        let tail_60 = simulate(1.0 / 60.0, 30);
+        let tail_120 = simulate(1.0 / 120.0, 60);
+
+        assert!(
+            tail_30.distance(tail_60) < 1e-4,
+            "30Hz and 60Hz trajectories must match via substepping: 30Hz={tail_30:?}, 60Hz={tail_60:?}"
+        );
+        assert!(
+            tail_120.distance(tail_60) < 0.02,
+            "120Hz trajectory must stay within 0.02m of 60Hz: 120Hz={tail_120:?}, 60Hz={tail_60:?}"
+        );
     }
 }

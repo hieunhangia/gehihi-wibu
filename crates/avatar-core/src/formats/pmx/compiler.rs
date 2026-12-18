@@ -10,14 +10,14 @@ use crate::formats::pmx::parser::{
     PmxDocument, PmxEnvBlendMode, PmxMorph, PmxMorphKind, PmxSkinWeight, PmxToonRef, parse_pmx,
 };
 use crate::formats::pmx::physics::build_pmx_spring_system;
-use crate::humanoid::{ExpressionKey, RigCalibration};
+use crate::humanoid::{ExpressionKey, ExpressionMetadata, RigCalibration};
 use crate::loader::AvatarFormatLoader;
 use crate::model::{
     AlphaMode, AppendTransform, AvatarFormat, AvatarMaterial, AvatarModel, AvatarNode,
     AvatarPrimitive, AvatarSkin, AvatarTexture, IkChainSpec, IkLinkSpec, MorphBinding,
     OutlineSpec, SparseMorphDelta, SparseMorphTarget, SphereMapMode, build_expr_morph_targets,
     build_gpu_static_mesh, compute_eval_order, compute_fallback_normals, compute_framing,
-    next_model_id,
+    infer_blink_override_metadata, next_model_id,
 };
 
 pub const MMD_TO_METERS: f32 = 0.08;
@@ -728,7 +728,7 @@ pub fn compile_pmx_document(
     } = build_skeleton(doc);
 
     let humanoid = map_pmx_bones_to_humanoid(&doc.bones);
-    let calibration = RigCalibration::build(Quat::IDENTITY, &nodes, &topo_order, &humanoid);
+    let mut calibration = RigCalibration::build(Quat::IDENTITY, &nodes, &topo_order, &humanoid);
 
     let (textures, materials) = build_textures_and_materials(doc, assets);
     let (mut primitives, global_to_prim_local) = build_primitives(doc);
@@ -746,6 +746,13 @@ pub fn compile_pmx_document(
     );
     let gpu_mesh = build_gpu_static_mesh(&nodes, &skins, &materials, &primitives);
     let expr_morph_targets = build_expr_morph_targets(&expressions, &gpu_mesh.morph_spans);
+    let mut expression_meta = [ExpressionMetadata::default(); ExpressionKey::COUNT];
+    infer_blink_override_metadata(
+        &expr_morph_targets,
+        &gpu_mesh.morph_spans,
+        &mut expression_meta,
+    );
+    calibration.expression_meta = expression_meta;
 
     Ok(AvatarModel {
         id: next_model_id(),

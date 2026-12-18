@@ -10,13 +10,16 @@ use glam::{Mat4, Quat, Vec3};
 use serde_json::Value;
 
 use crate::formats::vrm::spring::parse_vrm_spring_system;
-use crate::humanoid::{ExpressionKey, HumanoidBone, RigCalibration};
+use crate::humanoid::{
+    ExpressionKey, ExpressionMetadata, ExpressionOverrideType, HumanoidBone, LookAtRangeConfig,
+    RigCalibration,
+};
 use crate::loader::AvatarFormatLoader;
 use crate::model::{
     AlphaMode, AvatarFormat, AvatarMaterial, AvatarModel, AvatarNode, AvatarPrimitive, AvatarSkin,
     AvatarTexture, MorphBinding, SparseMorphDelta, SparseMorphTarget, build_expr_morph_targets,
     build_gpu_static_mesh, compute_eval_order, compute_fallback_normals, compute_framing,
-    next_model_id,
+    infer_blink_override_metadata, next_model_id,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,9 +96,10 @@ pub fn load_vrm_from_bytes(bytes: &[u8]) -> Result<AvatarModel> {
     let (nodes, topo_order) = parse_nodes(&gltf)?;
     let eval_order = compute_eval_order(&nodes);
     let humanoid = parse_humanoid(extensions, version, nodes.len());
-    let calibration =
+    let mut calibration =
         RigCalibration::build(root_facing_rotation(version), &nodes, &topo_order, &humanoid);
-    let expressions = parse_expressions(&gltf, extensions, version);
+    calibration.look_at = parse_look_at(extensions, version);
+    let (expressions, mut expression_meta) = parse_expressions(&gltf, extensions, version);
     let (textures, texture_map) = parse_textures(&gltf, &buffers);
     let materials = parse_materials(&gltf, &root_json, extensions, version, &texture_map);
     let skins = parse_skins(&gltf, &buffers, nodes.len())?;
@@ -113,6 +117,14 @@ pub fn load_vrm_from_bytes(bytes: &[u8]) -> Result<AvatarModel> {
     );
     let gpu_mesh = build_gpu_static_mesh(&nodes, &skins, &materials, &primitives);
     let expr_morph_targets = build_expr_morph_targets(&expressions, &gpu_mesh.morph_spans);
+    if version == VrmVersion::Vrm0 {
+        infer_blink_override_metadata(
+            &expr_morph_targets,
+            &gpu_mesh.morph_spans,
+            &mut expression_meta,
+        );
+    }
+    calibration.expression_meta = expression_meta;
 
     Ok(AvatarModel {
         id: next_model_id(),
@@ -303,12 +315,69 @@ fn parse_humanoid(
     map
 }
 
+fn parse_vrm1_override(val: Option<&Value>) -> ExpressionOverrideType {
+    match val.and_then(Value::as_str).unwrap_or("none") {
+        "block" => ExpressionOverrideType::Block,
+        "blend" => ExpressionOverrideType::Blend,
+        _ => ExpressionOverrideType::None,
+    }
+}
+
+fn parse_look_at(
+    extensions: &serde_json::Map<String, Value>,
+    version: VrmVersion,
+) -> LookAtRangeConfig {
+    match version {
+        VrmVersion::Vrm1 => {
+            let Some(look_at) = extensions.get("VRMC_vrm").and_then(|v| v.get("lookAt")) else {
+                return LookAtRangeConfig::default();
+            };
+            let output_scale = |field: &str, default_deg: f32| -> f32 {
+                look_at
+                    .get(field)
+                    .and_then(|m| m.get("outputScale"))
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32)
+                    .unwrap_or(default_deg)
+            };
+            LookAtRangeConfig::from_degrees(
+                output_scale("rangeMapHorizontalOuter", 8.0),
+                output_scale("rangeMapHorizontalInner", 8.0),
+                output_scale("rangeMapVerticalUp", 10.0),
+                output_scale("rangeMapVerticalDown", 10.0),
+            )
+        }
+        VrmVersion::Vrm0 => {
+            let Some(fp) = extensions.get("VRM").and_then(|v| v.get("firstPerson")) else {
+                return LookAtRangeConfig::default();
+            };
+            let y_range = |field: &str, default_deg: f32| -> f32 {
+                fp.get(field)
+                    .and_then(|m| m.get("yRange"))
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32)
+                    .unwrap_or(default_deg)
+            };
+            LookAtRangeConfig::from_degrees(
+                y_range("lookAtHorizontalOuter", 8.0),
+                y_range("lookAtHorizontalInner", 8.0),
+                y_range("lookAtVerticalUp", 10.0),
+                y_range("lookAtVerticalDown", 10.0),
+            )
+        }
+    }
+}
+
 fn parse_expressions(
     gltf: &gltf::Gltf,
     extensions: &serde_json::Map<String, Value>,
     version: VrmVersion,
-) -> HashMap<ExpressionKey, Vec<MorphBinding>> {
+) -> (
+    HashMap<ExpressionKey, Vec<MorphBinding>>,
+    [ExpressionMetadata; ExpressionKey::COUNT],
+) {
     let mut out: HashMap<ExpressionKey, Vec<MorphBinding>> = HashMap::new();
+    let mut meta = [ExpressionMetadata::default(); ExpressionKey::COUNT];
     match version {
         VrmVersion::Vrm1 => {
             let node_to_mesh: Vec<Option<usize>> = gltf
@@ -323,12 +392,21 @@ fn parse_expressions(
                 .and_then(|e| e.get("preset"))
                 .and_then(Value::as_object)
             else {
-                return out;
+                return (out, meta);
             };
 
             for (preset_name, preset_val) in presets {
                 let Some(key) = ExpressionKey::from_vrm1_preset(preset_name) else {
                     continue;
+                };
+                meta[key.index()] = ExpressionMetadata {
+                    is_binary: preset_val
+                        .get("isBinary")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    override_blink: parse_vrm1_override(preset_val.get("overrideBlink")),
+                    override_look_at: parse_vrm1_override(preset_val.get("overrideLookAt")),
+                    override_mouth: parse_vrm1_override(preset_val.get("overrideMouth")),
                 };
                 let Some(binds) = preset_val.get("morphTargetBinds").and_then(Value::as_array)
                 else {
@@ -363,7 +441,7 @@ fn parse_expressions(
                 .and_then(|b| b.get("blendShapeGroups"))
                 .and_then(Value::as_array)
             else {
-                return out;
+                return (out, meta);
             };
 
             for group in groups {
@@ -375,6 +453,11 @@ fn parse_expressions(
                 let Some(key) = ExpressionKey::from_vrm0_preset(preset_name) else {
                     continue;
                 };
+                let is_binary = group
+                    .get("isBinary")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                meta[key.index()].is_binary |= is_binary;
                 let Some(binds) = group.get("binds").and_then(Value::as_array) else {
                     continue;
                 };
@@ -400,7 +483,7 @@ fn parse_expressions(
             }
         }
     }
-    out
+    (out, meta)
 }
 
 fn parse_textures(
@@ -2825,5 +2908,52 @@ mod tests {
                 "morph_patches[0].vertices buffer reallocated during steady-state evaluate"
             );
         }
+    }
+
+    #[test]
+    fn vrm1_parses_expression_overrides_and_look_at_range() {
+        let gltf_json: Value = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensions": {
+                "VRMC_vrm": {
+                    "specVersion": "1.0",
+                    "expressions": {
+                        "preset": {
+                            "happy": {
+                                "isBinary": true,
+                                "overrideBlink": "block",
+                                "overrideLookAt": "blend",
+                                "overrideMouth": "block",
+                                "morphTargetBinds": []
+                            }
+                        }
+                    },
+                    "lookAt": {
+                        "rangeMapHorizontalOuter": { "outputScale": 12.0 },
+                        "rangeMapHorizontalInner": { "outputScale": 6.0 },
+                        "rangeMapVerticalUp": { "outputScale": 14.0 },
+                        "rangeMapVerticalDown": { "outputScale": 9.0 }
+                    }
+                }
+            }
+        });
+        let doc = gltf::Gltf::from_slice(&serde_json::to_vec(&gltf_json).unwrap()).unwrap();
+        let ext = gltf_json
+            .get("extensions")
+            .and_then(Value::as_object)
+            .unwrap();
+
+        let (_exprs, meta) = parse_expressions(&doc, ext, VrmVersion::Vrm1);
+        let happy_meta = meta[ExpressionKey::Happy.index()];
+        assert!(happy_meta.is_binary);
+        assert_eq!(happy_meta.override_blink, ExpressionOverrideType::Block);
+        assert_eq!(happy_meta.override_look_at, ExpressionOverrideType::Blend);
+        assert_eq!(happy_meta.override_mouth, ExpressionOverrideType::Block);
+
+        let look_at = parse_look_at(ext, VrmVersion::Vrm1);
+        assert!((look_at.horizontal_outer_rad - 12.0_f32.to_radians()).abs() < 1e-5);
+        assert!((look_at.horizontal_inner_rad - 6.0_f32.to_radians()).abs() < 1e-5);
+        assert!((look_at.vertical_up_rad - 14.0_f32.to_radians()).abs() < 1e-5);
+        assert!((look_at.vertical_down_rad - 9.0_f32.to_radians()).abs() < 1e-5);
     }
 }

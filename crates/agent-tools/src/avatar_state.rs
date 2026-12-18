@@ -169,6 +169,10 @@ impl SetAvatarStateTool {
     pub fn subscribe(&self) -> broadcast::Receiver<AvatarStateCommand> {
         self.tx.subscribe()
     }
+
+    fn has_clip(&self, name: &str) -> bool {
+        self.available_clips.iter().any(|c| c == name)
+    }
 }
 
 impl Tool for SetAvatarStateTool {
@@ -179,8 +183,12 @@ impl Tool for SetAvatarStateTool {
     fn declaration(&self) -> FunctionDeclaration {
         let emotion_values: Vec<&'static str> =
             AvatarEmotion::ALL.iter().map(|e| e.as_str()).collect();
-        let gesture_values: Vec<&'static str> =
-            AvatarGesture::ALL.iter().map(|g| g.as_str()).collect();
+        let gesture_values: Vec<&'static str> = AvatarGesture::ALL
+            .iter()
+            .copied()
+            .filter(|g| !g.is_body_gesture() || self.has_clip(g.as_str()))
+            .map(|g| g.as_str())
+            .collect();
 
         let animation_clip_prop = if self.available_clips.is_empty() {
             json!({
@@ -269,6 +277,10 @@ impl Tool for SetAvatarStateTool {
                 ));
             }
 
+            if cmd.gesture.is_body_gesture() && !self.has_clip(cmd.gesture.as_str()) {
+                cmd.gesture = AvatarGesture::None;
+            }
+
             let _ = self.tx.send(cmd.clone());
             let mut resp = json!({
                 "ok": true,
@@ -307,14 +319,14 @@ mod tests {
 
         let props = decl.parameters["properties"].as_object().unwrap();
         assert_eq!(props["emotion"]["enum"].as_array().unwrap().len(), 10);
-        assert_eq!(props["gesture"]["enum"].as_array().unwrap().len(), 6);
+        assert_eq!(props["gesture"]["enum"].as_array().unwrap().len(), 4);
         assert!(props.contains_key("animation_clip"));
         assert!(props["animation_clip"].get("enum").is_none());
     }
 
     #[tokio::test]
     async fn valid_call_broadcasts_command_and_returns_ok() {
-        let (tool, mut rx) = SetAvatarStateTool::with_channel(4);
+        let (tool, mut rx) = SetAvatarStateTool::with_channel_and_clips(4, vec!["wave".to_string()]);
         let outcome = tool
             .execute(&json!({
                 "emotion": "Happy",
@@ -415,7 +427,14 @@ mod tests {
 
     #[tokio::test]
     async fn gestures_and_animation_clip_parse_cleanly() {
-        let (tool, mut rx) = SetAvatarStateTool::with_channel(8);
+        let (tool, mut rx) = SetAvatarStateTool::with_channel_and_clips(
+            8,
+            vec![
+                "wave".to_string(),
+                "shrug".to_string(),
+                "custom_dance".to_string(),
+            ],
+        );
         for (raw, expected) in [
             ("nod", AvatarGesture::Nod),
             ("shake_head", AvatarGesture::ShakeHead),
@@ -493,5 +512,50 @@ mod tests {
         assert!(err.failed);
         assert!(err.response["error"].as_str().unwrap().contains("backflip"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn body_gesture_without_matching_vrma_clip_is_filtered_and_downgraded() {
+        let (tool_no_clips, mut rx_no_clips) = SetAvatarStateTool::with_channel(4);
+        let decl_no_clips = tool_no_clips.declaration();
+        let gesture_enum_no_clips = decl_no_clips.parameters["properties"]["gesture"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            gesture_enum_no_clips,
+            &vec![json!("none"), json!("nod"), json!("shake_head"), json!("tilt_head")]
+        );
+
+        let outcome = tool_no_clips
+            .execute(&json!({
+                "emotion": "happy",
+                "gesture": "wave"
+            }))
+            .await;
+        assert!(!outcome.failed);
+        assert_eq!(outcome.response["gesture"], "none");
+        let cmd = rx_no_clips.try_recv().unwrap();
+        assert_eq!(cmd.gesture, AvatarGesture::None);
+
+        let (tool_with_wave, mut rx_with_wave) =
+            SetAvatarStateTool::with_channel_and_clips(4, vec!["wave".to_string()]);
+        let decl_with_wave = tool_with_wave.declaration();
+        let gesture_enum_with_wave = decl_with_wave.parameters["properties"]["gesture"]["enum"]
+            .as_array()
+            .unwrap();
+        assert_eq!(gesture_enum_with_wave.len(), 5);
+        assert!(gesture_enum_with_wave.contains(&json!("wave")));
+        assert!(!gesture_enum_with_wave.contains(&json!("shrug")));
+
+        let ok = tool_with_wave
+            .execute(&json!({
+                "emotion": "happy",
+                "gesture": "wave"
+            }))
+            .await;
+        assert!(!ok.failed);
+        assert_eq!(ok.response["gesture"], "wave");
+        let cmd = rx_with_wave.try_recv().unwrap();
+        assert_eq!(cmd.gesture, AvatarGesture::Wave);
     }
 }

@@ -1,10 +1,13 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3, Vec4};
 
-use crate::humanoid::{ExpressionKey, HumanoidBone, NormalizedPose, RigCalibration};
+use crate::humanoid::{
+    ExpressionKey, ExpressionMetadata, ExpressionOverrideType, HumanoidBone, NormalizedPose,
+    RigCalibration,
+};
 use crate::spring::SpringBoneSystem;
 use crate::state::AvatarPose;
 
@@ -557,6 +560,77 @@ pub fn build_expr_morph_targets(
     table
 }
 
+/// Infers `override_blink = Block` for emotion expressions (primarily VRM 0.0 / PMX
+/// that lack explicit VRM 1.0 override metadata) when their morphs move a significant
+/// portion (>= 25%) of the vertices used by `Blink`.
+pub fn infer_blink_override_metadata(
+    expr_morph_targets: &[Vec<ResolvedMorphBinding>; ExpressionKey::COUNT],
+    morph_spans: &[MorphPrimSpan],
+    expression_meta: &mut [ExpressionMetadata; ExpressionKey::COUNT],
+) {
+    let mut blink_verts: HashSet<(usize, u32)> = HashSet::new();
+    for b in &expr_morph_targets[ExpressionKey::Blink.index()] {
+        if b.weight.abs() <= 1e-4 {
+            continue;
+        }
+        if let Some(target) = morph_spans
+            .get(b.span_idx)
+            .and_then(|s| s.sparse_targets.get(b.morph_idx))
+        {
+            for d in &target.deltas {
+                let sq = d.pos_delta[0] * d.pos_delta[0]
+                    + d.pos_delta[1] * d.pos_delta[1]
+                    + d.pos_delta[2] * d.pos_delta[2];
+                if sq > 1e-10 {
+                    blink_verts.insert((b.span_idx, d.local_vert));
+                }
+            }
+        }
+    }
+
+    if blink_verts.len() < 8 {
+        return;
+    }
+
+    const EMOTION_KEYS: [ExpressionKey; 5] = [
+        ExpressionKey::Happy,
+        ExpressionKey::Angry,
+        ExpressionKey::Sad,
+        ExpressionKey::Relaxed,
+        ExpressionKey::Surprised,
+    ];
+
+    let mut moved_verts: HashSet<(usize, u32)> = HashSet::new();
+    for key in EMOTION_KEYS {
+        let meta = &mut expression_meta[key.index()];
+        if meta.override_blink != ExpressionOverrideType::None {
+            continue;
+        }
+        moved_verts.clear();
+        for b in &expr_morph_targets[key.index()] {
+            if b.weight.abs() <= 1e-4 {
+                continue;
+            }
+            if let Some(target) = morph_spans
+                .get(b.span_idx)
+                .and_then(|s| s.sparse_targets.get(b.morph_idx))
+            {
+                for d in &target.deltas {
+                    let sq = d.pos_delta[0] * d.pos_delta[0]
+                        + d.pos_delta[1] * d.pos_delta[1]
+                        + d.pos_delta[2] * d.pos_delta[2];
+                    if sq > 1e-10 && blink_verts.contains(&(b.span_idx, d.local_vert)) {
+                        moved_verts.insert((b.span_idx, d.local_vert));
+                    }
+                }
+            }
+        }
+        if moved_verts.len() * 4 >= blink_verts.len() {
+            meta.override_blink = ExpressionOverrideType::Block;
+        }
+    }
+}
+
 pub fn compute_fallback_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
     let mut acc = vec![Vec3::ZERO; positions.len()];
     for tri in indices.as_chunks::<3>().0 {
@@ -1070,7 +1144,7 @@ pub fn map_pose_to_expressions(
     );
     map.insert(
         ExpressionKey::Relaxed,
-        (w.playful * 0.45 + w.neutral * 0.15).clamp(0.0, 1.0),
+        (w.playful * 0.45).clamp(0.0, 1.0),
     );
     map.insert(
         ExpressionKey::Angry,

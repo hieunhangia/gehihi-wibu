@@ -124,6 +124,11 @@ impl AvatarGesture {
             Self::Shrug => 1.00,
         }
     }
+
+    #[inline]
+    pub const fn is_body_gesture(self) -> bool {
+        matches!(self, Self::Wave | Self::Shrug)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -287,6 +292,10 @@ pub struct AvatarPose {
     pub gesture_wave: f32,
     pub gesture_wave_phase: f32,
     pub gesture_shrug: f32,
+    pub gesture_seq: u64,
+    pub gesture_head_yaw: f32,
+    pub gesture_head_pitch: f32,
+    pub gesture_head_roll: f32,
     pub is_speaking: bool,
     pub is_listening: bool,
     pub is_thinking: bool,
@@ -369,6 +378,10 @@ pub struct AvatarAnimator {
     head_yaw_spring: Spring1D,
     head_pitch_spring: Spring1D,
     head_roll_spring: Spring1D,
+    gesture_head_yaw_spring: Spring1D,
+    gesture_head_pitch_spring: Spring1D,
+    gesture_head_roll_spring: Spring1D,
+    gesture_seq: u64,
 
     blink_cooldown: f32,
     blink_elapsed: f32,
@@ -433,6 +446,10 @@ impl AvatarAnimator {
             head_yaw_spring: Spring1D::default(),
             head_pitch_spring: Spring1D::default(),
             head_roll_spring: Spring1D::default(),
+            gesture_head_yaw_spring: Spring1D::default(),
+            gesture_head_pitch_spring: Spring1D::default(),
+            gesture_head_roll_spring: Spring1D::default(),
+            gesture_seq: 0,
             blink_cooldown,
             blink_elapsed: 0.0,
             is_blinking: false,
@@ -466,6 +483,7 @@ impl AvatarAnimator {
             }
             self.active_gesture = cmd.gesture;
             self.gesture_elapsed = 0.0;
+            self.gesture_seq = self.gesture_seq.wrapping_add(1).max(1);
         }
     }
 
@@ -547,6 +565,16 @@ impl AvatarAnimator {
         let head_pitch = self.head_pitch_spring.step(target_pitch, HEAD_SPRING_OMEGA, dt);
         let head_roll = self.head_roll_spring.step(target_roll, HEAD_SPRING_OMEGA, dt);
 
+        let gesture_head_yaw = self
+            .gesture_head_yaw_spring
+            .step(gesture_out.head_yaw, HEAD_SPRING_OMEGA, dt);
+        let gesture_head_pitch =
+            self.gesture_head_pitch_spring
+                .step(gesture_out.head_pitch, HEAD_SPRING_OMEGA, dt);
+        let gesture_head_roll = self
+            .gesture_head_roll_spring
+            .step(gesture_out.head_roll, HEAD_SPRING_OMEGA, dt);
+
         self.step_emotions(dt);
         self.step_lip_sync(dt);
 
@@ -572,6 +600,10 @@ impl AvatarAnimator {
             gesture_wave: gesture_out.gesture_wave,
             gesture_wave_phase: gesture_out.gesture_wave_phase,
             gesture_shrug: gesture_out.gesture_shrug,
+            gesture_seq: self.gesture_seq,
+            gesture_head_yaw,
+            gesture_head_pitch,
+            gesture_head_roll,
             is_speaking: self.is_speaking,
             is_listening: self.is_listening,
             is_thinking: self.is_thinking,

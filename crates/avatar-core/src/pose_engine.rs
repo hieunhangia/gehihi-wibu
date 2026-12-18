@@ -3,7 +3,9 @@ use std::sync::Arc;
 use glam::{Quat, Vec3};
 
 use crate::formats::vrma::{REQUIRED_IDLE_CLIP, VrmaClip, VrmaLibrary};
-use crate::humanoid::{BoneMask, ExpressionKey, HumanoidBone, NormalizedPose, RigCalibration};
+use crate::humanoid::{
+    BoneMask, ExpressionKey, ExpressionOverrideType, HumanoidBone, NormalizedPose, RigCalibration,
+};
 use crate::state::{AvatarGesture, AvatarPose};
 
 const BASE_LOOP_INERTIAL_HALFLIFE_SEC: f32 = 0.11;
@@ -241,6 +243,7 @@ pub struct AvatarPoseEngine {
     base_loop: Option<LoopVrmaSlot>,
     active_action: Option<ActionVrmaSlot>,
     last_triggered_gesture: AvatarGesture,
+    last_triggered_gesture_seq: u64,
     arm_clearance_rad: f32,
     inertial: InertialState,
     pending_transition_halflife: Option<f32>,
@@ -275,6 +278,7 @@ impl AvatarPoseEngine {
             base_loop: None,
             active_action: None,
             last_triggered_gesture: AvatarGesture::None,
+            last_triggered_gesture_seq: 0,
             arm_clearance_rad: clamped_deg.to_radians(),
             inertial: InertialState::default(),
             pending_transition_halflife: None,
@@ -294,6 +298,7 @@ impl AvatarPoseEngine {
         self.pending_transition_halflife = None;
         self.active_action = None;
         self.last_triggered_gesture = AvatarGesture::None;
+        self.last_triggered_gesture_seq = 0;
         self.base_loop = self
             .vrma_library
             .get(REQUIRED_IDLE_CLIP)
@@ -382,8 +387,22 @@ impl AvatarPoseEngine {
     }
 
     fn step_action_clip(&mut self, pose: &AvatarPose, dt: f32) {
-        if pose.gesture != self.last_triggered_gesture {
+        let gesture_triggered = if pose.gesture_seq != 0 {
+            if pose.gesture_seq != self.last_triggered_gesture_seq {
+                self.last_triggered_gesture_seq = pose.gesture_seq;
+                self.last_triggered_gesture = pose.gesture;
+                true
+            } else {
+                false
+            }
+        } else if pose.gesture != self.last_triggered_gesture {
             self.last_triggered_gesture = pose.gesture;
+            true
+        } else {
+            false
+        };
+
+        if gesture_triggered {
             let can_auto_trigger = self
                 .active_action
                 .as_ref()
@@ -483,9 +502,31 @@ impl AvatarPoseEngine {
         let vrma_expr_arr = out.expressions;
 
         // Layer 2: Real-Time Reactive Gaze, Head/Neck Follow, Jaw, Blink, Lip-Sync & Emotions
-        let head_yaw = finite_or(pose.head_yaw, 0.0).clamp(-1.5, 1.5);
-        let head_pitch = finite_or(pose.head_pitch, 0.0).clamp(-1.5, 1.5);
-        let head_roll = finite_or(pose.head_roll, 0.0).clamp(-1.5, 1.5);
+        let action_drives_head_or_neck = self.active_action.as_ref().is_some_and(|slot| {
+            slot.clip
+                .bone_tracks
+                .iter()
+                .any(|bt| bt.bone == HumanoidBone::Head || bt.bone == HumanoidBone::Neck)
+        });
+        let (head_yaw, head_pitch, head_roll) = if action_drives_head_or_neck {
+            (
+                (finite_or(pose.head_yaw, 0.0) - finite_or(pose.gesture_head_yaw, 0.0))
+                    .clamp(-1.5, 1.5)
+                    * 0.25,
+                (finite_or(pose.head_pitch, 0.0) - finite_or(pose.gesture_head_pitch, 0.0))
+                    .clamp(-1.5, 1.5)
+                    * 0.25,
+                (finite_or(pose.head_roll, 0.0) - finite_or(pose.gesture_head_roll, 0.0))
+                    .clamp(-1.5, 1.5)
+                    * 0.25,
+            )
+        } else {
+            (
+                finite_or(pose.head_yaw, 0.0).clamp(-1.5, 1.5),
+                finite_or(pose.head_pitch, 0.0).clamp(-1.5, 1.5),
+                finite_or(pose.head_roll, 0.0).clamp(-1.5, 1.5),
+            )
+        };
         let eye_x = finite_or(pose.eye_x, 0.0).clamp(-1.0, 1.0);
         let eye_y = finite_or(pose.eye_y, 0.0).clamp(-1.0, 1.0);
         let mouth_open = sanitize_unit(pose.mouth_open);
@@ -493,6 +534,109 @@ impl AvatarPoseEngine {
 
         let has_eye_bones = calibration.bone_nodes[HumanoidBone::LeftEye.index()].is_some()
             || calibration.bone_nodes[HumanoidBone::RightEye.index()].is_some();
+
+        let w = &pose.emotion_weights;
+        let surprised = sanitize_unit(w.surprised);
+        let playful = sanitize_unit(w.playful);
+        let confused = sanitize_unit(w.confused);
+        let focused_w = sanitize_unit(w.focused);
+
+        out.set_expression(
+            ExpressionKey::Happy,
+            sanitize_unit(w.happy) + sanitize_unit(w.excited) * 0.9 + playful * 0.65,
+        );
+        out.set_expression(
+            ExpressionKey::Surprised,
+            surprised + sanitize_unit(w.excited) * 0.25,
+        );
+        out.set_expression(
+            ExpressionKey::Sad,
+            sanitize_unit(w.sad) + sanitize_unit(w.concerned) * 0.65,
+        );
+        out.set_expression(ExpressionKey::Relaxed, playful * 0.45);
+        out.set_expression(
+            ExpressionKey::Angry,
+            focused_w * 0.25 + confused * 0.20,
+        );
+        out.set_expression(ExpressionKey::Blink, blink);
+        if playful > 0.55 && blink < 0.05 {
+            out.set_expression(
+                ExpressionKey::BlinkLeft,
+                ((playful - 0.55) * 1.4).clamp(0.0, 0.75),
+            );
+        }
+
+        out.set_expression(ExpressionKey::Aa, sanitize_unit(pose.vowels.aa));
+        out.set_expression(ExpressionKey::Ih, sanitize_unit(pose.vowels.ih));
+        out.set_expression(ExpressionKey::Ou, sanitize_unit(pose.vowels.ou));
+        out.set_expression(ExpressionKey::Ee, sanitize_unit(pose.vowels.ee));
+        out.set_expression(ExpressionKey::Oh, sanitize_unit(pose.vowels.oh));
+
+        if !has_eye_bones {
+            out.set_expression(ExpressionKey::LookRight, eye_x.max(0.0));
+            out.set_expression(ExpressionKey::LookLeft, (-eye_x).max(0.0));
+            out.set_expression(ExpressionKey::LookUp, eye_y.max(0.0));
+            out.set_expression(ExpressionKey::LookDown, (-eye_y).max(0.0));
+        }
+
+        for k in 0..ExpressionKey::COUNT {
+            let mut val = out.expressions[k].max(vrma_expr_arr[k]).clamp(0.0, 1.0);
+            if calibration.expression_meta[k].is_binary {
+                val = if val >= 0.5 { 1.0 } else { 0.0 };
+            }
+            out.expressions[k] = val;
+        }
+
+        let mut blink_mult = 1.0_f32;
+        let mut mouth_mult = 1.0_f32;
+        let mut look_at_mult = 1.0_f32;
+        for k in 0..ExpressionKey::COUNT {
+            let weight = out.expressions[k];
+            if weight <= 1e-3 {
+                continue;
+            }
+            let meta = calibration.expression_meta[k];
+            let apply_override = |mult: &mut f32, ov: ExpressionOverrideType| match ov {
+                ExpressionOverrideType::None => {}
+                ExpressionOverrideType::Block => {
+                    *mult = (*mult).min((1.0 - weight).clamp(0.0, 1.0));
+                }
+                ExpressionOverrideType::Blend => {
+                    *mult *= (1.0 - 0.5 * weight).clamp(0.0, 1.0);
+                }
+            };
+            apply_override(&mut blink_mult, meta.override_blink);
+            apply_override(&mut mouth_mult, meta.override_mouth);
+            apply_override(&mut look_at_mult, meta.override_look_at);
+        }
+
+        for key in [
+            ExpressionKey::Blink,
+            ExpressionKey::BlinkLeft,
+            ExpressionKey::BlinkRight,
+        ] {
+            out.expressions[key.index()] *= blink_mult;
+        }
+        for key in [
+            ExpressionKey::Aa,
+            ExpressionKey::Ih,
+            ExpressionKey::Ou,
+            ExpressionKey::Ee,
+            ExpressionKey::Oh,
+        ] {
+            out.expressions[key.index()] *= mouth_mult;
+        }
+        if !has_eye_bones {
+            for key in [
+                ExpressionKey::LookUp,
+                ExpressionKey::LookDown,
+                ExpressionKey::LookLeft,
+                ExpressionKey::LookRight,
+            ] {
+                out.expressions[key.index()] *= look_at_mult;
+            }
+        }
+
         let has_neck_bone = calibration.bone_nodes[HumanoidBone::Neck.index()].is_some();
         let (neck_share, head_share) = if has_neck_bone {
             (0.35, 0.65)
@@ -537,65 +681,42 @@ impl AvatarPoseEngine {
                     * Quat::from_rotation_x(-head_pitch * head_share)
                     * Quat::from_rotation_z(-head_roll * head_share),
             );
-            let eye_rot =
-                Quat::from_rotation_y(eye_x * 0.30) * Quat::from_rotation_x(-eye_y * 0.20);
-            gaze.set_bone(HumanoidBone::LeftEye, eye_rot);
-            gaze.set_bone(HumanoidBone::RightEye, eye_rot);
-            gaze.set_bone(HumanoidBone::Jaw, Quat::from_rotation_x(mouth_open * 0.14));
+
+            let eye_x_eff = eye_x * look_at_mult;
+            let eye_y_eff = eye_y * look_at_mult;
+            let look_at = &calibration.look_at;
+            let v_limit = if eye_y_eff >= 0.0 {
+                look_at.vertical_up_rad
+            } else {
+                look_at.vertical_down_rad
+            };
+            let left_h_limit = if eye_x_eff >= 0.0 {
+                look_at.horizontal_inner_rad
+            } else {
+                look_at.horizontal_outer_rad
+            };
+            let right_h_limit = if eye_x_eff >= 0.0 {
+                look_at.horizontal_outer_rad
+            } else {
+                look_at.horizontal_inner_rad
+            };
+            let pitch_rot = Quat::from_rotation_x(-eye_y_eff * v_limit);
+            gaze.set_bone(
+                HumanoidBone::LeftEye,
+                Quat::from_rotation_y(eye_x_eff * left_h_limit) * pitch_rot,
+            );
+            gaze.set_bone(
+                HumanoidBone::RightEye,
+                Quat::from_rotation_y(eye_x_eff * right_h_limit) * pitch_rot,
+            );
+            gaze.set_bone(
+                HumanoidBone::Jaw,
+                Quat::from_rotation_x(mouth_open * mouth_mult * 0.14),
+            );
 
             out.blend_additive(&gaze, 1.0, gaze_mask);
         }
 
-        let w = &pose.emotion_weights;
-        let surprised = sanitize_unit(w.surprised);
-        let playful = sanitize_unit(w.playful);
-        let confused = sanitize_unit(w.confused);
-        let focused_w = sanitize_unit(w.focused);
-
-        out.set_expression(
-            ExpressionKey::Happy,
-            sanitize_unit(w.happy) + sanitize_unit(w.excited) * 0.9 + playful * 0.65,
-        );
-        out.set_expression(
-            ExpressionKey::Surprised,
-            surprised + sanitize_unit(w.excited) * 0.25,
-        );
-        out.set_expression(
-            ExpressionKey::Sad,
-            sanitize_unit(w.sad) + sanitize_unit(w.concerned) * 0.65,
-        );
-        out.set_expression(
-            ExpressionKey::Relaxed,
-            playful * 0.45 + sanitize_unit(w.neutral) * 0.15,
-        );
-        out.set_expression(
-            ExpressionKey::Angry,
-            focused_w * 0.25 + confused * 0.20,
-        );
-        out.set_expression(ExpressionKey::Blink, blink);
-        if playful > 0.55 && blink < 0.05 {
-            out.set_expression(
-                ExpressionKey::BlinkLeft,
-                ((playful - 0.55) * 1.4).clamp(0.0, 0.75),
-            );
-        }
-
-        out.set_expression(ExpressionKey::Aa, sanitize_unit(pose.vowels.aa));
-        out.set_expression(ExpressionKey::Ih, sanitize_unit(pose.vowels.ih));
-        out.set_expression(ExpressionKey::Ou, sanitize_unit(pose.vowels.ou));
-        out.set_expression(ExpressionKey::Ee, sanitize_unit(pose.vowels.ee));
-        out.set_expression(ExpressionKey::Oh, sanitize_unit(pose.vowels.oh));
-
-        if !has_eye_bones {
-            out.set_expression(ExpressionKey::LookRight, eye_x.max(0.0));
-            out.set_expression(ExpressionKey::LookLeft, (-eye_x).max(0.0));
-            out.set_expression(ExpressionKey::LookUp, eye_y.max(0.0));
-            out.set_expression(ExpressionKey::LookDown, (-eye_y).max(0.0));
-        }
-
-        for k in 0..ExpressionKey::COUNT {
-            out.expressions[k] = out.expressions[k].max(vrma_expr_arr[k]).clamp(0.0, 1.0);
-        }
         out
     }
 }
@@ -1385,6 +1506,166 @@ mod tests {
         assert!(
             out_full.bone_rotations[HumanoidBone::Chest.index()].abs_diff_eq(Quat::IDENTITY, 1e-5),
             "expected Chest to stay untouched when UpperChest is mapped"
+        );
+    }
+
+    #[test]
+    fn repeated_same_gesture_retriggers_vrma_via_gesture_seq() {
+        let mut engine = AvatarPoseEngine::with_arm_clearance_deg(0.0);
+        let mut lib = VrmaLibrary::new();
+        lib.insert(
+            REQUIRED_IDLE_CLIP,
+            Arc::new(make_test_vrma_clip(
+                REQUIRED_IDLE_CLIP,
+                1.0,
+                HumanoidBone::Spine,
+                Quat::from_rotation_x(0.1),
+                Quat::from_rotation_x(0.1),
+            )),
+        );
+        lib.insert(
+            "nod",
+            Arc::new(make_test_vrma_clip(
+                "nod",
+                0.5,
+                HumanoidBone::Head,
+                Quat::from_rotation_x(0.4),
+                Quat::from_rotation_x(0.4),
+            )),
+        );
+        engine.set_vrma_library(Arc::new(lib));
+
+        let cal = test_calibration();
+        let mut animator = crate::state::AvatarAnimator::new();
+
+        animator.apply_command(crate::state::AvatarStateCommand {
+            gesture: AvatarGesture::Nod,
+            ..Default::default()
+        });
+        let pose1 = animator.step(1.0 / 60.0);
+        assert_eq!(pose1.gesture_seq, 1);
+        let _ = engine.evaluate(&pose1, &cal, 1.0 / 60.0);
+        assert!(engine.active_action.is_some());
+
+        // Let the clip finish.
+        for _ in 0..35 {
+            let p = animator.step(1.0 / 60.0);
+            let _ = engine.evaluate(&p, &cal, 1.0 / 60.0);
+        }
+        assert!(engine.active_action.is_none());
+
+        // Trigger Nod again: same gesture variant, new gesture_seq must retrigger!
+        animator.apply_command(crate::state::AvatarStateCommand {
+            gesture: AvatarGesture::Nod,
+            ..Default::default()
+        });
+        let pose2 = animator.step(1.0 / 60.0);
+        assert_eq!(pose2.gesture_seq, 2);
+        let _ = engine.evaluate(&pose2, &cal, 1.0 / 60.0);
+        assert!(
+            engine.active_action.is_some(),
+            "repeating the same gesture must retrigger VRMA clip when gesture_seq increments"
+        );
+    }
+
+    #[test]
+    fn head_vrma_action_suppresses_double_nod_and_attenuates_gaze() {
+        let mut engine = AvatarPoseEngine::with_arm_clearance_deg(0.0);
+        let mut lib = VrmaLibrary::new();
+        lib.insert(
+            REQUIRED_IDLE_CLIP,
+            Arc::new(make_test_vrma_clip(
+                REQUIRED_IDLE_CLIP,
+                1.0,
+                HumanoidBone::Spine,
+                Quat::IDENTITY,
+                Quat::IDENTITY,
+            )),
+        );
+        lib.insert(
+            "nod",
+            Arc::new(make_test_vrma_clip(
+                "nod",
+                0.8,
+                HumanoidBone::Head,
+                Quat::IDENTITY,
+                Quat::IDENTITY,
+            )),
+        );
+        engine.set_vrma_library(Arc::new(lib));
+
+        let mut cal = test_calibration();
+        cal.bone_nodes[HumanoidBone::Neck.index()] = None;
+        cal.bone_nodes[HumanoidBone::UpperChest.index()] = None;
+
+        // With active Head VRMA action: gesture_head_pitch is subtracted and gaze is attenuated to 25%.
+        assert!(engine.play_vrma_clip("nod", false));
+        let pose = AvatarPose {
+            head_yaw: 0.4,
+            head_pitch: 0.5,
+            gesture_head_pitch: 0.3,
+            ..Default::default()
+        };
+        let out = engine.evaluate(&pose, &cal, 1.0 / 60.0);
+        let expected_yaw = 0.4 * 0.25;
+        let expected_pitch = (0.5 - 0.3) * 0.25;
+        let expected_head = Quat::from_rotation_y(expected_yaw) * Quat::from_rotation_x(-expected_pitch);
+        assert!(
+            out.bone_rotations[HumanoidBone::Head.index()].abs_diff_eq(expected_head, 1e-2),
+            "expected Head gaze to be attenuated to 25% with gesture_head subtracted, got {:?}",
+            out.bone_rotations[HumanoidBone::Head.index()]
+        );
+    }
+
+    #[test]
+    fn expression_override_blocks_blink_and_blends_mouth_without_relaxed_drift() {
+        let mut engine = AvatarPoseEngine::with_arm_clearance_deg(0.0);
+        let mut lib = VrmaLibrary::new();
+        lib.insert(
+            REQUIRED_IDLE_CLIP,
+            Arc::new(make_test_vrma_clip(
+                REQUIRED_IDLE_CLIP,
+                1.0,
+                HumanoidBone::Spine,
+                Quat::IDENTITY,
+                Quat::IDENTITY,
+            )),
+        );
+        engine.set_vrma_library(Arc::new(lib));
+
+        let mut cal = test_calibration();
+        cal.expression_meta[ExpressionKey::Happy.index()].override_blink =
+            ExpressionOverrideType::Block;
+        cal.expression_meta[ExpressionKey::Happy.index()].override_mouth =
+            ExpressionOverrideType::Blend;
+
+        let pose = AvatarPose {
+            emotion_weights: crate::state::EmotionWeights {
+                neutral: 1.0,
+                happy: 1.0,
+                ..Default::default()
+            },
+            blink: 1.0,
+            vowels: crate::VowelWeights {
+                aa: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let out = engine.evaluate(&pose, &cal, 1.0 / 60.0);
+        assert!(
+            out.expressions[ExpressionKey::Relaxed.index()] < 1e-5,
+            "neutral emotion must not drift into Relaxed expression"
+        );
+        assert!(
+            out.expressions[ExpressionKey::Blink.index()] < 1e-5,
+            "overrideBlink=block on Happy must block blink"
+        );
+        assert!(
+            (out.expressions[ExpressionKey::Aa.index()] - 0.5).abs() < 1e-4,
+            "overrideMouth=blend on Happy must halve mouth vowel weight, got {}",
+            out.expressions[ExpressionKey::Aa.index()]
         );
     }
 }
