@@ -827,14 +827,11 @@ impl RigCalibration {
         }
     }
 
-    pub fn apply_normalized_pose(
+    pub fn apply_normalized_pose_local(
         &self,
-        nodes: &[AvatarNode],
-        topo_order: &[usize],
         pose: &NormalizedPose,
         out_local_trans: &mut [Vec3],
         out_local_rots: &mut [Quat],
-        out_world: &mut [Mat4],
     ) {
         out_local_trans.copy_from_slice(&self.rest_local_trans);
         out_local_rots.copy_from_slice(&self.tpose_local_rots);
@@ -857,6 +854,18 @@ impl RigCalibration {
             out_local_trans[hips_idx] +=
                 self.parent_tpose_world_inv[HumanoidBone::Hips.index()] * pose.hips_translation;
         }
+    }
+
+    pub fn apply_normalized_pose(
+        &self,
+        nodes: &[AvatarNode],
+        topo_order: &[usize],
+        pose: &NormalizedPose,
+        out_local_trans: &mut [Vec3],
+        out_local_rots: &mut [Quat],
+        out_world: &mut [Mat4],
+    ) {
+        self.apply_normalized_pose_local(pose, out_local_trans, out_local_rots);
 
         let root_mat = Mat4::from_quat(self.root_facing_rot);
         evaluate_world_matrices(

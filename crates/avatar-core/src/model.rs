@@ -368,6 +368,16 @@ pub struct AvatarModel {
     pub gpu_mesh: GpuStaticMesh,
 }
 
+impl AvatarModel {
+    /// Release CPU-side raw texture pixels and uncompiled primitives after GPU upload.
+    pub fn release_cpu_upload_assets(&mut self) {
+        self.textures.clear();
+        self.textures.shrink_to_fit();
+        self.primitives.clear();
+        self.primitives.shrink_to_fit();
+    }
+}
+
 /// Computes a deterministic topological order respecting both `parent -> child`
 /// and `append.source_node -> node` dependencies.
 pub fn compute_eval_order(nodes: &[AvatarNode]) -> Vec<usize> {
@@ -427,18 +437,24 @@ pub fn compute_eval_order(nodes: &[AvatarNode]) -> Vec<usize> {
     eval_order
 }
 
-/// Applies MMD-style append/grant transforms in topological evaluation order.
-pub fn apply_append_transforms(
+/// Applies MMD-style append/grant transforms in topological evaluation order
+/// using caller-provided scratch buffers to avoid per-frame heap allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_append_transforms_with_scratch(
     nodes: &[AvatarNode],
     eval_order: &[usize],
     rest_local_trans: &[Vec3],
     rest_local_rots: &[Quat],
     local_trans: &mut [Vec3],
     local_rots: &mut [Quat],
+    eff_delta_rot: &mut Vec<Quat>,
+    eff_delta_trans: &mut Vec<Vec3>,
 ) {
     let n = nodes.len();
-    let mut eff_delta_rot = vec![Quat::IDENTITY; n];
-    let mut eff_delta_trans = vec![Vec3::ZERO; n];
+    eff_delta_rot.clear();
+    eff_delta_rot.resize(n, Quat::IDENTITY);
+    eff_delta_trans.clear();
+    eff_delta_trans.resize(n, Vec3::ZERO);
 
     for &idx in eval_order {
         if idx >= n {
@@ -474,6 +490,29 @@ pub fn apply_append_transforms(
         eff_delta_rot[idx] = d_rot;
         eff_delta_trans[idx] = d_trans;
     }
+}
+
+/// Applies MMD-style append/grant transforms in topological evaluation order.
+pub fn apply_append_transforms(
+    nodes: &[AvatarNode],
+    eval_order: &[usize],
+    rest_local_trans: &[Vec3],
+    rest_local_rots: &[Quat],
+    local_trans: &mut [Vec3],
+    local_rots: &mut [Quat],
+) {
+    let mut eff_delta_rot = Vec::new();
+    let mut eff_delta_trans = Vec::new();
+    apply_append_transforms_with_scratch(
+        nodes,
+        eval_order,
+        rest_local_trans,
+        rest_local_rots,
+        local_trans,
+        local_rots,
+        &mut eff_delta_rot,
+        &mut eff_delta_trans,
+    );
 }
 
 pub fn evaluate_world_matrices(
@@ -882,6 +921,10 @@ pub fn build_gpu_static_mesh(
                         }
                     }
                     if out_sum > 1e-5 {
+                        let inv = 1.0 / out_sum;
+                        for wk in &mut out_w {
+                            *wk *= inv;
+                        }
                         GpuSkinAttr {
                             joints: out_j,
                             weights: out_w,
@@ -1253,5 +1296,93 @@ mod tests {
         for r in &bad_local_r {
             assert!(r.is_finite() && r.is_normalized());
         }
+    }
+
+    #[test]
+    fn build_gpu_static_mesh_normalizes_skin_weights_including_partial_oob_joints() {
+        let nodes = vec![AvatarNode::default(), AvatarNode::default()];
+        let skins = vec![AvatarSkin {
+            joints: vec![0, 1],
+            inverse_bind_matrices: vec![Mat4::IDENTITY, Mat4::IDENTITY],
+        }];
+        let materials = vec![AvatarMaterial::default()];
+        let primitives = vec![AvatarPrimitive {
+            mesh_index: 0,
+            node_index: 0,
+            skin_index: Some(0),
+            material_index: 0,
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0]],
+            joints: vec![[0, 1, 0, 0], [0, 99, 0, 0]],
+            weights: vec![[0.4, 0.4, 0.0, 0.0], [0.3, 0.7, 0.0, 0.0]],
+            indices: vec![0, 1, 0],
+            morph_targets: Vec::new(),
+        }];
+
+        let gpu = build_gpu_static_mesh(&nodes, &skins, &materials, &primitives);
+        assert_eq!(gpu.skin_attrs.len(), 2);
+        assert!((gpu.skin_attrs[0].weights[0] - 0.5).abs() < 1e-6);
+        assert!((gpu.skin_attrs[0].weights[1] - 0.5).abs() < 1e-6);
+        assert!((gpu.skin_attrs[1].weights[0] - 1.0).abs() < 1e-6);
+        assert_eq!(gpu.skin_attrs[1].weights[1], 0.0);
+    }
+
+    #[test]
+    fn release_cpu_upload_assets_clears_textures_and_primitives_while_preserving_gpu_mesh() {
+        let nodes = vec![AvatarNode::default()];
+        let skins = Vec::new();
+        let materials = vec![AvatarMaterial::default()];
+        let textures = vec![AvatarTexture {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+        }];
+        let primitives = vec![AvatarPrimitive {
+            mesh_index: 0,
+            node_index: 0,
+            skin_index: None,
+            material_index: 0,
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            joints: Vec::new(),
+            weights: Vec::new(),
+            indices: vec![0, 1, 2],
+            morph_targets: Vec::new(),
+        }];
+        let gpu_mesh = build_gpu_static_mesh(&nodes, &skins, &materials, &primitives);
+        let calibration = RigCalibration::build(Quat::IDENTITY, &nodes, &[0], &HashMap::new());
+        let framing = CameraFraming::from_bounds(Vec3::ZERO, Vec3::ONE, 0.5);
+
+        let mut model = AvatarModel {
+            id: next_model_id(),
+            name: "Test".to_string(),
+            format: AvatarFormat::Vrm1,
+            nodes,
+            topo_order: vec![0],
+            eval_order: vec![0],
+            has_append_bones: false,
+            humanoid: HashMap::new(),
+            calibration,
+            expressions: HashMap::new(),
+            expr_morph_targets: std::array::from_fn(|_| Vec::new()),
+            skins,
+            materials,
+            textures,
+            primitives,
+            spring_system: SpringBoneSystem::default(),
+            ik_chains: Vec::new(),
+            framing,
+            gpu_mesh,
+        };
+
+        assert_eq!(model.textures.len(), 1);
+        assert_eq!(model.primitives.len(), 1);
+        model.release_cpu_upload_assets();
+        assert!(model.textures.is_empty());
+        assert!(model.primitives.is_empty());
+        assert_eq!(model.gpu_mesh.base_vertices.len(), 3);
+        assert_eq!(model.gpu_mesh.indices.len(), 3);
     }
 }

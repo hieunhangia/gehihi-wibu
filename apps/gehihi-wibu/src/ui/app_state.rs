@@ -4,9 +4,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use crate::avatar::{
-    AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarModel, AvatarPose, AvatarRig, GazeTarget,
-    LipSyncSample, VrmaLibrary, format_avatar_load_error_vietnamese,
-    format_missing_vrma_idle_error_vietnamese, load_avatar_entry,
+    AvatarAnimator, AvatarBackend, AvatarCatalog, AvatarEmotion, AvatarGesture, AvatarModel,
+    AvatarPose, AvatarRig, GazeTarget, LipSyncSample, VrmaLibrary,
+    format_avatar_load_error_vietnamese, format_missing_vrma_idle_error_vietnamese,
+    load_avatar_entry,
 };
 use desktop_io::cursor::{
     AvatarAnchor, DEFAULT_EYE_VIEWPORT_UV, GlobalCursorSample, NormalizedGaze,
@@ -61,12 +62,19 @@ impl AvatarAppState {
         let mut vrma_library = Arc::new(VrmaLibrary::new());
         let mut avatar_backend = None;
 
+        let mut preloaded_vrma = runtime_cfg.preloaded_vrma;
         match AvatarCatalog::ensure_and_discover(&runtime_cfg.avatar_config.avatar_dir) {
             Ok(catalog) => {
-                let (animations_dir, loaded_vrma) = VrmaLibrary::ensure_and_load_from_avatar_dir(
-                    &runtime_cfg.avatar_config.avatar_dir,
-                );
-                vrma_library = Arc::new(loaded_vrma);
+                let (animations_dir, loaded_vrma) = match preloaded_vrma.take() {
+                    Some((dir, lib)) => (dir, lib),
+                    None => {
+                        let (dir, lib) = VrmaLibrary::ensure_and_load_from_avatar_dir(
+                            &runtime_cfg.avatar_config.avatar_dir,
+                        );
+                        (dir, Arc::new(lib))
+                    }
+                };
+                vrma_library = loaded_vrma;
 
                 match catalog.resolve_selected_entry(
                     runtime_cfg.avatar_config.avatar_model.as_deref(),
@@ -256,6 +264,41 @@ impl AvatarAppState {
                 model: &backend.model,
                 snapshot: backend.rig.latest_snapshot(),
             })
+    }
+
+    /// Release CPU-side raw textures and primitives once the GPU pipeline confirms upload.
+    pub fn release_cpu_assets_if_uploaded(&mut self, cached_model_id: Option<u64>) {
+        let Some(uploaded_id) = cached_model_id else {
+            return;
+        };
+        if let Some(backend) = &mut self.avatar_backend
+            && backend.model.id == uploaded_id
+            && (!backend.model.textures.is_empty() || !backend.model.primitives.is_empty())
+            && let Some(model_mut) = Arc::get_mut(&mut backend.model)
+        {
+            model_mut.release_cpu_upload_assets();
+            tracing::debug!(
+                model_id = uploaded_id,
+                "Released CPU-side avatar upload assets after GPU upload"
+            );
+        }
+    }
+
+    /// Adaptive frame interval: 60 FPS when active/animating, 30 FPS when completely idle.
+    pub fn target_frame_interval(&self) -> Duration {
+        let active = self.ui_state.connection != ConnectionPhase::Idle
+            || self.avatar_pose.gesture != AvatarGesture::None
+            || self.avatar_pose.prev_gesture != AvatarGesture::None
+            || self.avatar_pose.emotion != AvatarEmotion::Neutral
+            || self
+                .avatar_backend
+                .as_ref()
+                .is_some_and(|b| b.rig.is_busy_animating());
+        if active {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(33)
+        }
     }
 
     pub fn toggle_session(&mut self) {
@@ -637,6 +680,7 @@ mod tests {
             startup_error: startup_error.map(ToString::to_string),
             tools: Arc::new(ToolRegistry::new()),
             avatar_state_tx: None,
+            preloaded_vrma: None,
         }
     }
 
@@ -1662,5 +1706,39 @@ mod tests {
                 active: true,
             }
         );
+    }
+
+    #[test]
+    fn target_frame_interval_paces_idle_30fps_and_active_60fps() {
+        let tmp = TempDirGuard::new("frame_interval");
+        let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        assert_eq!(app.target_frame_interval(), Duration::from_millis(33));
+
+        activate_test_app(&mut app);
+        assert_eq!(app.target_frame_interval(), Duration::from_millis(16));
+
+        app.handle_runtime_event(UiRuntimeEvent::Stopped { run_id: 1 });
+        assert_eq!(app.target_frame_interval(), Duration::from_millis(33));
+    }
+
+    #[test]
+    fn release_cpu_assets_if_uploaded_only_releases_matching_model_id() {
+        let tmp = TempDirGuard::new("release_cpu_assets");
+        write_pmx_folder_fixture(&tmp.path, true);
+        let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+
+        let model_id = app.render_input().unwrap().model.id;
+        assert!(!app.render_input().unwrap().model.textures.is_empty());
+
+        // Mismatched model ID must not release
+        app.release_cpu_assets_if_uploaded(Some(model_id.wrapping_add(999)));
+        assert!(!app.render_input().unwrap().model.textures.is_empty());
+
+        // Matching model ID releases CPU textures & primitives while keeping GPU mesh
+        app.release_cpu_assets_if_uploaded(Some(model_id));
+        let after = app.render_input().unwrap().model;
+        assert!(after.textures.is_empty());
+        assert!(after.primitives.is_empty());
+        assert!(!after.gpu_mesh.base_vertices.is_empty());
     }
 }

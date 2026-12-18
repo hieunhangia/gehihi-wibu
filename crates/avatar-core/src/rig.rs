@@ -5,7 +5,8 @@ use glam::{Mat4, Quat, Vec3, Vec4};
 use crate::formats::vrma::VrmaLibrary;
 use crate::humanoid::{ExpressionKey, NormalizedPose};
 use crate::model::{
-    AvatarModel, FrameSnapshot, MorphPatch, apply_append_transforms, evaluate_world_matrices,
+    AvatarModel, FrameSnapshot, MorphPatch, apply_append_transforms_with_scratch,
+    evaluate_world_matrices,
 };
 use crate::pose_engine::AvatarPoseEngine;
 use crate::spring::SpringBoneRuntime;
@@ -21,6 +22,8 @@ pub struct AvatarRig {
     scratch_local_trans: Vec<Vec3>,
     scratch_local_rots: Vec<Quat>,
     scratch_world: Vec<Mat4>,
+    scratch_append_rot: Vec<Quat>,
+    scratch_append_trans: Vec<Vec3>,
     scratch_morph_weights: Vec<Vec<f32>>,
 }
 
@@ -52,6 +55,8 @@ impl AvatarRig {
             scratch_local_trans: vec![Vec3::ZERO; node_count],
             scratch_local_rots: vec![Quat::IDENTITY; node_count],
             scratch_world: vec![Mat4::IDENTITY; node_count],
+            scratch_append_rot: vec![Quat::IDENTITY; node_count],
+            scratch_append_trans: vec![Vec3::ZERO; node_count],
             scratch_morph_weights,
         };
         let _ = state.evaluate(model, &AvatarPose::default(), 1.0 / 60.0, 260.0 / 320.0);
@@ -84,6 +89,10 @@ impl AvatarRig {
 
     pub fn has_required_idle_vrma(&self) -> bool {
         self.pose_engine.has_required_idle_vrma()
+    }
+
+    pub fn is_busy_animating(&self) -> bool {
+        self.pose_engine.is_busy_animating()
     }
 
     fn sync_snapshot_for_model(&mut self, model: &AvatarModel) {
@@ -181,23 +190,21 @@ impl AvatarRig {
         dt_sec: f32,
     ) -> &[Mat4] {
         self.ensure_scratch_buffers(model);
-        model.calibration.apply_normalized_pose(
-            &model.nodes,
-            &model.topo_order,
-            pose,
-            &mut self.scratch_local_trans,
-            &mut self.scratch_local_rots,
-            &mut self.scratch_world,
-        );
-
         if model.has_append_bones {
-            apply_append_transforms(
+            model.calibration.apply_normalized_pose_local(
+                pose,
+                &mut self.scratch_local_trans,
+                &mut self.scratch_local_rots,
+            );
+            apply_append_transforms_with_scratch(
                 &model.nodes,
                 &model.eval_order,
                 &model.calibration.rest_local_trans,
                 &model.calibration.tpose_local_rots,
                 &mut self.scratch_local_trans,
                 &mut self.scratch_local_rots,
+                &mut self.scratch_append_rot,
+                &mut self.scratch_append_trans,
             );
             evaluate_world_matrices(
                 &model.nodes,
@@ -205,6 +212,15 @@ impl AvatarRig {
                 Mat4::from_quat(model.calibration.root_facing_rot),
                 &self.scratch_local_trans,
                 &self.scratch_local_rots,
+                &mut self.scratch_world,
+            );
+        } else {
+            model.calibration.apply_normalized_pose(
+                &model.nodes,
+                &model.topo_order,
+                pose,
+                &mut self.scratch_local_trans,
+                &mut self.scratch_local_rots,
                 &mut self.scratch_world,
             );
         }

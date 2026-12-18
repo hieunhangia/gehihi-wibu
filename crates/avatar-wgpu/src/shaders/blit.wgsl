@@ -1,8 +1,8 @@
 struct BlitUniforms {
     encode_srgb: f32,
     filter_radius: f32,
-    _pad1: f32,
-    _pad2: f32,
+    unpremultiply: f32,
+    _pad: f32,
 };
 
 @group(0) @binding(0)
@@ -58,14 +58,19 @@ fn fs_blit(in: BlitOut) -> @location(0) vec4<f32> {
         out = textureSample(offscreen_tex, offscreen_sampler, in.uv);
     }
 
-    if (blit.encode_srgb > 0.5 && out.a > 1e-5) {
-        let rgb = out.rgb / out.a;
-        let srgb = vec3<f32>(
-            linear_to_srgb_channel(rgb.r),
-            linear_to_srgb_channel(rgb.g),
-            linear_to_srgb_channel(rgb.b),
-        );
-        return vec4<f32>(srgb * out.a, out.a);
+    if (out.a > 1e-5) {
+        var rgb = out.rgb / out.a;
+        if (blit.encode_srgb > 0.5) {
+            rgb = vec3<f32>(
+                linear_to_srgb_channel(rgb.r),
+                linear_to_srgb_channel(rgb.g),
+                linear_to_srgb_channel(rgb.b),
+            );
+        }
+        if (blit.unpremultiply > 0.5) {
+            return vec4<f32>(rgb, out.a);
+        }
+        return vec4<f32>(rgb * out.a, out.a);
     }
-    return out;
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 }

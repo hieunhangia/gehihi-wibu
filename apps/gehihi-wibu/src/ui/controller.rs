@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,9 @@ use tokio::task::JoinHandle;
 
 use voice_audio::engine::{AudioEngineConfig, AudioEvent, VoiceAudioEngine};
 use voice_audio::voice_fx::VoiceFxConfig;
-use crate::avatar::{AvatarConfig, AvatarStateCommand, LipSyncAnalyzer, LipSyncSample};
+use crate::avatar::{
+    AvatarConfig, AvatarStateCommand, LipSyncAnalyzer, LipSyncSample, VrmaLibrary,
+};
 use crate::config::AppConfig;
 use desktop_io::cursor::{GlobalCursorSample, GlobalCursorTracker};
 use desktop_io::screen::frame::create_screen_off_sentinel_jpeg;
@@ -243,6 +246,7 @@ pub struct RuntimeConfig {
     pub startup_error: Option<String>,
     pub tools: Arc<ToolRegistry>,
     pub avatar_state_tx: Option<broadcast::Sender<AvatarStateCommand>>,
+    pub preloaded_vrma: Option<(PathBuf, Arc<VrmaLibrary>)>,
 }
 
 /// Format a polite Vietnamese notice when Gemini sends a `GoAway` pre-refresh warning.
@@ -1376,6 +1380,7 @@ mod tests {
             startup_error: Some("missing config".to_string()),
             tools: Arc::new(ToolRegistry::new()),
             avatar_state_tx: None,
+            preloaded_vrma: None,
         };
 
         let mut bridge = RuntimeBridge::start(runtime_cfg, Some(wake)).expect("start bridge");
@@ -1429,6 +1434,7 @@ mod tests {
             startup_error: None,
             tools: Arc::new(ToolRegistry::new()),
             avatar_state_tx: None,
+            preloaded_vrma: None,
         };
 
         let mut bridge = RuntimeBridge::start(runtime_cfg, None).expect("start bridge");

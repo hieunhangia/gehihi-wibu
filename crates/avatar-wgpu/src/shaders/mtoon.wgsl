@@ -110,29 +110,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let l = normalize(vec3<f32>(0.35, 0.65, 0.85));
     let v = normalize(frame.camera_pos.xyz - in.world_pos);
     let ndotl = dot(n, l);
-    let toon_v = clamp(0.5 - ndotl * 0.5, 0.02, 0.98);
-
-    let view_n_raw = (frame.view * vec4<f32>(n, 0.0)).xyz;
-    let view_n_len = length(view_n_raw);
-    let view_n = select(vec3<f32>(0.0, 0.0, 1.0), view_n_raw / view_n_len, view_n_len > 1e-6);
-    let sphere_uv = clamp(vec2<f32>(view_n.x * 0.5 + 0.5, 0.5 - view_n.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
 
     let texel = textureSample(base_tex, base_sampler, in.uv);
-    let toon_rgb = textureSample(toon_tex, clamp_sampler, vec2<f32>(0.5, toon_v)).rgb;
-    let sphere_rgb = textureSample(sphere_tex, clamp_sampler, sphere_uv).rgb;
 
     let alpha = texel.a * mat.base_color.a;
     if (mat.params.x > 0.5 && mat.params.x < 1.5 && alpha < mat.params.y) {
         discard;
     }
 
+    let is_blend = mat.params.x >= 1.5;
+    let out_alpha = select(1.0, alpha, is_blend);
+
     let albedo = texel.rgb * mat.base_color.rgb;
     if (mat.params.z > 0.5) {
-        return vec4<f32>(albedo * alpha, alpha);
+        return vec4<f32>(albedo * out_alpha, out_alpha);
     }
 
     var base_lit: vec3<f32>;
     if (mat.mmd_params.x > 0.5) {
+        let toon_v = clamp(0.5 - ndotl * 0.5, 0.02, 0.98);
+        let toon_rgb = textureSample(toon_tex, clamp_sampler, vec2<f32>(0.5, toon_v)).rgb;
         base_lit = albedo * toon_rgb;
     } else {
         let toon_t = smoothstep(-0.08, 0.12, ndotl);
@@ -140,15 +137,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         base_lit = mix(shade_rgb, albedo, toon_t);
     }
 
-    if (mat.mmd_params.y > 0.5 && mat.mmd_params.y < 1.5) {
-        base_lit = base_lit * sphere_rgb;
-    } else if (mat.mmd_params.y >= 1.5) {
-        base_lit = base_lit + sphere_rgb;
+    if (mat.mmd_params.y > 0.5) {
+        let view_n_raw = (frame.view * vec4<f32>(n, 0.0)).xyz;
+        let view_n_len = length(view_n_raw);
+        let view_n = select(vec3<f32>(0.0, 0.0, 1.0), view_n_raw / view_n_len, view_n_len > 1e-6);
+        let sphere_uv = clamp(vec2<f32>(view_n.x * 0.5 + 0.5, 0.5 - view_n.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+        let sphere_rgb = textureSample(sphere_tex, clamp_sampler, sphere_uv).rgb;
+        if (mat.mmd_params.y < 1.5) {
+            base_lit = base_lit * sphere_rgb;
+        } else {
+            base_lit = base_lit + sphere_rgb;
+        }
     }
 
     let fresnel = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 3.0) * 0.16;
     let lit_rgb = clamp(base_lit + vec3<f32>(fresnel), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(lit_rgb * alpha, alpha);
+    return vec4<f32>(lit_rgb * out_alpha, out_alpha);
 }
 
 @vertex

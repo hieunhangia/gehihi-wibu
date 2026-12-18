@@ -99,6 +99,7 @@ struct WinitDesktopRunner {
     egui_state: Option<egui_winit::State>,
     renderer: Option<NativeRenderer>,
     next_frame_at: Instant,
+    minimized: bool,
     startup_error: Option<anyhow::Error>,
 }
 
@@ -200,9 +201,6 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
         match event {
             UserEvent::RuntimeWake => {
                 self.drain_runtime_events();
-                if let Some(window) = &self.window {
-                    window.request_redraw();
-                }
             }
         }
     }
@@ -229,15 +227,19 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
 
         match event {
             WindowEvent::CloseRequested => {
+                window.set_visible(false);
                 self.state.request_stop_if_active();
                 self.bridge.shutdown();
                 event_loop.exit();
             }
             WindowEvent::Resized(size) => {
+                self.minimized = size.width == 0 || size.height == 0;
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.resize(size.width, size.height);
                 }
-                window.request_redraw();
+                if !self.minimized {
+                    window.request_redraw();
+                }
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.state.set_display_scale(scale_factor as f32);
@@ -271,9 +273,20 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
             }
             WindowEvent::RedrawRequested => {
                 self.drain_runtime_events();
+                let phys_size = window.inner_size();
+                let is_minimized = window.is_minimized().unwrap_or(false)
+                    || phys_size.width == 0
+                    || phys_size.height == 0;
+                self.minimized = is_minimized;
+                if is_minimized {
+                    self.next_frame_at = Instant::now() + Duration::from_millis(250);
+                    return;
+                }
+
                 let sf = window.scale_factor() as f32;
                 self.state.set_display_scale(sf);
                 self.state.tick(Instant::now());
+                self.next_frame_at = Instant::now() + self.state.target_frame_interval();
 
                 let (Some(egui_ctx), Some(egui_state), Some(renderer)) = (
                     self.egui_ctx.as_ref(),
@@ -303,6 +316,7 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                             let _ = window.request_inner_size(LogicalSize::new(w as f64, h as f64));
                         }
                         HudAction::CloseWindow => {
+                            window.set_visible(false);
                             self.state.request_stop_if_active();
                             self.bridge.shutdown();
                             event_loop.exit();
@@ -313,7 +327,10 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                 }
 
                 match renderer.render_frame(self.state.render_input(), egui_ctx, full_output, sf) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        let cached_id = renderer.cached_avatar_model_id();
+                        self.state.release_cpu_assets_if_uploaded(cached_id);
+                    }
                     Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                         renderer.reconfigure();
                     }
@@ -342,8 +359,12 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.drain_runtime_events();
         let now = Instant::now();
+        if self.minimized {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(250)));
+            return;
+        }
         if now >= self.next_frame_at {
-            self.next_frame_at = now + FRAME_INTERVAL;
+            self.next_frame_at = now + self.state.target_frame_interval();
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
@@ -376,6 +397,7 @@ pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
         egui_state: None,
         renderer: None,
         next_frame_at: Instant::now() + FRAME_INTERVAL,
+        minimized: false,
         startup_error: None,
     };
 

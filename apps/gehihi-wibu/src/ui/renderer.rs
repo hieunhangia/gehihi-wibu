@@ -34,11 +34,17 @@ where
     }
 }
 
-/// Create a `wgpu::Instance` configured for transparent window surfaces.
-pub fn create_transparent_wgpu_instance() -> wgpu::Instance {
+/// Create a `wgpu::Instance` configured for transparent window surfaces, returning `(instance, backends)`.
+pub fn create_transparent_wgpu_instance_with_backends() -> (wgpu::Instance, wgpu::Backends) {
     let desc =
         build_transparent_instance_descriptor_for_os(std::env::consts::OS, |k| std::env::var(k).ok());
-    wgpu::Instance::new(&desc)
+    let backends = desc.backends;
+    (wgpu::Instance::new(&desc), backends)
+}
+
+/// Create a `wgpu::Instance` configured for transparent window surfaces.
+pub fn create_transparent_wgpu_instance() -> wgpu::Instance {
+    create_transparent_wgpu_instance_with_backends().0
 }
 
 /// Select the best available composite alpha mode for transparent window presentation.
@@ -111,11 +117,11 @@ impl NativeRenderer {
         width_px: u32,
         height_px: u32,
     ) -> Result<Self> {
-        let instance = create_transparent_wgpu_instance();
+        let (instance, backends) = create_transparent_wgpu_instance_with_backends();
         let surface = instance
             .create_surface(target)
             .context("failed to create wgpu surface")?;
-        Self::from_surface(instance, surface, width_px, height_px)
+        Self::from_surface(instance, backends, surface, width_px, height_px)
     }
 
     /// Initialize a native transparent renderer from an unsafe raw window/display surface target
@@ -130,48 +136,86 @@ impl NativeRenderer {
         width_px: u32,
         height_px: u32,
     ) -> Result<Self> {
-        let instance = create_transparent_wgpu_instance();
+        let (instance, backends) = create_transparent_wgpu_instance_with_backends();
         // SAFETY: Caller guarantees raw handles outlive `NativeRenderer`.
         let surface = unsafe { instance.create_surface_unsafe(target) }
             .context("failed to create unsafe wgpu surface")?;
-        Self::from_surface(instance, surface, width_px, height_px)
+        Self::from_surface(instance, backends, surface, width_px, height_px)
     }
 
     fn from_surface(
         instance: wgpu::Instance,
+        backends: wgpu::Backends,
         surface: wgpu::Surface<'static>,
         width_px: u32,
         height_px: u32,
     ) -> Result<Self> {
+        let has_user_wgpu_override = ["WGPU_ADAPTER_NAME", "WGPU_POWER_PREF", "WGPU_BACKEND"]
+            .iter()
+            .any(|k| {
+                std::env::var(k)
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty())
+            });
+        let gpu_mode = crate::ui::gpu::GpuPreferenceMode::from_env();
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .context("failed to build temporary runtime for wgpu initialization")?;
 
         let (adapter, device, queue) = rt.block_on(async {
-            let adapter = match wgpu::util::initialize_adapter_from_env_or_default(
-                &instance,
-                Some(&surface),
-            )
-            .await
-            {
-                Ok(adapter) => adapter,
-                Err(env_err) => {
-                    tracing::warn!(
-                        error = %env_err,
-                        "initialize_adapter_from_env_or_default failed; falling back to HighPerformance adapter request"
-                    );
-                    instance
-                        .request_adapter(&wgpu::RequestAdapterOptions {
-                            power_preference: wgpu::PowerPreference::from_env()
-                                .unwrap_or(wgpu::PowerPreference::HighPerformance),
-                            compatible_surface: Some(&surface),
-                            force_fallback_adapter: false,
-                        })
+            if has_user_wgpu_override
+                && let Ok(adapter) =
+                    wgpu::util::initialize_adapter_from_env_or_default(&instance, Some(&surface))
                         .await
-                        .context("failed to request compatible wgpu adapter")?
+                && let Ok((device, queue)) =
+                    adapter.request_device(&wgpu::DeviceDescriptor::default()).await
+            {
+                return Ok::<_, anyhow::Error>((adapter, device, queue));
+            }
+
+            let all_adapters = instance.enumerate_adapters(backends);
+            let supported_adapters: Vec<wgpu::Adapter> = all_adapters
+                .into_iter()
+                .filter(|a| a.is_surface_supported(&surface))
+                .collect();
+            let candidates: Vec<crate::ui::gpu::GpuAdapterCandidate> = supported_adapters
+                .iter()
+                .map(|a| crate::ui::gpu::GpuAdapterCandidate::from(a.get_info()))
+                .collect();
+            let ranked =
+                crate::ui::gpu::rank_candidates_indices(&candidates, gpu_mode, std::env::consts::OS);
+
+            for idx in ranked {
+                let candidate = &candidates[idx];
+                match supported_adapters[idx]
+                    .request_device(&wgpu::DeviceDescriptor::default())
+                    .await
+                {
+                    Ok((device, queue)) => {
+                        return Ok((supported_adapters[idx].clone(), device, queue));
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            name = %candidate.name,
+                            backend = ?candidate.backend,
+                            device_type = ?candidate.device_type,
+                            error = %err,
+                            "GPU adapter failed request_device verification; trying next candidate"
+                        );
+                    }
                 }
-            };
+            }
+
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::from_env()
+                        .unwrap_or(wgpu::PowerPreference::HighPerformance),
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                })
+                .await
+                .context("failed to request compatible wgpu adapter")?;
 
             let (device, queue) = adapter
                 .request_device(&wgpu::DeviceDescriptor::default())
@@ -181,6 +225,10 @@ impl NativeRenderer {
             Ok::<_, anyhow::Error>((adapter, device, queue))
         })?;
         drop(rt);
+
+        device.on_uncaptured_error(std::sync::Arc::new(|err| {
+            tracing::error!(error = %err, "Uncaptured wgpu device error");
+        }));
 
         let caps = surface.get_capabilities(&adapter);
         let format = select_surface_format(&caps.formats)
@@ -229,6 +277,7 @@ impl NativeRenderer {
             AvatarPipelineConfig {
                 surface_format: format,
                 ssaa_override,
+                post_multiplied: alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied,
             },
         );
         let egui_renderer =
@@ -255,6 +304,10 @@ impl NativeRenderer {
 
     pub fn size_px(&self) -> (u32, u32) {
         (self.surface_config.width, self.surface_config.height)
+    }
+
+    pub fn cached_avatar_model_id(&self) -> Option<u64> {
+        self.avatar_pipeline.cached_model_id()
     }
 
     /// Resize the swapchain surface. Zero-dimension resizes (e.g. minimized window) are ignored.

@@ -27,6 +27,7 @@ pub struct AvatarRenderInput<'a> {
 pub struct AvatarPipelineConfig {
     pub surface_format: wgpu::TextureFormat,
     pub ssaa_override: Option<u32>,
+    pub post_multiplied: bool,
 }
 
 impl AvatarPipelineConfig {
@@ -34,6 +35,7 @@ impl AvatarPipelineConfig {
         Self {
             surface_format,
             ssaa_override: None,
+            post_multiplied: false,
         }
     }
 }
@@ -132,7 +134,8 @@ fn build_material_uniforms(mat: &AvatarMaterial, texture_count: usize) -> Materi
 struct BlitUniforms {
     encode_srgb: f32,
     filter_radius: f32,
-    _pad: [f32; 2],
+    unpremultiply: f32,
+    _pad: f32,
 }
 
 /// Compute the adaptive offscreen render target dimensions and blit filter radius.
@@ -176,6 +179,7 @@ struct MaterialGpu {
 pub struct AvatarRenderPipeline {
     opaque_cull_back: wgpu::RenderPipeline,
     opaque_double_sided: wgpu::RenderPipeline,
+    blend_cull_back: wgpu::RenderPipeline,
     blend_double_sided: wgpu::RenderPipeline,
     outline_cull_front: wgpu::RenderPipeline,
     blit_pipeline: wgpu::RenderPipeline,
@@ -213,6 +217,7 @@ pub struct AvatarRenderPipeline {
     last_camera_key: Option<(u64, u32, u32)>,
     ssaa_override: Option<u32>,
     encode_srgb: f32,
+    unpremultiply: f32,
     last_blit_filter_radius: f32,
 }
 
@@ -458,6 +463,14 @@ impl AvatarRenderPipeline {
             true,
             wgpu::BlendState::REPLACE,
         );
+        let blend_cull_back = make_3d_pipeline(
+            "avatar_wgpu_blend_cull_back",
+            "vs_main",
+            "fs_main",
+            Some(wgpu::Face::Back),
+            false,
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        );
         let blend_double_sided = make_3d_pipeline(
             "avatar_wgpu_blend_double_sided",
             "vs_main",
@@ -481,6 +494,12 @@ impl AvatarRenderPipeline {
             push_constant_ranges: &[],
         });
 
+        let blit_blend = if config.post_multiplied {
+            wgpu::BlendState::REPLACE
+        } else {
+            wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING
+        };
+
         let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("avatar_wgpu_blit_pipeline"),
             layout: Some(&blit_layout),
@@ -495,7 +514,7 @@ impl AvatarRenderPipeline {
                 entry_point: Some("fs_blit"),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: config.surface_format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    blend: Some(blit_blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -541,13 +560,15 @@ impl AvatarRenderPipeline {
         } else {
             1.0
         };
+        let unpremultiply = if config.post_multiplied { 1.0 } else { 0.0 };
         let initial_filter_radius = 0.5_f32;
         let blit_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("avatar_wgpu_blit_uniforms"),
             contents: bytemuck::bytes_of(&BlitUniforms {
                 encode_srgb,
                 filter_radius: initial_filter_radius,
-                _pad: [0.0; 2],
+                unpremultiply,
+                _pad: 0.0,
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -585,7 +606,9 @@ impl AvatarRenderPipeline {
             ..Default::default()
         });
 
-        let fallback_tex = upload_rgba_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let fallback_tex =
+            upload_rgba_texture(device, queue, 1, 1, &[255, 255, 255, 255], max_dim);
         let fallback_white_view = fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         let (
@@ -605,6 +628,7 @@ impl AvatarRenderPipeline {
         Self {
             opaque_cull_back,
             opaque_double_sided,
+            blend_cull_back,
             blend_double_sided,
             outline_cull_front,
             blit_pipeline,
@@ -637,6 +661,7 @@ impl AvatarRenderPipeline {
             last_camera_key: None,
             ssaa_override: config.ssaa_override,
             encode_srgb,
+            unpremultiply,
             last_blit_filter_radius: initial_filter_radius,
         }
     }
@@ -678,7 +703,8 @@ impl AvatarRenderPipeline {
                 bytemuck::bytes_of(&BlitUniforms {
                     encode_srgb: self.encode_srgb,
                     filter_radius,
-                    _pad: [0.0; 2],
+                    unpremultiply: self.unpremultiply,
+                    _pad: 0.0,
                 }),
             );
             self.last_blit_filter_radius = filter_radius;
@@ -847,13 +873,22 @@ impl AvatarRenderPipeline {
                 }
             }
 
-            offscreen_pass.set_pipeline(&self.blend_double_sided);
+            let mut active_blend_double_sided: Option<bool> = None;
             let mut active_blend_mat_idx: Option<usize> = None;
             for chunk in &model.gpu_mesh.blend_chunks {
                 if chunk.index_count == 0 {
                     continue;
                 }
                 if let Some(mat_gpu) = self.model_materials.get(chunk.material_index) {
+                    if active_blend_double_sided != Some(mat_gpu.double_sided) {
+                        let pipe = if mat_gpu.double_sided {
+                            &self.blend_double_sided
+                        } else {
+                            &self.blend_cull_back
+                        };
+                        offscreen_pass.set_pipeline(pipe);
+                        active_blend_double_sided = Some(mat_gpu.double_sided);
+                    }
                     if active_blend_mat_idx != Some(chunk.material_index) {
                         offscreen_pass.set_bind_group(1, &mat_gpu.bind_group, &[]);
                         active_blend_mat_idx = Some(chunk.material_index);
@@ -885,9 +920,11 @@ impl AvatarRenderPipeline {
         self.model_materials.clear();
         self.model_has_outlines = false;
 
+        let max_dim = device.limits().max_texture_dimension_2d;
         let mut tex_views = Vec::with_capacity(model.textures.len());
         for tex in &model.textures {
-            let gpu_tex = upload_rgba_texture(device, queue, tex.width, tex.height, &tex.rgba);
+            let gpu_tex =
+                upload_rgba_texture(device, queue, tex.width, tex.height, &tex.rgba, max_dim);
             tex_views.push(gpu_tex.create_view(&wgpu::TextureViewDescriptor::default()));
             self._model_textures.push(gpu_tex);
         }
@@ -1308,11 +1345,19 @@ mod tests {
                 "mtoon.wgsl missing expected entry point `{entry}`"
             );
         }
+        assert!(
+            MTOON_WGSL.contains("out_alpha"),
+            "mtoon.wgsl missing out_alpha opaque/mask clamp"
+        );
         for entry in ["fn vs_blit", "fn fs_blit"] {
             assert!(
                 BLIT_WGSL.contains(entry),
                 "blit.wgsl missing expected entry point `{entry}`"
             );
         }
+        assert!(
+            BLIT_WGSL.contains("unpremultiply"),
+            "blit.wgsl missing unpremultiply uniform field"
+        );
     }
 }

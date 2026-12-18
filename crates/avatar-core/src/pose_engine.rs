@@ -339,6 +339,10 @@ impl AvatarPoseEngine {
         self.base_loop.as_ref().map(|slot| slot.key)
     }
 
+    pub fn is_busy_animating(&self) -> bool {
+        self.active_action.is_some() || self.inertial.active
+    }
+
     fn select_base_loop_key(&self, pose: &AvatarPose) -> &'static str {
         if pose.is_speaking && self.vrma_library.contains("speaking") {
             "speaking"

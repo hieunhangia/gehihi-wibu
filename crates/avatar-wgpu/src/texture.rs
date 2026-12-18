@@ -1,26 +1,48 @@
+use std::borrow::Cow;
+use std::sync::LazyLock;
+
+static SRGB_TO_LINEAR_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let s = i as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    })
+});
+
+static LINEAR_TO_SRGB_LUT: LazyLock<[u8; 4097]> = LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let v = (i as f32 / 4096.0).clamp(0.0, 1.0);
+        let s = if v <= 0.0031308 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (s * 255.0).round().clamp(0.0, 255.0) as u8
+    })
+});
+
 /// Compute the full mipmap level count down to 1x1 for the given texture dimensions.
 pub fn mip_level_count_for(width: u32, height: u32) -> u32 {
     let max_dim = width.max(height).max(1);
     u32::BITS - max_dim.leading_zeros()
 }
 
+#[inline]
 fn srgb_u8_to_linear(c: u8) -> f32 {
-    let s = c as f32 / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+    SRGB_TO_LINEAR_LUT[c as usize]
 }
 
+#[inline]
 fn linear_to_srgb_u8(v: f32) -> u8 {
-    let v = v.clamp(0.0, 1.0);
-    let s = if v <= 0.0031308 {
-        v * 12.92
+    let idx = if v.is_finite() {
+        ((v.clamp(0.0, 1.0) * 4096.0).round() as usize).min(4096)
     } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
+        0
     };
-    (s * 255.0).round().clamp(0.0, 255.0) as u8
+    LINEAR_TO_SRGB_LUT[idx]
 }
 
 fn downsample_rgba_srgb_mip(src_w: u32, src_h: u32, src: &[u8]) -> (u32, u32, Vec<u8>) {
@@ -108,16 +130,43 @@ pub fn generate_rgba_srgb_mip_chain(
     chain
 }
 
+pub(crate) fn downsample_to_max_dim<'a>(
+    width: u32,
+    height: u32,
+    rgba: &'a [u8],
+    max_dim: u32,
+) -> (u32, u32, Cow<'a, [u8]>) {
+    let mut w = width.max(1);
+    let mut h = height.max(1);
+    let limit = max_dim.max(1);
+    let expected_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if rgba.len() < expected_len || (w <= limit && h <= limit) {
+        return (w, h, Cow::Borrowed(rgba));
+    }
+
+    let (mut cur_w, mut cur_h, mut cur_data) = downsample_rgba_srgb_mip(w, h, &rgba[..expected_len]);
+    while cur_w > limit || cur_h > limit {
+        let (nw, nh, ndata) = downsample_rgba_srgb_mip(cur_w, cur_h, &cur_data);
+        cur_w = nw;
+        cur_h = nh;
+        cur_data = ndata;
+    }
+    w = cur_w;
+    h = cur_h;
+    (w, h, Cow::Owned(cur_data))
+}
+
 pub(crate) fn upload_rgba_texture(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     width: u32,
     height: u32,
     rgba: &[u8],
+    max_dim: u32,
 ) -> wgpu::Texture {
-    let w = width.max(1);
-    let h = height.max(1);
-    let has_valid_data = rgba.len() >= (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    let (w, h, clamped_rgba) = downsample_to_max_dim(width, height, rgba, max_dim);
+    let has_valid_data =
+        clamped_rgba.len() >= (w as usize).saturating_mul(h as usize).saturating_mul(4);
     let mip_level_count = if has_valid_data {
         mip_level_count_for(w, h)
     } else {
@@ -138,7 +187,7 @@ pub(crate) fn upload_rgba_texture(
         view_formats: &[],
     });
     if has_valid_data {
-        let chain = generate_rgba_srgb_mip_chain(w, h, rgba);
+        let chain = generate_rgba_srgb_mip_chain(w, h, clamped_rgba.as_ref());
         for (level, (mip_w, mip_h, mip_data)) in chain.iter().enumerate() {
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
@@ -235,5 +284,34 @@ mod tests {
         assert!(mip1[0] > 120 && mip1[0] < 150);
         assert_eq!(mip1[0], mip1[1]);
         assert_eq!(mip1[1], mip1[2]);
+    }
+
+    #[test]
+    fn srgb_luts_match_powf_within_1_lsb_and_downsample_to_max_dim_clamps() {
+        for c in 0u8..=255 {
+            let s = c as f32 / 255.0;
+            let expected_lin = if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            };
+            assert!((srgb_u8_to_linear(c) - expected_lin).abs() < 1e-6);
+
+            let lut_back = linear_to_srgb_u8(expected_lin);
+            assert!(
+                lut_back.abs_diff(c) <= 1,
+                "LUT round-trip mismatch for {c}: got {lut_back}"
+            );
+        }
+
+        let big = vec![200u8; 16 * 12 * 4];
+        let (w, h, out) = downsample_to_max_dim(16, 12, &big, 4);
+        assert!(w <= 4 && h <= 4);
+        assert_eq!((w, h), (4, 3));
+        assert_eq!(out.len(), (w * h * 4) as usize);
+
+        let (w_ok, h_ok, out_ok) = downsample_to_max_dim(4, 3, &out, 8);
+        assert_eq!((w_ok, h_ok), (4, 3));
+        assert!(matches!(out_ok, Cow::Borrowed(_)));
     }
 }

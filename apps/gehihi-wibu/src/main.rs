@@ -11,7 +11,10 @@ use gehihi_wibu::ui::controller::RuntimeConfig;
 use gehihi_wibu::ui::shell::run_adaptive_desktop;
 use live_session::ToolRegistry;
 
+#[cfg(debug_assertions)]
 const DEFAULT_LOG_FILTER: &str = "info,gehihi_wibu=debug,agent_tools=debug,avatar_core=debug,avatar_wgpu=debug,desktop_io=debug,gemini_live=debug,live_session=debug,tavily_client=debug,voice_audio=debug";
+#[cfg(not(debug_assertions))]
+const DEFAULT_LOG_FILTER: &str = "info";
 
 fn main() -> anyhow::Result<()> {
     let filter = EnvFilter::try_from_default_env()
@@ -19,12 +22,13 @@ fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     dotenvy::dotenv().ok();
-    let _gpu_report = gehihi_wibu::ui::gpu::configure_preferred_gpu_from_env();
 
     let avatar_config = AvatarConfig::from_env();
-    let (_anim_dir, vrma_library) =
+    let (anim_dir, vrma_library) =
         VrmaLibrary::ensure_and_load_from_avatar_dir(&avatar_config.avatar_dir);
+    let vrma_library = Arc::new(vrma_library);
     let action_clips = vrma_library.action_clip_names();
+    let preloaded_vrma = Some((anim_dir, Arc::clone(&vrma_library)));
     let voice_fx_config = VoiceFxConfig::from_env();
 
     let runtime_cfg = match AppConfig::from_env() {
@@ -36,6 +40,7 @@ fn main() -> anyhow::Result<()> {
                 startup_error: None,
                 tools: Arc::new(bundle.registry),
                 avatar_state_tx: Some(bundle.avatar_state_tx),
+                preloaded_vrma,
             },
             Err(err) => {
                 tracing::warn!(error = %err, "Failed to initialize tool registry");
@@ -49,6 +54,7 @@ fn main() -> anyhow::Result<()> {
                     ),
                     tools: Arc::new(ToolRegistry::new()),
                     avatar_state_tx: None,
+                    preloaded_vrma,
                 }
             }
         },
@@ -64,6 +70,7 @@ fn main() -> anyhow::Result<()> {
                 ),
                 tools: Arc::new(ToolRegistry::new()),
                 avatar_state_tx: None,
+                preloaded_vrma,
             }
         }
     };

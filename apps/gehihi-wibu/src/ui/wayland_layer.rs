@@ -6,7 +6,7 @@ use anyhow::Context as _;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState};
+use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
 use smithay_client_toolkit::delegate_registry;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel as calloop_channel;
@@ -125,6 +125,7 @@ struct WaylandLayerRunner {
     seat_state: SeatState,
     output_state: OutputState,
     conn: Connection,
+    qh: QueueHandle<Self>,
 
     state: AvatarAppState,
     bridge: RuntimeBridge,
@@ -136,6 +137,9 @@ struct WaylandLayerRunner {
     started_at: Instant,
     pending_egui_events: Vec<egui::Event>,
     pointer_pos: Option<egui::Pos2>,
+    frame_callback_pending: bool,
+    last_render_at: Option<Instant>,
+    urgent_redraw: bool,
     needs_redraw: bool,
     should_exit: bool,
     fatal_error: Option<anyhow::Error>,
@@ -150,6 +154,16 @@ impl WaylandLayerRunner {
 
     fn render_if_ready(&mut self) {
         if self.should_exit || self.renderer.is_none() {
+            return;
+        }
+        if self.frame_callback_pending && !self.urgent_redraw {
+            return;
+        }
+        if !self.urgent_redraw
+            && self
+                .last_render_at
+                .is_some_and(|t| t.elapsed() < self.state.target_frame_interval())
+        {
             return;
         }
 
@@ -210,26 +224,41 @@ impl WaylandLayerRunner {
             return;
         };
 
+        if !self.frame_callback_pending {
+            let wl_surf = self.layer_surface.wl_surface();
+            wl_surf.frame(&self.qh, FrameCallbackData(wl_surf.clone()));
+            self.frame_callback_pending = true;
+        }
+
         match renderer.render_frame(
             self.state.render_input(),
             &self.egui_ctx,
             full_output,
             scale,
         ) {
-            Ok(()) => {}
+            Ok(()) => {
+                self.last_render_at = Some(Instant::now());
+                self.urgent_redraw = false;
+                let cached_id = renderer.cached_avatar_model_id();
+                self.state.release_cpu_assets_if_uploaded(cached_id);
+            }
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 renderer.reconfigure();
+                self.frame_callback_pending = false;
                 self.needs_redraw = true;
             }
             Err(wgpu::SurfaceError::Timeout) => {
+                self.frame_callback_pending = false;
                 tracing::debug!("wayland wgpu surface acquire timed out");
             }
             Err(wgpu::SurfaceError::OutOfMemory) => {
+                self.frame_callback_pending = false;
                 tracing::error!("wayland wgpu surface out of memory; shutting down");
                 self.state.request_stop_if_active();
                 self.should_exit = true;
             }
             Err(wgpu::SurfaceError::Other) => {
+                self.frame_callback_pending = false;
                 tracing::warn!("wayland wgpu surface error: Other");
             }
         }
@@ -273,9 +302,13 @@ impl CompositorHandler for WaylandLayerRunner {
         &mut self,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
-        _surface: &wl_surface::WlSurface,
+        surface: &wl_surface::WlSurface,
         _time: u32,
     ) {
+        if *surface == *self.layer_surface.wl_surface() {
+            self.frame_callback_pending = false;
+            self.needs_redraw = true;
+        }
     }
 
     fn surface_enter(
@@ -402,6 +435,8 @@ impl LayerShellHandler for WaylandLayerRunner {
         }
 
         self.state.set_display_scale(scale as f32);
+        self.frame_callback_pending = false;
+        self.urgent_redraw = true;
         self.needs_redraw = true;
         self.render_if_ready();
     }
@@ -461,7 +496,16 @@ impl PointerHandler for WaylandLayerRunner {
             }
             let pos = egui::Pos2::new(event.position.0 as f32, event.position.1 as f32);
             match event.kind {
-                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                PointerEventKind::Enter { .. } => {
+                    self.pointer_pos = Some(pos);
+                    self.pending_egui_events.push(egui::Event::PointerMoved(pos));
+                    if !self.egui_ctx.is_pointer_over_area() {
+                        self.state.on_local_cursor_moved(pos.x, pos.y);
+                    }
+                    self.urgent_redraw = true;
+                    self.needs_redraw = true;
+                }
+                PointerEventKind::Motion { .. } => {
                     self.pointer_pos = Some(pos);
                     self.pending_egui_events.push(egui::Event::PointerMoved(pos));
                     if !self.egui_ctx.is_pointer_over_area() {
@@ -472,6 +516,7 @@ impl PointerHandler for WaylandLayerRunner {
                 PointerEventKind::Leave { .. } => {
                     self.pointer_pos = None;
                     self.pending_egui_events.push(egui::Event::PointerGone);
+                    self.urgent_redraw = true;
                     self.needs_redraw = true;
                 }
                 PointerEventKind::Press { button, .. } => {
@@ -483,6 +528,7 @@ impl PointerHandler for WaylandLayerRunner {
                             pressed: true,
                             modifiers: egui::Modifiers::NONE,
                         });
+                        self.urgent_redraw = true;
                         self.needs_redraw = true;
                     }
                 }
@@ -495,6 +541,7 @@ impl PointerHandler for WaylandLayerRunner {
                             pressed: false,
                             modifiers: egui::Modifiers::NONE,
                         });
+                        self.urgent_redraw = true;
                         self.needs_redraw = true;
                     }
                 }
@@ -592,7 +639,7 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
 
     loop_handle
         .insert_source(Timer::from_duration(FRAME_INTERVAL), |_, _, runner| {
-            if runner.renderer.is_some() {
+            if runner.renderer.is_some() && !runner.frame_callback_pending {
                 runner.needs_redraw = true;
             }
             TimeoutAction::ToDuration(FRAME_INTERVAL)
@@ -607,6 +654,7 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
         seat_state,
         output_state,
         conn,
+        qh,
         state,
         bridge,
         egui_ctx,
@@ -617,6 +665,9 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
         started_at: Instant::now(),
         pending_egui_events: Vec::new(),
         pointer_pos: None,
+        frame_callback_pending: false,
+        last_render_at: None,
+        urgent_redraw: false,
         needs_redraw: false,
         should_exit: false,
         fatal_error: None,
@@ -723,6 +774,7 @@ mod tests {
             startup_error: None,
             tools: std::sync::Arc::new(live_session::ToolRegistry::new()),
             avatar_state_tx: None,
+            preloaded_vrma: None,
         };
 
         let mut state = AvatarAppState::new(runtime_cfg);

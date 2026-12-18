@@ -412,12 +412,12 @@ fn parse_textures(
 
     for tex in gltf.document.textures() {
         let img = tex.source();
-        let bytes_opt: Option<Vec<u8>> = match img.source() {
+        let bytes_opt: Option<std::borrow::Cow<'_, [u8]>> = match img.source() {
             gltf::image::Source::View { view, .. } => {
                 buffers.get(view.buffer().index()).and_then(|buf| {
                     let start = view.offset();
                     let end = start.saturating_add(view.length());
-                    buf.get(start..end).map(|s| s.to_vec())
+                    buf.get(start..end).map(std::borrow::Cow::Borrowed)
                 })
             }
             gltf::image::Source::Uri { uri, .. } => uri.strip_prefix("data:").and_then(|rest| {
@@ -425,6 +425,7 @@ fn parse_textures(
                 base64::engine::general_purpose::STANDARD
                     .decode(encoded.trim())
                     .ok()
+                    .map(std::borrow::Cow::Owned)
             }),
         };
 
@@ -732,20 +733,37 @@ fn parse_primitives(
                 .filter(|&i| i < material_count)
                 .unwrap_or(0);
 
-            for &(node_index, skin_index) in instances {
+            if instances.len() == 1 {
+                let (node_index, skin_index) = instances[0];
                 out.push(AvatarPrimitive {
                     mesh_index: mesh.index(),
                     node_index,
                     skin_index,
                     material_index,
-                    positions: positions.clone(),
-                    normals: normals.clone(),
-                    uvs: uvs.clone(),
-                    joints: joints.clone(),
-                    weights: weights.clone(),
-                    indices: indices.clone(),
-                    morph_targets: morph_targets.clone(),
+                    positions,
+                    normals,
+                    uvs,
+                    joints,
+                    weights,
+                    indices,
+                    morph_targets,
                 });
+            } else {
+                for &(node_index, skin_index) in instances {
+                    out.push(AvatarPrimitive {
+                        mesh_index: mesh.index(),
+                        node_index,
+                        skin_index,
+                        material_index,
+                        positions: positions.clone(),
+                        normals: normals.clone(),
+                        uvs: uvs.clone(),
+                        joints: joints.clone(),
+                        weights: weights.clone(),
+                        indices: indices.clone(),
+                        morph_targets: morph_targets.clone(),
+                    });
+                }
             }
         }
     }
