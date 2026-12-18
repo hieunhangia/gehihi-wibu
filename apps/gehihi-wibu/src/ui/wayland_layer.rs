@@ -6,7 +6,9 @@ use anyhow::Context as _;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
-use smithay_client_toolkit::compositor::{CompositorHandler, CompositorState, FrameCallbackData};
+use smithay_client_toolkit::compositor::{
+    CompositorHandler, CompositorState, FrameCallbackData, Region,
+};
 use smithay_client_toolkit::delegate_registry;
 use smithay_client_toolkit::output::{OutputHandler, OutputState};
 use smithay_client_toolkit::reexports::calloop::channel as calloop_channel;
@@ -31,7 +33,10 @@ use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use desktop_io::cursor::AvatarAnchor;
 use crate::ui::app_state::AvatarAppState;
 use crate::ui::controller::{RuntimeBridge, RuntimeConfig, WakeCallback};
-use crate::ui::hud::{HudAction, configure_hud_fonts, draw_hud};
+use crate::ui::hud::{
+    HudAction, HudOutput, click_through_from_env, compute_input_region_rects,
+    configure_hud_fonts, draw_hud,
+};
 use crate::ui::renderer::NativeRenderer;
 use crate::ui::theme;
 
@@ -120,6 +125,7 @@ struct WaylandLayerRunner {
     // Drop renderer strictly before `layer_surface` and `conn`.
     renderer: Option<NativeRenderer>,
     layer_surface: LayerSurface,
+    compositor: CompositorState,
     pointer: Option<wl_pointer::WlPointer>,
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -139,6 +145,8 @@ struct WaylandLayerRunner {
     pointer_pos: Option<egui::Pos2>,
     frame_callback_pending: bool,
     last_render_at: Option<Instant>,
+    click_through: bool,
+    last_input_rects: Option<Vec<(i32, i32, i32, i32)>>,
     urgent_redraw: bool,
     needs_redraw: bool,
     should_exit: bool,
@@ -149,6 +157,39 @@ impl WaylandLayerRunner {
     fn drain_runtime_events(&mut self) {
         for ev in self.bridge.drain_events() {
             self.state.handle_runtime_event(ev);
+        }
+    }
+
+    fn sync_input_region(&mut self, hud_rects: &[egui::Rect]) {
+        if !self.click_through {
+            if self.last_input_rects.take().is_some() {
+                self.layer_surface.wl_surface().set_input_region(None);
+            }
+            return;
+        }
+
+        let region_rects =
+            compute_input_region_rects(hud_rects, self.logical_width, self.logical_height, 2.0);
+        if region_rects.is_empty() {
+            return;
+        }
+        if self.last_input_rects.as_deref() == Some(region_rects.as_slice()) {
+            return;
+        }
+
+        match Region::new(&self.compositor) {
+            Ok(region) => {
+                for &(x, y, w, h) in &region_rects {
+                    region.add(x, y, w, h);
+                }
+                self.layer_surface
+                    .wl_surface()
+                    .set_input_region(Some(region.wl_region()));
+                self.last_input_rects = Some(region_rects);
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "Failed to allocate wl_region for HUD click-through");
+            }
         }
     }
 
@@ -186,12 +227,12 @@ impl WaylandLayerRunner {
             .or_default()
             .native_pixels_per_point = Some(scale);
 
-        let mut actions = Vec::new();
+        let mut hud_output = HudOutput::default();
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            actions = draw_hud(ctx, &self.state.hud_view_state(true));
+            hud_output = draw_hud(ctx, &self.state.hud_view_state(true));
         });
 
-        for action in actions {
+        for action in hud_output.actions {
             match action {
                 HudAction::ToggleSession => self.state.toggle_session(),
                 HudAction::ToggleMic => self.state.toggle_mic(),
@@ -219,6 +260,7 @@ impl WaylandLayerRunner {
         }
 
         self.needs_redraw = false;
+        self.sync_input_region(&hud_output.interactive_rects);
 
         let Some(renderer) = self.renderer.as_mut() else {
             return;
@@ -435,6 +477,7 @@ impl LayerShellHandler for WaylandLayerRunner {
         }
 
         self.state.set_display_scale(scale as f32);
+        self.last_input_rects = None;
         self.frame_callback_pending = false;
         self.urgent_redraw = true;
         self.needs_redraw = true;
@@ -646,9 +689,16 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
         })
         .map_err(|err| anyhow::anyhow!("failed to insert frame timer into calloop: {err}"))?;
 
+    let click_through = click_through_from_env();
+    tracing::info!(
+        click_through,
+        "Wayland layer-shell HUD-only click-through configured"
+    );
+
     let mut runner = WaylandLayerRunner {
         renderer: None,
         layer_surface,
+        compositor,
         pointer: None,
         registry_state,
         seat_state,
@@ -667,6 +717,8 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
         pointer_pos: None,
         frame_callback_pending: false,
         last_render_at: None,
+        click_through,
+        last_input_rects: None,
         urgent_redraw: false,
         needs_redraw: false,
         should_exit: false,

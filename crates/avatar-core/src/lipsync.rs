@@ -1,7 +1,7 @@
 use std::f32::consts::PI;
 
-const NOISE_FLOOR_RMS: f32 = 0.012;
-const MAX_OPENNESS_RMS: f32 = 0.22;
+const NOISE_FLOOR_RMS: f32 = 0.0075;
+const MAX_OPENNESS_RMS: f32 = 0.13;
 const SILENCE_THRESHOLD: f32 = 0.001;
 const LOW_BAND_HZ: f32 = 360.0;
 const MID_BAND_HZ: f32 = 950.0;
@@ -83,7 +83,7 @@ impl LipSyncAnalyzer {
         }
 
         let norm = ((rms - NOISE_FLOOR_RMS) / (MAX_OPENNESS_RMS - NOISE_FLOOR_RMS)).clamp(0.0, 1.0);
-        let openness = norm.powf(0.65).clamp(0.0, 1.0);
+        let openness = norm.powf(0.50).clamp(0.0, 1.0);
 
         let e_low = self.goertzel_power(samples, LOW_BAND_HZ);
         let e_mid = self.goertzel_power(samples, MID_BAND_HZ);
@@ -102,6 +102,12 @@ impl LipSyncAnalyzer {
         let mut ou = (l * (1.0 - 0.40 * m) * (1.0 - 0.60 * h)).max(0.0);
         let mut ee = (0.50 * m + 0.50 * h).max(0.0);
         let mut ih = ((0.25 * l + 0.75 * h) * (0.60 + 0.40 * zcr_norm)).max(0.0);
+
+        aa *= aa;
+        oh *= oh;
+        ou *= ou;
+        ee *= ee;
+        ih *= ih;
 
         let raw_sum = aa + oh + ou + ee + ih;
         if !raw_sum.is_finite() || raw_sum <= 1e-6 {
@@ -246,5 +252,29 @@ mod tests {
 
         let all_nan = vec![f32::NAN; 320];
         assert_eq!(analyzer.analyze(&all_nan), LipSyncSample::silent());
+    }
+
+    #[test]
+    fn normal_speech_rms_produces_clearly_visible_openness_and_dominant_vowel() {
+        let analyzer = LipSyncAnalyzer::new(16_000);
+        let samples = sine_wave(950.0, 0.08, 16_000, 320);
+        let out = analyzer.analyze(&samples);
+
+        assert!(
+            out.openness > 0.55,
+            "expected normal speech openness > 0.55, got {}",
+            out.openness
+        );
+        let max_vowel = out
+            .vowels
+            .aa
+            .max(out.vowels.ih)
+            .max(out.vowels.ou)
+            .max(out.vowels.ee)
+            .max(out.vowels.oh);
+        assert!(
+            max_vowel > 0.25,
+            "expected dominant vowel weight > 0.25, got {max_vowel}"
+        );
     }
 }

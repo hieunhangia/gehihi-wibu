@@ -8,9 +8,14 @@ use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId, WindowLevel};
 
+use desktop_io::cursor::GlobalPointerProbe;
+
 use crate::ui::app_state::AvatarAppState;
 use crate::ui::controller::{RuntimeBridge, RuntimeConfig, WakeCallback};
-use crate::ui::hud::{HudAction, configure_hud_fonts, draw_hud};
+use crate::ui::hud::{
+    HudAction, HudOutput, click_through_from_env, configure_hud_fonts, draw_hud,
+    point_in_interactive_rects,
+};
 use crate::ui::renderer::NativeRenderer;
 use crate::ui::theme;
 
@@ -100,6 +105,13 @@ struct WinitDesktopRunner {
     renderer: Option<NativeRenderer>,
     next_frame_at: Instant,
     minimized: bool,
+    click_through: bool,
+    pointer_probe: GlobalPointerProbe,
+    cursor_hittest: bool,
+    hud_interactive_rects: Vec<egui::Rect>,
+    hud_drag_handle_rect: Option<egui::Rect>,
+    last_cursor_logical: Option<egui::Pos2>,
+    last_hittest_poll: Instant,
     startup_error: Option<anyhow::Error>,
 }
 
@@ -107,6 +119,41 @@ impl WinitDesktopRunner {
     fn drain_runtime_events(&mut self) {
         for ev in self.bridge.drain_events() {
             self.state.handle_runtime_event(ev);
+        }
+    }
+
+    fn sync_cursor_hittest(&mut self, window: &Window) {
+        if !self.click_through
+            || !self.pointer_probe.is_supported()
+            || self.hud_interactive_rects.is_empty()
+        {
+            if !self.cursor_hittest && window.set_cursor_hittest(true).is_ok() {
+                self.cursor_hittest = true;
+            }
+            return;
+        }
+
+        let want_hittest = match (
+            self.pointer_probe.query_physical(),
+            window.inner_position().ok(),
+        ) {
+            (Some((px, py)), Some(win_pos)) => {
+                let sf = window.scale_factor() as f32;
+                let safe_sf = if sf.is_finite() && sf > 0.0 { sf } else { 1.0 };
+                let lx = (px - win_pos.x) as f32 / safe_sf;
+                let ly = (py - win_pos.y) as f32 / safe_sf;
+                point_in_interactive_rects(
+                    egui::Pos2::new(lx, ly),
+                    &self.hud_interactive_rects,
+                    4.0,
+                )
+            }
+            // Fail-safe: never lock out HUD controls if global pointer or window pos is unavailable.
+            _ => true,
+        };
+
+        if want_hittest != self.cursor_hittest && window.set_cursor_hittest(want_hittest).is_ok() {
+            self.cursor_hittest = want_hittest;
         }
     }
 }
@@ -191,6 +238,12 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
         self.state.set_display_scale(scale_factor);
         window.request_redraw();
 
+        tracing::info!(
+            click_through = self.click_through,
+            pointer_probe_supported = self.pointer_probe.is_supported(),
+            "Winit overlay window initialized"
+        );
+
         self.window = Some(window);
         self.egui_ctx = Some(egui_ctx);
         self.egui_state = Some(egui_state);
@@ -250,6 +303,7 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                 let safe_sf = if sf.is_finite() && sf > 0.0 { sf } else { 1.0 };
                 let lx = position.x as f32 / safe_sf;
                 let ly = position.y as f32 / safe_sf;
+                self.last_cursor_logical = Some(egui::Pos2::new(lx, ly));
                 let pointer_over_area = self
                     .egui_ctx
                     .as_ref()
@@ -258,16 +312,23 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                     self.state.on_local_cursor_moved(lx, ly);
                 }
             }
+            WindowEvent::CursorLeft { .. } => {
+                self.last_cursor_logical = None;
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
+                let on_drag_handle = self
+                    .last_cursor_logical
+                    .zip(self.hud_drag_handle_rect)
+                    .is_some_and(|(pos, rect)| rect.expand(2.0).contains(pos));
                 let egui_wants_pointer = self
                     .egui_ctx
                     .as_ref()
                     .is_some_and(|ctx| ctx.is_pointer_over_area() || ctx.wants_pointer_input());
-                if !egui_resp.consumed && !egui_wants_pointer {
+                if on_drag_handle || (!egui_resp.consumed && !egui_wants_pointer) {
                     let _ = window.drag_window();
                 }
             }
@@ -297,15 +358,18 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                 };
 
                 let raw_input = egui_state.take_egui_input(&window);
-                let mut actions = Vec::new();
+                let mut hud_output = HudOutput::default();
                 let full_output = egui_ctx.run(raw_input, |ctx| {
                     let hud_state = self.state.hud_view_state(false);
-                    actions = draw_hud(ctx, &hud_state);
+                    hud_output = draw_hud(ctx, &hud_state);
                 });
+
+                self.hud_interactive_rects = hud_output.interactive_rects;
+                self.hud_drag_handle_rect = hud_output.drag_handle_rect;
 
                 egui_state.handle_platform_output(&window, full_output.platform_output.clone());
 
-                for action in actions {
+                for action in hud_output.actions {
                     match action {
                         HudAction::ToggleSession => self.state.toggle_session(),
                         HudAction::ToggleMic => self.state.toggle_mic(),
@@ -347,6 +411,7 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                         tracing::warn!("wgpu surface error: Other");
                     }
                 }
+                self.sync_cursor_hittest(&window);
             }
             _ => {
                 if egui_resp.repaint {
@@ -362,6 +427,14 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
         if self.minimized {
             event_loop.set_control_flow(ControlFlow::WaitUntil(now + Duration::from_millis(250)));
             return;
+        }
+        if self.click_through
+            && self.pointer_probe.is_supported()
+            && now.duration_since(self.last_hittest_poll) >= Duration::from_millis(33)
+            && let Some(window) = self.window.as_ref().map(Arc::clone)
+        {
+            self.last_hittest_poll = now;
+            self.sync_cursor_hittest(&window);
         }
         if now >= self.next_frame_at {
             self.next_frame_at = now + self.state.target_frame_interval();
@@ -398,6 +471,13 @@ pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
         renderer: None,
         next_frame_at: Instant::now() + FRAME_INTERVAL,
         minimized: false,
+        click_through: click_through_from_env(),
+        pointer_probe: GlobalPointerProbe::new(),
+        cursor_hittest: true,
+        hud_interactive_rects: Vec::new(),
+        hud_drag_handle_rect: None,
+        last_cursor_logical: None,
+        last_hittest_poll: Instant::now(),
         startup_error: None,
     };
 

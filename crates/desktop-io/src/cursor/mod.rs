@@ -311,6 +311,56 @@ fn start_platform_poller(
     }
 }
 
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+struct PlatformPointerProbe;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+impl PlatformPointerProbe {
+    fn new() -> Self {
+        Self
+    }
+
+    fn is_supported(&self) -> bool {
+        false
+    }
+
+    fn query_physical(&self) -> Option<(i32, i32)> {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+use linux::PlatformPointerProbe;
+#[cfg(target_os = "windows")]
+use windows::PlatformPointerProbe;
+
+/// Lightweight on-demand physical pointer coordinate probe (Win32 `GetCursorPos` / X11 `query_pointer`).
+pub struct GlobalPointerProbe {
+    inner: PlatformPointerProbe,
+}
+
+impl Default for GlobalPointerProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlobalPointerProbe {
+    pub fn new() -> Self {
+        Self {
+            inner: PlatformPointerProbe::new(),
+        }
+    }
+
+    pub fn is_supported(&self) -> bool {
+        self.inner.is_supported()
+    }
+
+    pub fn query_physical(&self) -> Option<(i32, i32)> {
+        self.inner.query_physical()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

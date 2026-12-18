@@ -786,17 +786,17 @@ impl AvatarAnimator {
         };
 
         self.smoothed_mouth_open =
-            exp_smooth(self.smoothed_mouth_open, target.openness, 28.0, 14.0, dt).clamp(0.0, 1.0);
+            exp_smooth(self.smoothed_mouth_open, target.openness, 40.0, 18.0, dt).clamp(0.0, 1.0);
         self.smoothed_vowels.aa =
-            exp_smooth(self.smoothed_vowels.aa, target.vowels.aa, 28.0, 14.0, dt).clamp(0.0, 1.0);
+            exp_smooth(self.smoothed_vowels.aa, target.vowels.aa, 40.0, 18.0, dt).clamp(0.0, 1.0);
         self.smoothed_vowels.ih =
-            exp_smooth(self.smoothed_vowels.ih, target.vowels.ih, 28.0, 14.0, dt).clamp(0.0, 1.0);
+            exp_smooth(self.smoothed_vowels.ih, target.vowels.ih, 40.0, 18.0, dt).clamp(0.0, 1.0);
         self.smoothed_vowels.ou =
-            exp_smooth(self.smoothed_vowels.ou, target.vowels.ou, 28.0, 14.0, dt).clamp(0.0, 1.0);
+            exp_smooth(self.smoothed_vowels.ou, target.vowels.ou, 40.0, 18.0, dt).clamp(0.0, 1.0);
         self.smoothed_vowels.ee =
-            exp_smooth(self.smoothed_vowels.ee, target.vowels.ee, 28.0, 14.0, dt).clamp(0.0, 1.0);
+            exp_smooth(self.smoothed_vowels.ee, target.vowels.ee, 40.0, 18.0, dt).clamp(0.0, 1.0);
         self.smoothed_vowels.oh =
-            exp_smooth(self.smoothed_vowels.oh, target.vowels.oh, 28.0, 14.0, dt).clamp(0.0, 1.0);
+            exp_smooth(self.smoothed_vowels.oh, target.vowels.oh, 40.0, 18.0, dt).clamp(0.0, 1.0);
     }
 }
 

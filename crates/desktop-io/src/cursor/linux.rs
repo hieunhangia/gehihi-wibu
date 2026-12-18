@@ -439,6 +439,38 @@ pub(crate) fn start_native_poller(
     None
 }
 
+pub(crate) struct PlatformPointerProbe {
+    x11: Option<(x11rb::rust_connection::RustConnection, u32)>,
+}
+
+impl PlatformPointerProbe {
+    pub(crate) fn new() -> Self {
+        let x11 = if is_x11_session() {
+            x11rb::connect(None).ok().and_then(|(conn, screen_num)| {
+                use x11rb::connection::Connection as _;
+                let root = conn.setup().roots.get(screen_num)?.root;
+                Some((conn, root))
+            })
+        } else {
+            None
+        };
+        Self { x11 }
+    }
+
+    pub(crate) fn is_supported(&self) -> bool {
+        self.x11.is_some()
+    }
+
+    pub(crate) fn query_physical(&self) -> Option<(i32, i32)> {
+        let (conn, root) = self.x11.as_ref()?;
+        let reply = x11rb::protocol::xproto::query_pointer(conn, *root)
+            .ok()?
+            .reply()
+            .ok()?;
+        Some((i32::from(reply.root_x), i32::from(reply.root_y)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

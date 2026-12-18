@@ -247,3 +247,25 @@ pub(crate) fn start_native_poller(
         }
     }
 }
+
+pub(crate) struct PlatformPointerProbe;
+
+impl PlatformPointerProbe {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    pub(crate) fn is_supported(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn query_physical(&self) -> Option<(i32, i32)> {
+        let mut pt = POINT { x: 0, y: 0 };
+        // SAFETY: `pt` is a valid stack-allocated `POINT`.
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}

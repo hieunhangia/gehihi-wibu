@@ -711,7 +711,7 @@ impl AvatarPoseEngine {
             );
             gaze.set_bone(
                 HumanoidBone::Jaw,
-                Quat::from_rotation_x(mouth_open * mouth_mult * 0.14),
+                Quat::from_rotation_x(mouth_open * mouth_mult * 0.20),
             );
 
             out.blend_additive(&gaze, 1.0, gaze_mask);

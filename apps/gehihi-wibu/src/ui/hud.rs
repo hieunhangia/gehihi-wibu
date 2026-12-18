@@ -11,6 +11,88 @@ use crate::ui::controller::{NoticeBanner, NoticeKind};
 use crate::ui::theme;
 
 const MAX_FONT_BYTES: u64 = 32 * 1024 * 1024;
+pub const CLICK_THROUGH_ENV: &str = "GEHIHI_CLICK_THROUGH";
+
+/// Parse `GEHIHI_CLICK_THROUGH` using a custom lookup function.
+/// Defaults to `true` when unset, empty, or invalid.
+pub fn parse_click_through_with<F>(lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = lookup(CLICK_THROUGH_ENV) else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => true,
+        "false" | "0" | "no" | "off" => false,
+        _ => {
+            tracing::warn!(
+                env = CLICK_THROUGH_ENV,
+                value = trimmed,
+                "Unrecognized boolean value for GEHIHI_CLICK_THROUGH; defaulting to true"
+            );
+            true
+        }
+    }
+}
+
+pub fn click_through_from_env() -> bool {
+    parse_click_through_with(|k| std::env::var(k).ok())
+}
+
+#[derive(Debug, Default)]
+pub struct HudOutput {
+    pub actions: Vec<HudAction>,
+    pub interactive_rects: Vec<Rect>,
+    pub drag_handle_rect: Option<Rect>,
+}
+
+/// Converts egui logical HUD rects into clamped `(x, y, width, height)` rectangles
+/// suitable for `wl_region` input masks.
+pub fn compute_input_region_rects(
+    rects: &[Rect],
+    width: u32,
+    height: u32,
+    pad: f32,
+) -> Vec<(i32, i32, i32, i32)> {
+    let max_w = width as i32;
+    let max_h = height as i32;
+    if max_w <= 0 || max_h <= 0 {
+        return Vec::new();
+    }
+    let safe_pad = if pad.is_finite() { pad.max(0.0) } else { 0.0 };
+    let mut out = Vec::with_capacity(rects.len());
+    for &r in rects {
+        if !r.is_finite() || r.width() <= 0.0 || r.height() <= 0.0 {
+            continue;
+        }
+        let expanded = r.expand(safe_pad);
+        let x0 = (expanded.min.x.floor() as i32).clamp(0, max_w);
+        let y0 = (expanded.min.y.floor() as i32).clamp(0, max_h);
+        let x1 = (expanded.max.x.ceil() as i32).clamp(0, max_w);
+        let y1 = (expanded.max.y.ceil() as i32).clamp(0, max_h);
+        let rw = x1 - x0;
+        let rh = y1 - y0;
+        if rw > 0 && rh > 0 {
+            out.push((x0, y0, rw, rh));
+        }
+    }
+    out
+}
+
+pub fn point_in_interactive_rects(pos: Pos2, rects: &[Rect], pad: f32) -> bool {
+    if !pos.is_finite() {
+        return false;
+    }
+    let safe_pad = if pad.is_finite() { pad.max(0.0) } else { 0.0 };
+    rects
+        .iter()
+        .any(|&r| r.is_finite() && r.width() > 0.0 && r.height() > 0.0 && r.expand(safe_pad).contains(pos))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HudAction {
@@ -327,14 +409,15 @@ fn measure_text_width(ui: &egui::Ui, text: &str, font_size: f32) -> f32 {
     })
 }
 
-pub fn draw_hud(ctx: &egui::Context, state: &HudViewState<'_>) -> Vec<HudAction> {
+pub fn draw_hud(ctx: &egui::Context, state: &HudViewState<'_>) -> HudOutput {
     let mut actions = Vec::new();
+    let mut interactive_rects = Vec::with_capacity(4);
     let compact = state.window_scale.is_compact();
     let margin = if compact { 4.0 } else { 8.0 };
     let screen_rect = ctx.content_rect();
 
     // 1. Top-left status pill
-    egui::Area::new(Id::new("hud_top_left"))
+    let top_left_resp = egui::Area::new(Id::new("hud_top_left"))
         .anchor(Align2::LEFT_TOP, Vec2::new(margin, margin))
         .order(Order::Foreground)
         .show(ctx, |ui| {
@@ -362,9 +445,14 @@ pub fn draw_hud(ctx: &egui::Context, state: &HudViewState<'_>) -> Vec<HudAction>
                 });
             });
         });
+    if !state.show_corner_button && top_left_resp.response.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    let drag_handle_rect = Some(top_left_resp.response.rect);
+    interactive_rects.push(top_left_resp.response.rect);
 
     // 2. Top-right action pill (corner + scale + close)
-    egui::Area::new(Id::new("hud_top_right"))
+    let top_right_resp = egui::Area::new(Id::new("hud_top_right"))
         .anchor(Align2::RIGHT_TOP, Vec2::new(-margin, margin))
         .order(Order::Foreground)
         .show(ctx, |ui| {
@@ -475,6 +563,7 @@ pub fn draw_hud(ctx: &egui::Context, state: &HudViewState<'_>) -> Vec<HudAction>
                 });
             });
         });
+    interactive_rects.push(top_right_resp.response.rect);
 
     // 3. Optional notice toast below top bar
     if let Some(notice) = state.notice {
@@ -498,7 +587,7 @@ pub fn draw_hud(ctx: &egui::Context, state: &HudViewState<'_>) -> Vec<HudAction>
         let top_y = if compact { margin + 27.0 } else { margin + 32.0 };
         let max_w = (screen_rect.width() - margin * 2.0).max(80.0);
 
-        egui::Area::new(Id::new("hud_notice"))
+        let notice_resp = egui::Area::new(Id::new("hud_notice"))
             .anchor(Align2::CENTER_TOP, Vec2::new(0.0, top_y))
             .order(Order::Foreground)
             .show(ctx, |ui| {
@@ -546,10 +635,11 @@ pub fn draw_hud(ctx: &egui::Context, state: &HudViewState<'_>) -> Vec<HudAction>
                         });
                     });
             });
+        interactive_rects.push(notice_resp.response.rect);
     }
 
     // 4. Bottom-center control pill (Start/Stop + Mic)
-    egui::Area::new(Id::new("hud_bottom_center"))
+    let bottom_resp = egui::Area::new(Id::new("hud_bottom_center"))
         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -margin))
         .order(Order::Foreground)
         .show(ctx, |ui| {
@@ -670,8 +760,13 @@ pub fn draw_hud(ctx: &egui::Context, state: &HudViewState<'_>) -> Vec<HudAction>
                 });
             });
         });
+    interactive_rects.push(bottom_resp.response.rect);
 
-    actions
+    HudOutput {
+        actions,
+        interactive_rects,
+        drag_handle_rect,
+    }
 }
 
 #[cfg(test)]
@@ -756,17 +851,63 @@ mod tests {
                 show_corner_button: show_corner,
             };
 
-            let mut actions = Vec::new();
+            let mut hud_output = HudOutput::default();
             let output = ctx.run(raw_input, |ctx| {
-                actions = draw_hud(ctx, &state);
+                hud_output = draw_hud(ctx, &state);
             });
 
-            assert!(actions.is_empty());
+            assert!(hud_output.actions.is_empty());
+            assert_eq!(
+                hud_output.interactive_rects.len(),
+                if notice_opt.is_some() { 4 } else { 3 }
+            );
+            assert!(hud_output.drag_handle_rect.is_some());
             assert!(
                 !output.shapes.is_empty(),
                 "draw_hud should emit non-empty shapes for scale {:?}",
                 scale
             );
         }
+    }
+
+    #[test]
+    fn parse_click_through_defaults_true_and_parses_variants() {
+        assert!(parse_click_through_with(|_| None));
+        assert!(parse_click_through_with(|_| Some(String::new())));
+        assert!(parse_click_through_with(|_| Some("  ".to_string())));
+        assert!(parse_click_through_with(|_| Some("invalid".to_string())));
+        for v in ["true", "1", "yes", "On"] {
+            assert!(parse_click_through_with(|_| Some(v.to_string())));
+        }
+        for v in ["false", "0", "no", "Off"] {
+            assert!(!parse_click_through_with(|_| Some(v.to_string())));
+        }
+    }
+
+    #[test]
+    fn compute_input_region_rects_and_hit_testing_clamp_and_pad() {
+        let rects = vec![
+            Rect::from_min_max(Pos2::new(-5.0, 4.0), Pos2::new(40.0, 30.0)),
+            Rect::from_min_max(Pos2::new(100.0, 290.0), Pos2::new(270.0, 330.0)),
+            Rect::NOTHING,
+        ];
+        let clamped = compute_input_region_rects(&rects, 260, 320, 2.0);
+        assert_eq!(clamped, vec![(0, 2, 42, 30), (98, 288, 162, 32)]);
+
+        assert!(point_in_interactive_rects(
+            Pos2::new(43.5, 15.0),
+            &rects,
+            4.0
+        ));
+        assert!(!point_in_interactive_rects(
+            Pos2::new(130.0, 160.0),
+            &rects,
+            4.0
+        ));
+        assert!(!point_in_interactive_rects(
+            Pos2::new(f32::NAN, 10.0),
+            &rects,
+            4.0
+        ));
     }
 }
