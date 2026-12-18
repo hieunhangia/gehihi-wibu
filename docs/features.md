@@ -1,0 +1,23 @@
+# Tính năng chính
+
+- **Giao tiếp giọng nói 2 chiều thời gian thực (Gemini 4 Live):**
+  - Thu âm micro và phát âm thanh phản hồi độ trễ thấp, hỗ trợ ngắt lời tự nhiên (barge-in).
+  - **Chủ động chào hỏi theo khung giờ** ngay khi kết nối thành công lần đầu (và không chào lặp khi tự nối lại phiên qua Session Resumption).
+- **Chia sẻ toàn màn hình trực tiếp:**
+  - Gửi khung hình ~1 FPS định dạng JPEG (kích thước tối đa `1024 px`), tự động lọc khung hình tĩnh để tiết kiệm băng thông.
+  - Hỗ trợ native trên **Linux Wayland** (`xdg-desktop-portal` + `PipeWire`, tự động lưu và xoay vòng `restore_token` để chỉ cần cấp quyền 1 lần), **Linux X11** (`x11rb`), và **Windows** (`xcap`).
+- **Xử lý âm thanh & Voice FX thuần Rust:**
+  - Khử tiếng vọng WebRTC **AEC3 + lọc nhiễu NS + cân bằng âm lượng AGC2** qua `sonora` kết hợp `cpal` và `EchoGuard`, cho phép dùng loa ngoài mà không bị vọng tiếng và vẫn ngắt lời tự nhiên.
+  - Bộ biến đổi giọng anime thời gian thực (`Voice FX`) tích hợp ngay trên luồng phát 24 kHz.
+- **Lớp phủ trong suốt native (`wgpu` + `egui`):**
+  - Render trực tiếp bằng **`wgpu` + `egui` (`egui-wgpu` / `egui-winit`)**, kích thước cơ sở **`260×320`** với các mức phóng nhanh (`0.5x`, `1x`, `1.3x`, `1.6x`, `2x`) và bảng điều khiển HUD phong cách *Warm Porcelain* rõ nét.
+  - Hiển thị chính xác từng trạng thái của trợ lý: *Sẵn sàng*, *Kết nối...*, *Đang nghe*, *Suy nghĩ...*, *Đang xử lý*, *Đang nói*, *Tắt mic*, *Kết nối lại*, *Đang dừng*...
+- **Hệ thống hoạt ảnh 3D VRM 0.0 / 1.0, PMX 2.0 / 2.1 & `.vrma` (100% VRMA-driven):**
+  - Hỗ trợ song song **VRM 0.0 / 1.0 (`.vrm`)** và **MMD PMX 2.0 / 2.1 (`.pmx`)** dùng chung một thư viện hoạt ảnh **`.vrma`** (VRM Animation 1.0) qua bộ retarget chuẩn hóa **55 xương** (gồm 30 xương ngón tay & `Jaw`): **bắt buộc có `idle.vrma`**, hỗ trợ tùy chọn vòng lặp trạng thái (`listening.vrma`, `thinking.vrma`, `speaking.vrma`) và tự động nhận diện mọi clip hành động `.vrma` để Gemini Live chủ động kích hoạt.
+  - Kết hợp tầng phản xạ thời gian thực (ánh mắt & đầu/cổ dõi theo con trỏ chuột, chớp mắt, lip-sync 5 nguyên âm + `Jaw`, **10 cảm xúc khuôn mặt**, cử chỉ đầu) và vật lý **SpringBone có va chạm** (Sphere & Capsule colliders).
+- **Thích ứng luôn nổi (`Always-on-Top`) trên mọi môi trường:**
+  - **Windows:** Cửa sổ `winit` trong suốt luôn nổi trên cùng (`AlwaysOnTop`), bản release ẩn cửa sổ console đen.
+  - **Linux Wayland có `zwlr_layer_shell_v1` (KDE Plasma, Hyprland, Sway, COSMIC, River, LabWC...):** Tự động dùng **`smithay-client-toolkit`** (`wlr-layer-shell`, `Layer::Top`), tích hợp sẵn nút **`Góc`** (chuyển qua lại 4 góc màn hình), nút đổi tỷ lệ cửa sổ và nút **`×`** (đóng).
+  - **Linux GNOME Wayland & X11 (hoặc khi đặt `GEHIHI_WINDOW_MODE=standard`):** Tự động fallback về cửa sổ `winit` chuẩn luôn nổi mà không báo lỗi.
+- **Kiến trúc Plugin Tool mở rộng sạch sẽ:**
+  - Chuẩn hóa qua `Tool` trait và `ToolRegistry`, tích hợp sẵn các công cụ: `web_search` (tra cứu web qua Tavily API khi có `TAVILY_API_KEY`), `type_text` (gõ văn bản tại vị trí con trỏ khi người dùng yêu cầu), và `set_avatar_state` (điều khiển biểu cảm, cử chỉ và `.vrma` clip ở chế độ `NonBlocking` / `Silent`).

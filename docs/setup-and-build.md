@@ -1,0 +1,92 @@
+# Cài đặt, Phát triển & Build Release
+
+## 1. Yêu cầu hệ thống
+
+### Linux (Ubuntu/Debian, Arch/CachyOS, Fedora)
+
+Cần cài đặt Rust toolchain cùng các thư viện phát triển cho PipeWire, ALSA, D-Bus, Wayland, X11 và bộ công cụ `clang` / `lld` / `llvm` (phục vụ `pipewire-sys`/`bindgen`, `sonora` và cross-compile Windows):
+
+- **Ubuntu / Debian:**
+  ```bash
+  sudo apt update && sudo apt install -y \
+    build-essential pkg-config clang libclang-dev lld llvm \
+    libasound2-dev libpipewire-0.3-dev libdbus-1-dev \
+    libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev
+  ```
+- **Arch / CachyOS:**
+  ```bash
+  sudo pacman -S --needed base-devel pkgconf clang lld llvm \
+    pipewire alsa-lib dbus wayland libxkbcommon libx11 libxcb
+  ```
+- **Fedora:**
+  ```bash
+  sudo dnf install -y gcc gcc-c++ pkgconf-pkg-config clang clang-devel lld llvm \
+    alsa-lib-devel pipewire-devel dbus-devel wayland-devel libxkbcommon-devel libX11-devel libxcb-devel
+  ```
+
+### Windows (nếu build trực tiếp trên Windows)
+
+- Cài đặt **Rust** (`rustup`) với toolchain `x86_64-pc-windows-msvc`.
+- Cài đặt **Visual Studio Build Tools** (chọn workload *Desktop development with C++* và Windows SDK).
+
+---
+
+## 2. Chạy phát triển & Kiểm thử
+
+```bash
+cp .env.example .env
+cargo run
+```
+
+Nhờ cấu hình `default-members = ["apps/gehihi-wibu"]`, lệnh `cargo run` tại thư mục gốc sẽ khởi chạy trực tiếp ứng dụng `gehihi-wibu`.
+
+Chạy kiểm tra mã nguồn và unit/integration test trên toàn bộ 9 crates của Cargo workspace (`gehihi-wibu`, `agent-tools`, `avatar-core`, `avatar-wgpu`, `desktop-io`, `gemini-live`, `live-session`, `tavily-client`, `voice-audio`):
+
+```bash
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Kiểm tra riêng từng Cargo feature của `desktop-io` (`cursor`, `screen`, `typing`):
+
+```bash
+cargo check -p desktop-io --no-default-features --features cursor --all-targets
+cargo check -p desktop-io --no-default-features --features screen --all-targets
+cargo check -p desktop-io --no-default-features --features typing --all-targets
+```
+
+---
+
+## 3. Build 1 file thực thi tối ưu (trực tiếp trên Linux)
+
+`Cargo.toml` đã cấu hình sẵn `[profile.release]` (`opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, `strip = "symbols"`).
+
+### Cho Linux (1 file binary)
+
+```bash
+cargo build --release --locked
+```
+
+- File đầu ra: `target/release/gehihi-wibu`
+- **Cách chạy:** Đặt file `.env` cùng thư mục (hoặc tại thư mục làm việc hiện tại) rồi chạy:
+  ```bash
+  ./gehihi-wibu
+  ```
+- **Lưu ý:** Bản binary Linux vẫn liên kết động với các thư viện hệ thống chuẩn có sẵn trên desktop Linux như `pipewire`, `alsa`, `wayland`, `glibc`.
+
+### Cross-compile từ Linux sang Windows (1 file `.exe` độc lập)
+
+Tạo ra 1 file `.exe` duy nhất liên kết tĩnh CRT (không cần cài VC++ Redistributable hay kèm DLL MinGW), đồng thời tự động ẩn cửa sổ console đen ở bản release.
+
+1. **Cài đặt 1 lần trên Linux** (đã cài `clang`, `lld`, `llvm` ở mục Yêu cầu hệ thống):
+   ```bash
+   rustup target add x86_64-pc-windows-msvc
+   cargo install --locked cargo-xwin
+   ```
+2. **Build 1 file `.exe` tối ưu:**
+   ```bash
+   RUSTFLAGS="-C target-feature=+crt-static" cargo xwin build --release --locked --target x86_64-pc-windows-msvc
+   ```
+3. **File đầu ra:** `target/x86_64-pc-windows-msvc/release/gehihi-wibu.exe`
+   - Chỉ cần copy đúng file `.exe` này kèm file `.env` đặt cùng thư mục trên máy Windows là mở chạy ngay, không hiện cửa sổ đen console.
