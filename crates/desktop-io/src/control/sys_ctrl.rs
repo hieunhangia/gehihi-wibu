@@ -70,6 +70,39 @@ pub fn clamp_delta_percent(current: u8, delta: i16) -> u8 {
     (i16::from(current) + delta).clamp(0, 100) as u8
 }
 
+/// Convert a normalized `0.0..=1.0` audio scalar to a rounded `0..=100` percentage.
+pub fn scalar_to_percent(scalar: f32) -> Option<u8> {
+    if !scalar.is_finite() || scalar < 0.0 {
+        return None;
+    }
+    Some((scalar * 100.0).round().clamp(0.0, 100.0) as u8)
+}
+
+/// Convert a `0..=100` percentage to a normalized `0.0..=1.0` audio scalar.
+pub fn percent_to_scalar(percent: u8) -> f32 {
+    f32::from(percent.min(100)) / 100.0
+}
+
+/// Map a raw hardware brightness value in `[min, max]` to a rounded `0..=100` percentage.
+pub fn raw_range_to_percent(current: u32, min: u32, max: u32) -> Option<u8> {
+    if max <= min {
+        return None;
+    }
+    let clamped = current.clamp(min, max);
+    let ratio = f64::from(clamped - min) / f64::from(max - min);
+    Some((ratio * 100.0).round().clamp(0.0, 100.0) as u8)
+}
+
+/// Map a `0..=100` percentage to a raw hardware brightness value in `[min, max]`.
+pub fn percent_to_raw_range(percent: u8, min: u32, max: u32) -> Option<u32> {
+    if max < min {
+        return None;
+    }
+    let span = f64::from(max - min);
+    let offset = (span * (f64::from(percent.min(100)) / 100.0)).round() as u32;
+    Some(min.saturating_add(offset).clamp(min, max))
+}
+
 /// Parse `brightnessctl -m` CSV output (`device,class,value,percent%,max`).
 pub fn parse_brightnessctl_machine(stdout: &str) -> Option<u8> {
     let line = stdout.lines().find(|l| !l.trim().is_empty())?;
@@ -420,23 +453,409 @@ mod linux_impl {
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
+    use std::ffi::c_void;
     use std::io::Read;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    use std::ptr::{NonNull, null, null_mut};
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
+    use windows_sys::Win32::Devices::Display::{
+        DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+        GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
+    };
+    use windows_sys::Win32::Foundation::{
+        BOOL, POINT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    };
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+    use windows_sys::Win32::System::Com::{
+        CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+        CoInitializeEx, CoUninitialize,
+    };
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows_sys::core::{GUID, HRESULT};
 
     use super::{
         BatteryInfo, BrightnessInfo, MediaAction, REDACTED_CHILD_ENV_VARS, SystemControlPort,
-        SystemStatus, VolumeInfo,
+        SystemStatus, VolumeInfo, percent_to_raw_range, percent_to_scalar, raw_range_to_percent,
+        scalar_to_percent,
     };
     use crate::typing::windows::WindowsKeyboard;
     use crate::typing::{KeyCode, KeyCombo, KeyboardPort};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const PS_TIMEOUT: Duration = Duration::from_secs(5);
+    const E_RENDER: i32 = 0;
+    const E_MULTIMEDIA: i32 = 1;
+
+    const GUID_NULL: GUID = GUID {
+        data1: 0,
+        data2: 0,
+        data3: 0,
+        data4: [0; 8],
+    };
+
+    // BCDE0395-E52F-467C-8E3D-C4579291692E
+    const CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID {
+        data1: 0xBCDE_0395,
+        data2: 0xE52F,
+        data3: 0x467C,
+        data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+    };
+
+    // A95664D2-9614-4F35-A746-DE8DB63617E6
+    const IID_IMM_DEVICE_ENUMERATOR: GUID = GUID {
+        data1: 0xA956_64D2,
+        data2: 0x9614,
+        data3: 0x4F35,
+        data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+    };
+
+    // D666063F-1587-4E43-81F1-B948E807363F
+    const IID_IMM_DEVICE: GUID = GUID {
+        data1: 0xD666_063F,
+        data2: 0x1587,
+        data3: 0x4E43,
+        data4: [0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F],
+    };
+
+    // 5CDF2C82-841E-4546-9722-0CF74078229A
+    const IID_IAUDIO_ENDPOINT_VOLUME: GUID = GUID {
+        data1: 0x5CDF_2C82,
+        data2: 0x841E,
+        data3: 0x4546,
+        data4: [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
+    };
+
+    struct ComInitGuard {
+        should_uninit: bool,
+    }
+
+    impl ComInitGuard {
+        fn init_sta() -> Result<Self> {
+            // SAFETY: `CoInitializeEx` with a NULL reserved pointer initializes COM on the
+            // calling thread as single-threaded apartment (STA) with OLE1 DDE disabled.
+            let hr = unsafe {
+                CoInitializeEx(
+                    null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            if hr == S_OK || hr == S_FALSE {
+                Ok(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self {
+                    should_uninit: false,
+                })
+            } else {
+                bail!("CoInitializeEx failed with HRESULT {hr:#010X}");
+            }
+        }
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: `should_uninit` is only true when `CoInitializeEx` returned
+                // `S_OK` or `S_FALSE` on this thread, so it must be balanced once.
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    #[repr(C)]
+    struct IUnknownVtbl {
+        _query_interface: *const c_void,
+        _add_ref: *const c_void,
+        release: unsafe extern "system" fn(this: *mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct IMMDeviceEnumeratorVtbl {
+        _query_interface: *const c_void,
+        _add_ref: *const c_void,
+        _release: *const c_void,
+        _enum_audio_endpoints: *const c_void,
+        get_default_audio_endpoint: unsafe extern "system" fn(
+            this: *mut c_void,
+            data_flow: i32,
+            role: i32,
+            pp_endpoint: *mut *mut c_void,
+        ) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IMMDeviceVtbl {
+        _query_interface: *const c_void,
+        _add_ref: *const c_void,
+        _release: *const c_void,
+        activate: unsafe extern "system" fn(
+            this: *mut c_void,
+            iid: *const GUID,
+            cls_ctx: u32,
+            activation_params: *mut c_void,
+            pp_interface: *mut *mut c_void,
+        ) -> HRESULT,
+    }
+
+    #[repr(C)]
+    struct IAudioEndpointVolumeVtbl {
+        _query_interface: *const c_void,
+        _add_ref: *const c_void,
+        _release: *const c_void,
+        _register_control_change_notify: *const c_void,
+        _unregister_control_change_notify: *const c_void,
+        _get_channel_count: *const c_void,
+        _set_master_volume_level: *const c_void,
+        set_master_volume_level_scalar: unsafe extern "system" fn(
+            this: *mut c_void,
+            level: f32,
+            event_ctx: *const GUID,
+        ) -> HRESULT,
+        _get_master_volume_level: *const c_void,
+        get_master_volume_level_scalar:
+            unsafe extern "system" fn(this: *mut c_void, level: *mut f32) -> HRESULT,
+        _set_channel_volume_level: *const c_void,
+        _set_channel_volume_level_scalar: *const c_void,
+        _get_channel_volume_level: *const c_void,
+        _get_channel_volume_level_scalar: *const c_void,
+        set_mute: unsafe extern "system" fn(
+            this: *mut c_void,
+            mute: BOOL,
+            event_ctx: *const GUID,
+        ) -> HRESULT,
+        get_mute: unsafe extern "system" fn(this: *mut c_void, mute: *mut BOOL) -> HRESULT,
+    }
+
+    struct ComPtr<V> {
+        ptr: NonNull<*const V>,
+    }
+
+    impl<V> ComPtr<V> {
+        /// # Safety
+        /// `raw` must be either null or a valid COM interface pointer whose vtable layout starts
+        /// with `IUnknownVtbl` and matches `V`, with an owned reference count of at least 1.
+        unsafe fn from_raw(raw: *mut c_void, label: &str) -> Result<Self> {
+            let ptr = NonNull::new(raw.cast::<*const V>())
+                .with_context(|| format!("{label} returned a null COM pointer"))?;
+            Ok(Self { ptr })
+        }
+
+        fn as_raw(&self) -> *mut c_void {
+            self.ptr.as_ptr().cast()
+        }
+
+        fn vtbl(&self) -> &V {
+            // SAFETY: `self.ptr` is a live COM interface pointer whose first word points to a
+            // valid static vtable of type `V`.
+            unsafe { &**self.ptr.as_ptr() }
+        }
+    }
+
+    impl<V> Drop for ComPtr<V> {
+        fn drop(&mut self) {
+            // SAFETY: Every COM interface pointer wrapped by `ComPtr` inherits `IUnknown` in
+            // slots 0..2 and owns one reference that must be released on drop.
+            unsafe {
+                let vtbl_ptr = *self.ptr.as_ptr().cast::<*const IUnknownVtbl>();
+                ((*vtbl_ptr).release)(self.ptr.as_ptr().cast());
+            }
+        }
+    }
+
+    fn check_hr(hr: HRESULT, context: &str) -> Result<()> {
+        if hr < 0 {
+            bail!("{context} failed with HRESULT {hr:#010X}");
+        }
+        Ok(())
+    }
+
+    fn with_default_audio_endpoint<T>(
+        f: impl FnOnce(&ComPtr<IAudioEndpointVolumeVtbl>) -> Result<T>,
+    ) -> Result<T> {
+        let _com = ComInitGuard::init_sta()?;
+
+        let mut enum_raw: *mut c_void = null_mut();
+        // SAFETY: Output pointer `enum_raw` is valid and receives an owned `IMMDeviceEnumerator`
+        // pointer on success.
+        let hr = unsafe {
+            CoCreateInstance(
+                &CLSID_MM_DEVICE_ENUMERATOR,
+                null_mut(),
+                CLSCTX_ALL,
+                &IID_IMM_DEVICE_ENUMERATOR,
+                &mut enum_raw,
+            )
+        };
+        check_hr(hr, "CoCreateInstance(MMDeviceEnumerator)")?;
+        // SAFETY: `CoCreateInstance` succeeded with `IID_IMM_DEVICE_ENUMERATOR`.
+        let enumerator: ComPtr<IMMDeviceEnumeratorVtbl> =
+            unsafe { ComPtr::from_raw(enum_raw, "CoCreateInstance(MMDeviceEnumerator)")? };
+
+        let mut dev_raw: *mut c_void = null_mut();
+        // SAFETY: `enumerator` is a valid `IMMDeviceEnumerator` and `dev_raw` receives an owned
+        // `IMMDevice` pointer on success.
+        let hr = unsafe {
+            (enumerator.vtbl().get_default_audio_endpoint)(
+                enumerator.as_raw(),
+                E_RENDER,
+                E_MULTIMEDIA,
+                &mut dev_raw,
+            )
+        };
+        check_hr(hr, "IMMDeviceEnumerator::GetDefaultAudioEndpoint")?;
+        // SAFETY: `GetDefaultAudioEndpoint` succeeded with `IMMDevice`.
+        let device: ComPtr<IMMDeviceVtbl> = unsafe {
+            ComPtr::from_raw(dev_raw, "IMMDeviceEnumerator::GetDefaultAudioEndpoint")?
+        };
+        let _ = IID_IMM_DEVICE;
+
+        let mut vol_raw: *mut c_void = null_mut();
+        // SAFETY: `device` is a valid `IMMDevice` and `vol_raw` receives an owned
+        // `IAudioEndpointVolume` pointer on success.
+        let hr = unsafe {
+            (device.vtbl().activate)(
+                device.as_raw(),
+                &IID_IAUDIO_ENDPOINT_VOLUME,
+                CLSCTX_ALL,
+                null_mut(),
+                &mut vol_raw,
+            )
+        };
+        check_hr(hr, "IMMDevice::Activate(IAudioEndpointVolume)")?;
+        // SAFETY: `Activate` succeeded with `IID_IAUDIO_ENDPOINT_VOLUME`.
+        let volume: ComPtr<IAudioEndpointVolumeVtbl> = unsafe {
+            ComPtr::from_raw(vol_raw, "IMMDevice::Activate(IAudioEndpointVolume)")?
+        };
+
+        f(&volume)
+    }
+
+    fn read_endpoint_mute(vol: &ComPtr<IAudioEndpointVolumeVtbl>) -> Result<bool> {
+        let mut muted: BOOL = 0;
+        // SAFETY: `vol` is a valid `IAudioEndpointVolume` and `muted` is a writable `BOOL`.
+        let hr = unsafe { (vol.vtbl().get_mute)(vol.as_raw(), &mut muted) };
+        check_hr(hr, "IAudioEndpointVolume::GetMute")?;
+        Ok(muted != 0)
+    }
+
+    fn read_endpoint_volume_info(vol: &ComPtr<IAudioEndpointVolumeVtbl>) -> Result<VolumeInfo> {
+        let mut scalar: f32 = 0.0;
+        // SAFETY: `vol` is a valid `IAudioEndpointVolume` and `scalar` is a writable `f32`.
+        let hr = unsafe { (vol.vtbl().get_master_volume_level_scalar)(vol.as_raw(), &mut scalar) };
+        check_hr(hr, "IAudioEndpointVolume::GetMasterVolumeLevelScalar")?;
+        let percent = scalar_to_percent(scalar)
+            .with_context(|| format!("Invalid Core Audio scalar volume value: {scalar}"))?;
+        let muted = read_endpoint_mute(vol)?;
+        Ok(VolumeInfo {
+            percent,
+            muted,
+            backend: "core_audio".to_string(),
+        })
+    }
+
+    struct PhysicalMonitorsGuard {
+        monitors: Vec<PHYSICAL_MONITOR>,
+    }
+
+    impl Drop for PhysicalMonitorsGuard {
+        fn drop(&mut self) {
+            if !self.monitors.is_empty() {
+                // SAFETY: `self.monitors` was populated by a successful call to
+                // `GetPhysicalMonitorsFromHMONITOR`, so it must be released exactly once.
+                unsafe {
+                    DestroyPhysicalMonitors(self.monitors.len() as u32, self.monitors.as_ptr());
+                }
+            }
+        }
+    }
+
+    fn with_primary_physical_monitors<T>(
+        f: impl FnOnce(&[PHYSICAL_MONITOR]) -> Result<T>,
+    ) -> Result<T> {
+        // SAFETY: Queries the primary monitor handle using origin point and fallback flag.
+        let hmonitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+        if hmonitor.is_null() {
+            bail!("MonitorFromPoint returned null HMONITOR");
+        }
+
+        let mut count: u32 = 0;
+        // SAFETY: `hmonitor` is non-null and `count` is a valid writable `u32`.
+        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmonitor, &mut count) } == 0 {
+            bail!("GetNumberOfPhysicalMonitorsFromHMONITOR failed");
+        }
+        if count == 0 {
+            bail!("No physical monitors reported for primary HMONITOR");
+        }
+
+        let mut monitors: Vec<PHYSICAL_MONITOR> = vec![
+            PHYSICAL_MONITOR {
+                hPhysicalMonitor: null_mut(),
+                szPhysicalMonitorDescription: [0; 128],
+            };
+            count as usize
+        ];
+        // SAFETY: `monitors` has room for `count` initialized `PHYSICAL_MONITOR` structs.
+        if unsafe { GetPhysicalMonitorsFromHMONITOR(hmonitor, count, monitors.as_mut_ptr()) } == 0 {
+            bail!("GetPhysicalMonitorsFromHMONITOR failed");
+        }
+        let guard = PhysicalMonitorsGuard { monitors };
+        f(&guard.monitors)
+    }
+
+    fn get_brightness_dxva2() -> Result<BrightnessInfo> {
+        with_primary_physical_monitors(|monitors| {
+            for monitor in monitors {
+                let mut min: u32 = 0;
+                let mut cur: u32 = 0;
+                let mut max: u32 = 0;
+                // SAFETY: `monitor.hPhysicalMonitor` is owned by `PhysicalMonitorsGuard` for
+                // the duration of this closure; output pointers are valid `u32` values.
+                if unsafe {
+                    GetMonitorBrightness(monitor.hPhysicalMonitor, &mut min, &mut cur, &mut max)
+                } != 0
+                    && let Some(percent) = raw_range_to_percent(cur, min, max)
+                {
+                    return Ok(BrightnessInfo {
+                        percent,
+                        backend: "dxva2".to_string(),
+                    });
+                }
+            }
+            bail!("DDC/CI GetMonitorBrightness failed on all physical monitors")
+        })
+    }
+
+    fn set_brightness_dxva2(percent: u8) -> Result<BrightnessInfo> {
+        let pct = percent.min(100);
+        with_primary_physical_monitors(|monitors| {
+            for monitor in monitors {
+                let mut min: u32 = 0;
+                let mut cur: u32 = 0;
+                let mut max: u32 = 0;
+                // SAFETY: `monitor.hPhysicalMonitor` is owned by `PhysicalMonitorsGuard` for
+                // the duration of this closure; output pointers are valid `u32` values.
+                if unsafe {
+                    GetMonitorBrightness(monitor.hPhysicalMonitor, &mut min, &mut cur, &mut max)
+                } != 0
+                    && let Some(target) = percent_to_raw_range(pct, min, max)
+                    // SAFETY: `monitor.hPhysicalMonitor` is valid and `target` is clamped to `min..=max`.
+                    && unsafe { SetMonitorBrightness(monitor.hPhysicalMonitor, target) } != 0
+                {
+                    return Ok(BrightnessInfo {
+                        percent: pct,
+                        backend: "dxva2".to_string(),
+                    });
+                }
+            }
+            bail!("DDC/CI SetMonitorBrightness failed on all physical monitors")
+        })
+    }
 
     fn run_hidden_powershell(script: &str) -> Result<String> {
         let mut cmd = Command::new("powershell");
@@ -488,66 +907,6 @@ mod windows_impl {
         Ok(stdout)
     }
 
-    const AUDIO_COM_PREAMBLE: &str = r#"
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-[Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IAudioEndpointVolume {
-    int RegisterControlChangeNotify(IntPtr pNotify);
-    int UnregisterControlChangeNotify(IntPtr pNotify);
-    int GetChannelCount(out uint pnChannelCount);
-    int SetMasterVolumeLevel(float fLevelDB, Guid pguidEventContext);
-    int SetMasterVolumeLevelScalar(float fLevel, Guid pguidEventContext);
-    int GetMasterVolumeLevel(out float pfLevelDB);
-    int GetMasterVolumeLevelScalar(out float pfLevel);
-    int SetChannelVolumeLevel(uint nChannel, float fLevelDB, Guid pguidEventContext);
-    int SetChannelVolumeLevelScalar(uint nChannel, float fLevel, Guid pguidEventContext);
-    int GetChannelVolumeLevel(uint nChannel, out float pfLevelDB);
-    int GetChannelVolumeLevelScalar(uint nChannel, out float pfLevel);
-    int SetMute([MarshalAs(UnmanagedType.Bool)] bool bMute, Guid pguidEventContext);
-    int GetMute(out bool pbMute);
-}
-[Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IMMDevice {
-    int Activate(ref Guid id, int clsCtx, int activationParams, out IAudioEndpointVolume aev);
-}
-[Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-public interface IMMDeviceEnumerator {
-    int EnumAudioEndpoints(int dataFlow, int stateMask, out IntPtr devices);
-    int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice endpoint);
-}
-[ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-public class MMDeviceEnumeratorComObject {}
-public static class AudioHelper {
-    static IAudioEndpointVolume GetVol() {
-        var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorComObject());
-        IMMDevice dev;
-        Marshal.ThrowExceptionForHR(enumerator.GetDefaultAudioEndpoint(0, 1, out dev));
-        var iid = typeof(IAudioEndpointVolume).GUID;
-        IAudioEndpointVolume vol;
-        Marshal.ThrowExceptionForHR(dev.Activate(ref iid, 23, 0, out vol));
-        return vol;
-    }
-    public static string Get() {
-        var v = GetVol(); float lvl; bool m;
-        Marshal.ThrowExceptionForHR(v.GetMasterVolumeLevelScalar(out lvl));
-        Marshal.ThrowExceptionForHR(v.GetMute(out m));
-        return ((int)Math.Round(lvl * 100.0)).ToString() + "," + (m ? "1" : "0");
-    }
-    public static void SetVol(int pct) {
-        var v = GetVol();
-        float f = Math.Max(0, Math.Min(100, pct)) / 100.0f;
-        Marshal.ThrowExceptionForHR(v.SetMasterVolumeLevelScalar(f, Guid.Empty));
-    }
-    public static void SetMute(bool m) {
-        var v = GetVol();
-        Marshal.ThrowExceptionForHR(v.SetMute(m, Guid.Empty));
-    }
-}
-'@
-"#;
-
     fn read_battery() -> Option<BatteryInfo> {
         let mut status = SYSTEM_POWER_STATUS {
             ACLineStatus: 0,
@@ -579,6 +938,9 @@ public static class AudioHelper {
 
     impl SystemControlPort for WindowsSystemControl {
         fn get_brightness(&self) -> Result<BrightnessInfo> {
+            if let Ok(info) = get_brightness_dxva2() {
+                return Ok(info);
+            }
             let out = run_hidden_powershell(
                 "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1).CurrentBrightness",
             )?;
@@ -594,6 +956,9 @@ public static class AudioHelper {
 
         fn set_brightness(&self, percent: u8) -> Result<BrightnessInfo> {
             let pct = percent.min(100);
+            if let Ok(info) = set_brightness_dxva2(pct) {
+                return Ok(info);
+            }
             let script = format!(
                 "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Select-Object -First 1; if (-not $m) {{ throw 'No WMI brightness device found' }}; Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={pct}}} | Out-Null"
             );
@@ -605,66 +970,32 @@ public static class AudioHelper {
         }
 
         fn get_volume(&self) -> Result<VolumeInfo> {
-            let script = format!("{AUDIO_COM_PREAMBLE}\n[AudioHelper]::Get()");
-            let out = run_hidden_powershell(&script)?;
-            let trimmed = out.trim();
-            let mut parts = trimmed.split(',');
-            let percent: u8 = parts
-                .next()
-                .context("Missing volume value")?
-                .parse()
-                .context("Invalid volume value")?;
-            let muted = parts.next() == Some("1");
-            Ok(VolumeInfo {
-                percent: percent.min(100),
-                muted,
-                backend: "core_audio".to_string(),
-            })
+            with_default_audio_endpoint(read_endpoint_volume_info)
         }
 
         fn set_volume(&self, percent: u8) -> Result<VolumeInfo> {
-            let pct = percent.min(100);
-            let script = format!(
-                "{AUDIO_COM_PREAMBLE}\n[AudioHelper]::SetVol({pct})\n[AudioHelper]::Get()"
-            );
-            let out = run_hidden_powershell(&script)?;
-            let trimmed = out.trim();
-            let mut parts = trimmed.split(',');
-            let actual: u8 = parts
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(pct)
-                .min(100);
-            let muted = parts.next() == Some("1");
-            Ok(VolumeInfo {
-                percent: actual,
-                muted,
-                backend: "core_audio".to_string(),
+            let scalar = percent_to_scalar(percent);
+            with_default_audio_endpoint(|vol| {
+                // SAFETY: `vol` is a valid `IAudioEndpointVolume` and `&GUID_NULL` lives for the call.
+                let hr = unsafe {
+                    (vol.vtbl().set_master_volume_level_scalar)(vol.as_raw(), scalar, &GUID_NULL)
+                };
+                check_hr(hr, "IAudioEndpointVolume::SetMasterVolumeLevelScalar")?;
+                read_endpoint_volume_info(vol)
             })
         }
 
         fn set_mute(&self, muted: Option<bool>) -> Result<VolumeInfo> {
-            let target = match muted {
-                Some(m) => m,
-                None => !self.get_volume()?.muted,
-            };
-            let bool_lit = if target { "$true" } else { "$false" };
-            let script = format!(
-                "{AUDIO_COM_PREAMBLE}\n[AudioHelper]::SetMute({bool_lit})\n[AudioHelper]::Get()"
-            );
-            let out = run_hidden_powershell(&script)?;
-            let trimmed = out.trim();
-            let mut parts = trimmed.split(',');
-            let percent: u8 = parts
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0)
-                .min(100);
-            let is_muted = parts.next() == Some("1");
-            Ok(VolumeInfo {
-                percent,
-                muted: is_muted,
-                backend: "core_audio".to_string(),
+            with_default_audio_endpoint(|vol| {
+                let target = match muted {
+                    Some(m) => m,
+                    None => !read_endpoint_mute(vol)?,
+                };
+                let mute_flag: BOOL = if target { 1 } else { 0 };
+                // SAFETY: `vol` is a valid `IAudioEndpointVolume` and `&GUID_NULL` lives for the call.
+                let hr = unsafe { (vol.vtbl().set_mute)(vol.as_raw(), mute_flag, &GUID_NULL) };
+                check_hr(hr, "IAudioEndpointVolume::SetMute")?;
+                read_endpoint_volume_info(vol)
             })
         }
 
@@ -801,5 +1132,31 @@ mod tests {
         assert_eq!(parse_pactl_mute("Mute: yes\n"), Some(true));
         assert_eq!(parse_pactl_mute("Mute: no\n"), Some(false));
         assert_eq!(parse_pactl_mute("Mute: ?"), None);
+    }
+
+    #[test]
+    fn scalar_and_raw_range_conversions() {
+        assert_eq!(scalar_to_percent(f32::NAN), None);
+        assert_eq!(scalar_to_percent(-0.1), None);
+        assert_eq!(scalar_to_percent(f32::INFINITY), None);
+        assert_eq!(scalar_to_percent(0.0), Some(0));
+        assert_eq!(scalar_to_percent(0.456), Some(46));
+        assert_eq!(scalar_to_percent(1.2), Some(100));
+
+        assert_eq!(percent_to_scalar(0), 0.0);
+        assert_eq!(percent_to_scalar(100), 1.0);
+        assert_eq!(percent_to_scalar(250), 1.0);
+
+        assert_eq!(raw_range_to_percent(50, 100, 100), None);
+        assert_eq!(raw_range_to_percent(50, 100, 50), None);
+        assert_eq!(raw_range_to_percent(10, 20, 80), Some(0));
+        assert_eq!(raw_range_to_percent(120, 20, 80), Some(100));
+        assert_eq!(raw_range_to_percent(50, 0, 100), Some(50));
+        assert_eq!(raw_range_to_percent(75, 50, 100), Some(50));
+
+        assert_eq!(percent_to_raw_range(50, 100, 50), None);
+        assert_eq!(percent_to_raw_range(50, 42, 42), Some(42));
+        assert_eq!(percent_to_raw_range(50, 20, 80), Some(50));
+        assert_eq!(percent_to_raw_range(150, 0, 100), Some(100));
     }
 }

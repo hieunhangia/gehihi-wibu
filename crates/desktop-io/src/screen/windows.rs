@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use xcap::Monitor;
 
@@ -24,10 +24,8 @@ impl WindowsCaptureHandle {
         running: Arc<AtomicBool>,
         immediate_flag: Arc<AtomicBool>,
     ) -> Result<Self> {
-        let monitors = Monitor::all().context("failed to enumerate Windows monitors")?;
-        if monitors.is_empty() {
-            bail!("no Windows monitor found");
-        }
+        crate::init_windows_dpi_awareness();
+        let _initial_monitor = find_primary_monitor()?;
 
         let thread_running = Arc::clone(&running);
         let thread = thread::Builder::new()
@@ -35,10 +33,30 @@ impl WindowsCaptureHandle {
             .spawn(move || {
                 let mut dedup = FrameDeduplicator::new(config.static_heartbeat);
                 let mut consecutive_errors: u8 = 0;
+                let mut cached_monitor: Option<Monitor> = None;
                 let _ = event_tx.try_send(ScreenEvent::StateChanged { active: true });
 
                 while thread_running.load(Ordering::Acquire) {
-                    match capture_primary_monitor() {
+                    let frame_result = (|| -> Result<RawFrame> {
+                        if cached_monitor.is_none() {
+                            cached_monitor = Some(find_primary_monitor()?);
+                        }
+                        let monitor = cached_monitor
+                            .as_ref()
+                            .expect("cached monitor initialized above");
+                        match capture_monitor_frame(monitor) {
+                            Ok(frame) => Ok(frame),
+                            Err(_err) => {
+                                cached_monitor = None;
+                                let refreshed = find_primary_monitor()?;
+                                let frame = capture_monitor_frame(&refreshed)?;
+                                cached_monitor = Some(refreshed);
+                                Ok(frame)
+                            }
+                        }
+                    })();
+
+                    match frame_result {
                         Ok(frame) => {
                             consecutive_errors = 0;
                             process_and_emit_frame(
@@ -91,14 +109,20 @@ impl WindowsCaptureHandle {
     }
 }
 
-fn capture_primary_monitor() -> Result<RawFrame> {
+pub(crate) fn find_primary_monitor() -> Result<Monitor> {
+    crate::init_windows_dpi_awareness();
     let monitors = Monitor::all().context("failed to enumerate Windows monitors")?;
-    let monitor = monitors
-        .iter()
+    let mut iter = monitors.into_iter();
+    let first = iter.next().context("no Windows monitor available")?;
+    if first.is_primary().unwrap_or(false) {
+        return Ok(first);
+    }
+    Ok(iter
         .find(|m| m.is_primary().unwrap_or(false))
-        .or_else(|| monitors.first())
-        .context("no Windows monitor available")?;
+        .unwrap_or(first))
+}
 
+pub(crate) fn capture_monitor_frame(monitor: &Monitor) -> Result<RawFrame> {
     let image = monitor
         .capture_image()
         .context("failed to capture Windows monitor image")?;
@@ -113,4 +137,9 @@ fn capture_primary_monitor() -> Result<RawFrame> {
         format: PixelFormat::Rgba,
         data: image.into_raw(),
     })
+}
+
+pub(crate) fn capture_primary_monitor() -> Result<RawFrame> {
+    let monitor = find_primary_monitor()?;
+    capture_monitor_frame(&monitor)
 }

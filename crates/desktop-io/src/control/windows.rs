@@ -14,33 +14,21 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, SendInput,
 };
-use xcap::Monitor;
-
 use crate::control::{
     DEFAULT_DRAG_STEPS, MouseButton, NormalizedPoint, PointerPort, ScreenRect, ScreenSnapshot,
     ScreenSnapshotPort, ScrollDirection, compute_virtual_desktop_bounds,
     normalized_to_win32_virtual_desktop, run_click_with, run_drag_with, validate_scroll_ticks,
 };
-use crate::screen::frame::{PixelFormat, RawFrame, encode_frame_jpeg};
+use crate::screen::frame::encode_frame_jpeg;
+use crate::screen::windows::{capture_primary_monitor, find_primary_monitor};
 
 const POINTER_SETTLE_DELAY: Duration = Duration::from_millis(20);
 const POINTER_HOLD_DELAY: Duration = Duration::from_millis(15);
 const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(50);
 const DRAG_STEP_DELAY: Duration = Duration::from_millis(15);
 
-fn primary_monitor() -> Result<Monitor> {
-    let monitors = Monitor::all().context("failed to enumerate Windows monitors")?;
-    let mut iter = monitors.into_iter();
-    let first = iter.next().context("no Windows monitor available")?;
-    if first.is_primary().unwrap_or(false) {
-        return Ok(first);
-    }
-    Ok(iter.find(|m| m.is_primary().unwrap_or(false)).unwrap_or(first))
-}
-
 fn primary_monitor_rect() -> Result<ScreenRect> {
-    crate::init_windows_dpi_awareness();
-    let monitor = primary_monitor()?;
+    let monitor = find_primary_monitor()?;
     let x = monitor.x().context("failed to read monitor x")?;
     let y = monitor.y().context("failed to read monitor y")?;
     let width = monitor.width().context("failed to read monitor width")?;
@@ -178,20 +166,7 @@ impl ScreenSnapshotPort for WindowsSnapshot {
         if max_dimension == 0 {
             bail!("max_dimension must be greater than zero");
         }
-        let monitor = primary_monitor()?;
-        let image = monitor
-            .capture_image()
-            .context("failed to capture Windows monitor image")?;
-        let width = image.width();
-        let height = image.height();
-        let stride = width as usize * 4;
-        let raw = RawFrame {
-            width,
-            height,
-            stride,
-            format: PixelFormat::Rgba,
-            data: image.into_raw(),
-        };
+        let raw = capture_primary_monitor()?;
         let encoded = encode_frame_jpeg(&raw, max_dimension, jpeg_quality)?;
         Ok(ScreenSnapshot {
             mime_type: encoded.mime_type,

@@ -6,7 +6,7 @@ mod linux_wayland;
 #[cfg(target_os = "linux")]
 mod linux_x11;
 #[cfg(target_os = "windows")]
-mod windows;
+pub(crate) mod windows;
 
 use std::env;
 use std::sync::Arc;
