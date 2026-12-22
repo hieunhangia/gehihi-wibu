@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [features]
-default = ["cursor", "screen", "typing"]
+default = ["cursor", "screen", "typing", "control"]
 cursor = [
     "dep:serde_json",
     "dep:windows-sys",
@@ -36,6 +36,7 @@ typing = [
     "tokio/sync",
     "tokio/time",
 ]
+control = ["screen", "typing"]
 
 [dependencies]
 anyhow = { workspace = true, optional = true }

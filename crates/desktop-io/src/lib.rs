@@ -1,3 +1,5 @@
+#[cfg(feature = "control")]
+pub mod control;
 #[cfg(feature = "cursor")]
 pub mod cursor;
 #[cfg(feature = "screen")]
