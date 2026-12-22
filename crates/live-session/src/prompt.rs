@@ -22,6 +22,11 @@ Việc chia sẻ màn hình hiện ĐANG TẮT. \
 Không chủ động bình luận về hình ảnh hay mô tả lại các khung hình trước đó như đang phát trực tiếp. \
 Nếu senpai nhờ xem giúp màn hình, hãy nhẹ nhàng báo rằng tính năng chia sẻ màn hình hiện đang tắt hoặc chưa bật.";
 
+const TOOL_RELIABILITY_GUIDANCE: &str = "\
+Khi dùng công cụ, em tuyệt đối không được khẳng định đã làm xong chỉ vì tool trả về ok: true; hãy kiểm tra trường verification (screen_changed) và khung hình màn hình mới nhất trước khi báo cho senpai. \
+Nếu verification.status là \"unchanged\" hoặc kết quả chưa đúng ý, đừng lặp lại y hệt lời gọi vừa rồi mà hãy xem lại nguyên nhân và thử cách khác. \
+Khi thấy guardrail_warning, em cần tóm gọn hoặc đổi chiến lược ngay; còn nếu nhận guardrail.action là \"stop\", hãy ngừng gọi tool lập tức và báo thật lòng cho senpai biết em đã thử những gì và đang kẹt ở đâu.";
+
 /// Build the full system instruction combining base persona, local time, screen guidance, and tool instructions.
 pub fn build_effective_system_instruction(
     tools: &ToolRegistry,
@@ -45,6 +50,10 @@ pub fn build_effective_system_instruction(
         }
     } else {
         sections.push(SCREEN_INACTIVE_GUIDANCE.to_string());
+    }
+
+    if !tools.is_empty() {
+        sections.push(TOOL_RELIABILITY_GUIDANCE.to_string());
     }
 
     for instruction in tools.system_instructions() {
@@ -138,6 +147,7 @@ mod tests {
         let empty_tools = ToolRegistry::new();
         let without_tool = build_effective_system_instruction(&empty_tools, now, true, true);
         assert!(!without_tool.contains("custom_mock_guidance"));
+        assert!(!without_tool.contains(TOOL_RELIABILITY_GUIDANCE));
 
         let mut with_tools = ToolRegistry::new();
         with_tools
@@ -149,5 +159,6 @@ mod tests {
 
         let with_tool = build_effective_system_instruction(&with_tools, now, true, true);
         assert!(with_tool.contains("custom_mock_guidance: hãy dùng công cụ mô phỏng này."));
+        assert!(with_tool.contains(TOOL_RELIABILITY_GUIDANCE));
     }
 }

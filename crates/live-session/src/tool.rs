@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+use bytes::Bytes;
 use serde_json::{Value, json};
 
 use gemini_live::protocol::{
@@ -18,9 +19,24 @@ pub const DEFAULT_TOOL_ERROR_NOTICE_TEXT: &str =
     "Lúc này chưa thực hiện được thao tác này, trợ lý vẫn sẽ trả lời bạn.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolVisualFrame {
+    pub mime_type: &'static str,
+    pub data: Bytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ToolObservation {
+    pub mutates_desktop: bool,
+    pub screen_changed: Option<bool>,
+    pub screen_fingerprint: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutcome {
     pub response: Value,
     pub failed: bool,
+    pub post_action_frame: Option<ToolVisualFrame>,
+    pub observation: Option<ToolObservation>,
 }
 
 impl ToolOutcome {
@@ -29,6 +45,8 @@ impl ToolOutcome {
         Self {
             response,
             failed: false,
+            post_action_frame: None,
+            observation: None,
         }
     }
 
@@ -37,7 +55,21 @@ impl ToolOutcome {
         Self {
             response: json!({ "error": message.into() }),
             failed: true,
+            post_action_frame: None,
+            observation: None,
         }
+    }
+
+    /// Attach a post-action visual frame to be sent before the tool response.
+    pub fn with_post_action_frame(mut self, mime_type: &'static str, data: Bytes) -> Self {
+        self.post_action_frame = Some(ToolVisualFrame { mime_type, data });
+        self
+    }
+
+    /// Attach a structured desktop observation for loop and stagnation guardrails.
+    pub fn with_observation(mut self, observation: ToolObservation) -> Self {
+        self.observation = Some(observation);
+        self
     }
 }
 
@@ -63,6 +95,10 @@ pub trait Tool: Send + Sync {
 
     fn reports_busy_activity(&self) -> bool {
         true
+    }
+
+    fn counts_toward_budget(&self) -> bool {
+        self.reports_busy_activity()
     }
 
     fn execute<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, ToolOutcome>;
@@ -152,6 +188,12 @@ impl ToolRegistry {
             .is_none_or(|t| t.reports_busy_activity())
     }
 
+    pub fn counts_toward_budget(&self, name: &str) -> bool {
+        self.by_name
+            .get(name)
+            .is_none_or(|t| t.counts_toward_budget())
+    }
+
     /// Determine response scheduling for a tool call based on thinking level and behavior.
     pub fn resolve_scheduling(
         &self,
@@ -175,6 +217,8 @@ impl ToolRegistry {
             return ToolOutcome {
                 response: json!({ "error": "Unsupported tool" }),
                 failed: false,
+                post_action_frame: None,
+                observation: None,
             };
         };
         tool.execute(&call.args).await

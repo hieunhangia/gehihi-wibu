@@ -978,6 +978,7 @@ async fn start_runtime(
             voice_override: None,
             initial_screen_active,
             greet_on_connect: app_cfg.gemini_greet_on_connect,
+            ..Default::default()
         },
     );
     tracing::debug!(run_id, "start_runtime: session spawned");
