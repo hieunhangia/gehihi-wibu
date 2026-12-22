@@ -15,7 +15,16 @@ const TYPE_TEXT_SYSTEM_INSTRUCTION: &str = "\
 Chỉ gọi công cụ type_text khi người dùng trực tiếp nhờ bạn gõ, nhập hoặc điền chữ vào máy tính của họ. \
 Khi người dùng đã yêu cầu gõ và nội dung cần gõ đã rõ ràng, hãy gọi type_text ngay lập tức và KHÔNG hỏi xác nhận lại thêm lần nữa; chỉ hỏi lại thật ngắn gọn nếu bạn nghe chưa rõ hoặc người dùng chưa nói nội dung cần gõ. \
 Chỉ truyền đúng các ký tự in được (chữ cái, chữ số, dấu cách, dấu câu, ký hiệu) tại vị trí con trỏ hiện tại; tuyệt đối KHÔNG đưa ký tự xuống dòng/Enter, Tab, ký tự điều khiển hay phím tắt vào nội dung. \
+Với ứng dụng thông thường, để paste_shortcut mặc định là \"ctrl_v\"; khi gõ vào cửa sổ terminal/dòng lệnh, hãy truyền paste_shortcut: \"ctrl_shift_v\" (hoặc \"shift_insert\" nếu cần). \
 Nếu type_text thất bại, hãy giải thích ngắn gọn bằng tiếng Việt dễ hiểu và hướng dẫn họ tự gõ tay.";
+
+fn paste_shortcut_canonical(shortcut: PasteShortcut) -> &'static str {
+    match shortcut {
+        PasteShortcut::CtrlV => "ctrl_v",
+        PasteShortcut::CtrlShiftV => "ctrl_shift_v",
+        PasteShortcut::ShiftInsert => "shift_insert",
+    }
+}
 
 pub struct TypeTextTool {
     typer: Arc<dyn TextTyper>,
@@ -25,10 +34,15 @@ pub struct TypeTextTool {
 impl TypeTextTool {
     /// Create a new `TypeTextTool` backed by the provided [`TextTyper`].
     pub fn new(typer: Arc<dyn TextTyper>) -> Self {
-        Self {
-            typer,
-            exec_lock: Arc::new(tokio::sync::Mutex::new(())),
-        }
+        Self::with_exec_lock(typer, Arc::new(tokio::sync::Mutex::new(())))
+    }
+
+    /// Create a new `TypeTextTool` sharing an external execution lock with other desktop I/O tools.
+    pub fn with_exec_lock(
+        typer: Arc<dyn TextTyper>,
+        exec_lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> Self {
+        Self { typer, exec_lock }
     }
 
     /// Create a `TypeTextTool` using the default platform [`TextTyper`].
@@ -52,6 +66,11 @@ impl Tool for TypeTextTool {
                     "text": {
                         "type": "string",
                         "description": "Exact printable text to type at the current cursor position (1 to 2000 Unicode characters: letters, numbers, spaces, punctuation, symbols). Must NOT contain Enter/newlines, Tab, control characters, or keyboard shortcuts."
+                    },
+                    "paste_shortcut": {
+                        "type": "string",
+                        "enum": ["ctrl_v", "ctrl_shift_v", "shift_insert"],
+                        "description": "Paste shortcut to use. Default 'ctrl_v' for normal apps; use 'ctrl_shift_v' (or 'shift_insert') when typing into a terminal emulator."
                     }
                 },
                 "required": ["text"]
@@ -84,6 +103,24 @@ impl Tool for TypeTextTool {
                 return ToolOutcome::err(format!("Invalid 'text' argument: {err}"));
             }
 
+            let shortcut = match args.get("paste_shortcut") {
+                None | Some(Value::Null) => PasteShortcut::CtrlV,
+                Some(Value::String(raw)) => match PasteShortcut::parse(raw) {
+                    Some(parsed) => parsed,
+                    None => {
+                        return ToolOutcome::err(format!(
+                            "Invalid 'paste_shortcut' argument '{raw}': expected one of 'ctrl_v', 'ctrl_shift_v', 'shift_insert'."
+                        ));
+                    }
+                },
+                Some(_) => {
+                    return ToolOutcome::err(
+                        "Invalid 'paste_shortcut' argument: expected a string ('ctrl_v', 'ctrl_shift_v', or 'shift_insert').",
+                    );
+                }
+            };
+            let shortcut_canonical = paste_shortcut_canonical(shortcut);
+
             let exec_lock = Arc::clone(&self.exec_lock);
             let typer = Arc::clone(&self.typer);
             let owned_text = text.to_owned();
@@ -91,14 +128,16 @@ impl Tool for TypeTextTool {
             let owned_guard = exec_lock.lock_owned().await;
             let join_res = tokio::task::spawn_blocking(move || {
                 let _guard = owned_guard;
-                typer.type_text(&owned_text, PasteShortcut::CtrlV)
+                typer.type_text(&owned_text, shortcut)
             })
             .await;
 
             match join_res {
-                Ok(Ok(TypeTextResult { chars_typed })) => {
-                    ToolOutcome::ok(json!({ "ok": true, "chars_typed": chars_typed }))
-                }
+                Ok(Ok(TypeTextResult { chars_typed })) => ToolOutcome::ok(json!({
+                    "ok": true,
+                    "chars_typed": chars_typed,
+                    "paste_shortcut": shortcut_canonical
+                })),
                 Ok(Err(err)) => {
                     tracing::warn!(error = %err, "type_text tool failed");
                     ToolOutcome::err(format!("Failed to type text: {err:#}"))
@@ -125,7 +164,7 @@ mod tests {
     use desktop_io::typing::MAX_TYPE_TEXT_CHARS;
 
     struct MockTyper {
-        calls: Mutex<Vec<String>>,
+        calls: Mutex<Vec<(String, PasteShortcut)>>,
         fail_with: Option<String>,
         delay: Duration,
         active: AtomicUsize,
@@ -157,7 +196,7 @@ mod tests {
             }
         }
 
-        fn calls(&self) -> Vec<String> {
+        fn calls(&self) -> Vec<(String, PasteShortcut)> {
             self.calls.lock().unwrap().clone()
         }
 
@@ -170,7 +209,7 @@ mod tests {
         fn type_text(
             &self,
             text: &str,
-            _paste_shortcut: PasteShortcut,
+            paste_shortcut: PasteShortcut,
         ) -> anyhow::Result<TypeTextResult> {
             let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_active.fetch_max(cur, Ordering::SeqCst);
@@ -179,7 +218,10 @@ mod tests {
                 std::thread::sleep(self.delay);
             }
 
-            self.calls.lock().unwrap().push(text.to_string());
+            self.calls
+                .lock()
+                .unwrap()
+                .push((text.to_string(), paste_shortcut));
             self.active.fetch_sub(1, Ordering::SeqCst);
 
             if let Some(msg) = &self.fail_with {
@@ -204,8 +246,13 @@ mod tests {
         assert_eq!(decl.parameters["required"], json!(["text"]));
 
         let props = decl.parameters["properties"].as_object().unwrap();
-        assert_eq!(props.len(), 1);
+        assert_eq!(props.len(), 2);
         assert_eq!(props["text"]["type"], "string");
+        assert_eq!(props["paste_shortcut"]["type"], "string");
+        assert_eq!(
+            props["paste_shortcut"]["enum"],
+            json!(["ctrl_v", "ctrl_shift_v", "shift_insert"])
+        );
         assert!(!props.contains_key("submit"));
 
         let instruction = tool.system_instruction().unwrap();
@@ -213,6 +260,8 @@ mod tests {
         assert!(instruction.contains("Chỉ gọi công cụ type_text khi người dùng trực tiếp nhờ"));
         assert!(instruction.contains("KHÔNG hỏi xác nhận lại"));
         assert!(instruction.contains("KHÔNG đưa ký tự xuống dòng/Enter"));
+        assert!(instruction.contains("ctrl_shift_v"));
+        assert!(instruction.contains("shift_insert"));
 
         assert_eq!(tool.busy_status_text(), TYPE_TEXT_BUSY_STATUS_TEXT);
         assert!(!tool.busy_status_text().is_empty());
@@ -246,6 +295,10 @@ mod tests {
             json!({ "text": "abc\u{2028}def" }),
             json!({ "text": "abc\u{2029}def" }),
             json!({ "text": too_long }),
+            json!({ "text": "hello", "paste_shortcut": "alt_v" }),
+            json!({ "text": "hello", "paste_shortcut": 123 }),
+            json!({ "text": "hello", "paste_shortcut": true }),
+            json!({ "text": "hello", "paste_shortcut": "" }),
         ];
 
         for args in invalid_cases {
@@ -271,9 +324,52 @@ mod tests {
         assert!(!outcome.failed);
         assert_eq!(
             outcome.response,
-            json!({ "ok": true, "chars_typed": expected_chars })
+            json!({
+                "ok": true,
+                "chars_typed": expected_chars,
+                "paste_shortcut": "ctrl_v"
+            })
         );
-        assert_eq!(typer.calls(), vec![text.to_string()]);
+        assert_eq!(typer.calls(), vec![(text.to_string(), PasteShortcut::CtrlV)]);
+    }
+
+    #[tokio::test]
+    async fn supports_null_and_explicit_paste_shortcuts() {
+        let typer = Arc::new(MockTyper::ok());
+        let tool = TypeTextTool::new(Arc::clone(&typer) as Arc<dyn TextTyper>);
+
+        let r_null = tool
+            .execute(&json!({ "text": "a", "paste_shortcut": null }))
+            .await;
+        assert!(!r_null.failed);
+        assert_eq!(r_null.response["paste_shortcut"], "ctrl_v");
+
+        let r_csv = tool
+            .execute(&json!({ "text": "echo hi", "paste_shortcut": "ctrl_shift_v" }))
+            .await;
+        assert!(!r_csv.failed);
+        assert_eq!(
+            r_csv.response,
+            json!({ "ok": true, "chars_typed": 7, "paste_shortcut": "ctrl_shift_v" })
+        );
+
+        let r_si = tool
+            .execute(&json!({ "text": "ls", "paste_shortcut": "shift_insert" }))
+            .await;
+        assert!(!r_si.failed);
+        assert_eq!(
+            r_si.response,
+            json!({ "ok": true, "chars_typed": 2, "paste_shortcut": "shift_insert" })
+        );
+
+        assert_eq!(
+            typer.calls(),
+            vec![
+                ("a".to_string(), PasteShortcut::CtrlV),
+                ("echo hi".to_string(), PasteShortcut::CtrlShiftV),
+                ("ls".to_string(), PasteShortcut::ShiftInsert),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -285,7 +381,10 @@ mod tests {
         assert!(outcome.failed);
         let err = outcome.response["error"].as_str().unwrap();
         assert!(err.contains("portal denied"));
-        assert_eq!(typer.calls(), vec!["Xin chào".to_string()]);
+        assert_eq!(
+            typer.calls(),
+            vec![("Xin chào".to_string(), PasteShortcut::CtrlV)]
+        );
     }
 
     #[tokio::test]

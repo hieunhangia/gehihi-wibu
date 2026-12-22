@@ -6,12 +6,12 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 avatar-core.workspace = true
-desktop-io = { workspace = true, default-features = false, features = ["typing"] }
+desktop-io = { workspace = true, default-features = false, features = ["control"] }
 gemini-live.workspace = true
 live-session.workspace = true
 serde_json.workspace = true
 tavily-client.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing.workspace = true
 vlm-client.workspace = true
 

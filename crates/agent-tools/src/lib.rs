@@ -1,6 +1,11 @@
 pub mod avatar_state;
+pub mod clipboard;
+pub mod press_hotkey;
 pub mod type_text;
+pub mod wait;
 pub mod web_search;
+
+use std::sync::Arc;
 
 use anyhow::Result;
 use avatar_core::AvatarStateCommand;
@@ -9,7 +14,10 @@ use tavily_client::TavilyClient;
 use tokio::sync::broadcast;
 
 pub use avatar_state::{SET_AVATAR_STATE_TOOL_NAME, SetAvatarStateTool};
+pub use clipboard::{CLIPBOARD_TOOL_NAME, ClipboardTool};
+pub use press_hotkey::{PRESS_HOTKEY_TOOL_NAME, PressHotkeyTool};
 pub use type_text::{TYPE_TEXT_BUSY_STATUS_TEXT, TYPE_TEXT_TOOL_NAME, TypeTextTool};
+pub use wait::{WAIT_TOOL_NAME, WaitTool};
 pub use web_search::{WEB_SEARCH_TOOL_NAME, WebSearchTool};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,8 +103,34 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
         let client = TavilyClient::new(api_key, &config.tavily_api_url)?;
         registry.register(WebSearchTool::new(client))?;
     }
-    if config.enabled_tools.type_text {
-        registry.register(TypeTextTool::platform_default())?;
+    let needs_control = config.enabled_tools.type_text
+        || config.enabled_tools.press_hotkey
+        || config.enabled_tools.clipboard;
+    if needs_control {
+        let control_ports = desktop_io::control::create_platform_control_ports();
+        let input_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        if config.enabled_tools.type_text {
+            registry.register(TypeTextTool::with_exec_lock(
+                Arc::clone(&control_ports.typer),
+                Arc::clone(&input_lock),
+            ))?;
+        }
+        if config.enabled_tools.press_hotkey {
+            registry.register(PressHotkeyTool::with_exec_lock(
+                Arc::clone(&control_ports.keyboard),
+                Arc::clone(&input_lock),
+            ))?;
+        }
+        if config.enabled_tools.clipboard {
+            registry.register(ClipboardTool::with_exec_lock(
+                Arc::clone(&control_ports.clipboard),
+                Arc::clone(&input_lock),
+            ))?;
+        }
+    }
+    if config.enabled_tools.wait {
+        registry.register(WaitTool::new())?;
     }
     let (avatar_state_tx, _avatar_rx) = broadcast::channel(32);
     if config.enabled_tools.set_avatar_state {
@@ -126,8 +160,11 @@ mod tests {
     fn build_builtin_tools_with_and_without_tavily_key() {
         let without_search = build_builtin_tools(&BuiltinToolsConfig::default()).unwrap();
         assert!(!without_search.registry.is_empty());
-        assert_eq!(without_search.registry.len(), 2);
+        assert_eq!(without_search.registry.len(), 5);
         assert!(without_search.registry.contains(TYPE_TEXT_TOOL_NAME));
+        assert!(without_search.registry.contains(PRESS_HOTKEY_TOOL_NAME));
+        assert!(without_search.registry.contains(CLIPBOARD_TOOL_NAME));
+        assert!(without_search.registry.contains(WAIT_TOOL_NAME));
         assert!(without_search.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
         assert!(!without_search.registry.contains(WEB_SEARCH_TOOL_NAME));
         let _rx = without_search.subscribe_avatar_state();
@@ -149,7 +186,13 @@ mod tests {
         );
         assert_eq!(
             without_search.registry.names(),
-            vec![TYPE_TEXT_TOOL_NAME, SET_AVATAR_STATE_TOOL_NAME]
+            vec![
+                TYPE_TEXT_TOOL_NAME,
+                PRESS_HOTKEY_TOOL_NAME,
+                CLIPBOARD_TOOL_NAME,
+                WAIT_TOOL_NAME,
+                SET_AVATAR_STATE_TOOL_NAME,
+            ]
         );
 
         let with_search = build_builtin_tools(&BuiltinToolsConfig {
@@ -158,9 +201,12 @@ mod tests {
         })
         .unwrap();
         assert!(!with_search.registry.is_empty());
-        assert_eq!(with_search.registry.len(), 3);
+        assert_eq!(with_search.registry.len(), 6);
         assert!(with_search.registry.contains(WEB_SEARCH_TOOL_NAME));
         assert!(with_search.registry.contains(TYPE_TEXT_TOOL_NAME));
+        assert!(with_search.registry.contains(PRESS_HOTKEY_TOOL_NAME));
+        assert!(with_search.registry.contains(CLIPBOARD_TOOL_NAME));
+        assert!(with_search.registry.contains(WAIT_TOOL_NAME));
         assert!(with_search.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
         let _rx = with_search.subscribe_avatar_state();
         assert_eq!(
@@ -168,7 +214,10 @@ mod tests {
             vec![
                 WEB_SEARCH_TOOL_NAME,
                 TYPE_TEXT_TOOL_NAME,
-                SET_AVATAR_STATE_TOOL_NAME
+                PRESS_HOTKEY_TOOL_NAME,
+                CLIPBOARD_TOOL_NAME,
+                WAIT_TOOL_NAME,
+                SET_AVATAR_STATE_TOOL_NAME,
             ]
         );
     }
@@ -233,6 +282,9 @@ mod tests {
                 web_search: false,
                 type_text: false,
                 set_avatar_state: false,
+                press_hotkey: false,
+                clipboard: false,
+                wait: false,
                 ..Default::default()
             },
             ..Default::default()
@@ -242,6 +294,9 @@ mod tests {
         assert!(bundle.registry.is_empty());
         assert!(!bundle.registry.contains(WEB_SEARCH_TOOL_NAME));
         assert!(!bundle.registry.contains(TYPE_TEXT_TOOL_NAME));
+        assert!(!bundle.registry.contains(PRESS_HOTKEY_TOOL_NAME));
+        assert!(!bundle.registry.contains(CLIPBOARD_TOOL_NAME));
+        assert!(!bundle.registry.contains(WAIT_TOOL_NAME));
         assert!(!bundle.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
 
         let mut rx = bundle.subscribe_avatar_state();
@@ -255,7 +310,7 @@ mod tests {
         bundle.avatar_state_tx.send(cmd.clone()).unwrap();
         assert_eq!(rx.try_recv().unwrap(), cmd);
 
-        // Disabling only web_search leaves type_text and set_avatar_state registered
+        // Disabling only web_search leaves the remaining default tools registered
         let only_no_search = build_builtin_tools(&BuiltinToolsConfig {
             tavily_api_key: Some("tvly-123".to_string()),
             enabled_tools: ToolEnableConfig {
@@ -267,7 +322,52 @@ mod tests {
         .unwrap();
         assert_eq!(
             only_no_search.registry.names(),
-            vec![TYPE_TEXT_TOOL_NAME, SET_AVATAR_STATE_TOOL_NAME]
+            vec![
+                TYPE_TEXT_TOOL_NAME,
+                PRESS_HOTKEY_TOOL_NAME,
+                CLIPBOARD_TOOL_NAME,
+                WAIT_TOOL_NAME,
+                SET_AVATAR_STATE_TOOL_NAME,
+            ]
+        );
+
+        // Individual toggles for press_hotkey, clipboard, wait, type_text, set_avatar_state
+        let no_control_tools = build_builtin_tools(&BuiltinToolsConfig {
+            tavily_api_key: Some("tvly-123".to_string()),
+            enabled_tools: ToolEnableConfig {
+                type_text: false,
+                press_hotkey: false,
+                clipboard: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            no_control_tools.registry.names(),
+            vec![
+                WEB_SEARCH_TOOL_NAME,
+                WAIT_TOOL_NAME,
+                SET_AVATAR_STATE_TOOL_NAME,
+            ]
+        );
+
+        let no_wait_or_avatar = build_builtin_tools(&BuiltinToolsConfig {
+            enabled_tools: ToolEnableConfig {
+                wait: false,
+                set_avatar_state: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            no_wait_or_avatar.registry.names(),
+            vec![
+                TYPE_TEXT_TOOL_NAME,
+                PRESS_HOTKEY_TOOL_NAME,
+                CLIPBOARD_TOOL_NAME,
+            ]
         );
     }
 
