@@ -659,14 +659,6 @@ impl WaylandLayerRunner {
                     self.layer_surface.set_size(w, h);
                     self.layer_surface.commit();
                 }
-                HudAction::ApproveTool(request_id) => {
-                    self.state.approve_pending(request_id);
-                    follow_up_redraw = true;
-                }
-                HudAction::DenyTool(request_id) => {
-                    self.state.deny_pending(request_id);
-                    follow_up_redraw = true;
-                }
                 HudAction::CancelActiveTools => {
                     self.state.cancel_active_tools();
                     follow_up_redraw = true;

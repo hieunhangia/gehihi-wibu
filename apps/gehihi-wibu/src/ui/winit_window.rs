@@ -597,14 +597,6 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                             event_loop.exit();
                             return;
                         }
-                        HudAction::ApproveTool(request_id) => {
-                            self.state.approve_pending(request_id);
-                            window.request_redraw();
-                        }
-                        HudAction::DenyTool(request_id) => {
-                            self.state.deny_pending(request_id);
-                            window.request_redraw();
-                        }
                         HudAction::CancelActiveTools => {
                             self.state.cancel_active_tools();
                             window.request_redraw();

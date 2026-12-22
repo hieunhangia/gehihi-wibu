@@ -13,14 +13,10 @@ use gemini_live::protocol::{
     FunctionCall, FunctionResponsePayload, FunctionResponseScheduling, GeminiEvent,
 };
 use serde_json::json;
-use tokio::time::Instant;
 use crate::guard::{
     CallSignature, PreCallDecision, SessionGuard, SessionGuardConfig, inject_guardrail_warning,
 };
-use crate::policy::{
-    DEFAULT_APPROVAL_TIMEOUT_SECS, MAX_APPROVAL_TIMEOUT_SECS, MIN_APPROVAL_TIMEOUT_SECS,
-    PolicyDecision, ToolPolicy,
-};
+use crate::policy::{PolicyDecision, ToolPolicy};
 use crate::prompt::{INITIAL_GREETING_TRIGGER, build_effective_system_instruction};
 use crate::state::{GoAwayDecision, ServerActivity, SessionState, ToolRunId};
 use crate::tool::{ToolObservation, ToolRegistry, ToolVisualFrame};
@@ -44,7 +40,6 @@ pub struct StartSessionOptions {
     pub greet_on_connect: bool,
     pub guard_config: SessionGuardConfig,
     pub tool_policy: Option<Arc<dyn ToolPolicy>>,
-    pub approval_timeout: Duration,
 }
 
 impl std::fmt::Debug for StartSessionOptions {
@@ -55,7 +50,6 @@ impl std::fmt::Debug for StartSessionOptions {
             .field("greet_on_connect", &self.greet_on_connect)
             .field("guard_config", &self.guard_config)
             .field("tool_policy", &self.tool_policy.as_ref().map(|_| "Some(ToolPolicy)"))
-            .field("approval_timeout", &self.approval_timeout)
             .finish()
     }
 }
@@ -68,7 +62,6 @@ impl Default for StartSessionOptions {
             greet_on_connect: true,
             guard_config: SessionGuardConfig::default(),
             tool_policy: None,
-            approval_timeout: Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS),
         }
     }
 }
@@ -84,10 +77,6 @@ pub enum SessionCommand {
     Text(String),
     ScreenState {
         active: bool,
-    },
-    ApprovalDecision {
-        request_id: u64,
-        approved: bool,
     },
     CancelActiveTools,
     Stop,
@@ -105,19 +94,6 @@ pub enum SessionEvent {
         pcm_data: Bytes,
     },
     Activity(ServerActivity),
-    ApprovalRequired {
-        request_id: u64,
-        tool: String,
-        title: String,
-        summary: String,
-        detail: String,
-        reason: String,
-        timeout_secs: u64,
-    },
-    ApprovalResolved {
-        request_id: u64,
-        approved: bool,
-    },
     ToolError {
         tool: String,
         message: String,
@@ -172,16 +148,6 @@ impl SessionHandle {
     pub async fn send_screen_state(&self, active: bool) -> Result<()> {
         self.cmd_tx
             .send(SessionCommand::ScreenState { active })
-            .await
-            .context("session command channel closed")
-    }
-
-    pub async fn send_approval_decision(&self, request_id: u64, approved: bool) -> Result<()> {
-        self.cmd_tx
-            .send(SessionCommand::ApprovalDecision {
-                request_id,
-                approved,
-            })
             .await
             .context("session command channel closed")
     }
@@ -263,35 +229,6 @@ struct ActiveToolMeta {
     call_id: Option<String>,
     tool_name: String,
     scheduling: Option<FunctionResponseScheduling>,
-}
-
-struct PendingApproval {
-    session_gen: u64,
-    call: FunctionCall,
-    scheduling: Option<FunctionResponseScheduling>,
-    signature: Option<CallSignature>,
-    deadline: Instant,
-}
-
-fn clamped_approval_timeout(raw: Duration) -> Duration {
-    raw.clamp(
-        Duration::from_secs(MIN_APPROVAL_TIMEOUT_SECS),
-        Duration::from_secs(MAX_APPROVAL_TIMEOUT_SECS),
-    )
-}
-
-fn next_approval_deadline(pending: &HashMap<u64, PendingApproval>) -> Option<(u64, Instant)> {
-    pending
-        .iter()
-        .min_by_key(|(_, entry)| entry.deadline)
-        .map(|(&id, entry)| (id, entry.deadline))
-}
-
-async fn sleep_until_opt(deadline: Option<Instant>) {
-    match deadline {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
 }
 
 fn expects_model_followup(scheduling: Option<FunctionResponseScheduling>) -> bool {
@@ -391,26 +328,6 @@ fn spawn_tool_execution(
         });
         silent_tool_handles.push(handle);
     }
-}
-
-async fn reject_all_pending_approvals(
-    pending_approvals: &mut HashMap<u64, PendingApproval>,
-    event_tx: &mpsc::Sender<SessionEvent>,
-) -> Vec<PendingApproval> {
-    let entries: Vec<(u64, PendingApproval)> = pending_approvals.drain().collect();
-    let mut out = Vec::with_capacity(entries.len());
-    for (request_id, entry) in entries {
-        let _ = emit_event(
-            event_tx,
-            SessionEvent::ApprovalResolved {
-                request_id,
-                approved: false,
-            },
-        )
-        .await;
-        out.push(entry);
-    }
-    out
 }
 
 enum LoopStep {
@@ -648,77 +565,13 @@ async fn run_session_inner(
     );
     let mut session_guard = SessionGuard::new(opts.guard_config);
     let mut active_tool_meta: HashMap<ToolRunId, ActiveToolMeta> = HashMap::new();
-    let mut pending_approvals: HashMap<u64, PendingApproval> = HashMap::new();
-    let mut next_approval_id: u64 = 1;
-    let approval_timeout = clamped_approval_timeout(opts.approval_timeout);
 
     loop {
-        let next_timeout = next_approval_deadline(&pending_approvals);
-        let next_timeout_at = next_timeout.map(|(_, at)| at);
         let step = tokio::select! {
             biased;
             _ = wait_for_shutdown(shutdown_rx) => {
-                let _ = reject_all_pending_approvals(&mut pending_approvals, event_tx).await;
                 active_tool_meta.clear();
                 LoopStep::Break
-            }
-            _ = sleep_until_opt(next_timeout_at) => {
-                if let Some((request_id, _)) = next_timeout
-                    && let Some(entry) = pending_approvals.remove(&request_id)
-                {
-                    session_state.remove_pending_approval(request_id);
-                    if let Some(sig) = entry.signature {
-                        let _ = session_guard.after_call(sig, false, None);
-                    }
-                    let followup = expects_model_followup(entry.scheduling);
-                    let payload = FunctionResponsePayload {
-                        id: entry.call.id,
-                        name: entry.call.name,
-                        response: json!({
-                            "error": "Tool approval timed out and was automatically denied.",
-                            "policy": {
-                                "action": "denied_by_user",
-                                "approved": false,
-                                "reason": "timeout",
-                                "instruction": "Do not retry automatically. Inform the user that the confirmation timed out."
-                            }
-                        }),
-                        scheduling: entry.scheduling,
-                    };
-                    if !emit_event(
-                        event_tx,
-                        SessionEvent::ApprovalResolved {
-                            request_id,
-                            approved: false,
-                        },
-                    )
-                    .await
-                    {
-                        LoopStep::Break
-                    } else if let Some(tx) = active_tx.as_mut()
-                        && let Err(err) = send_with_timeout(tx.send_tool_response(&[payload])).await
-                    {
-                        tracing::warn!(error = %err, "Failed to send timed-out approval toolResponse");
-                        LoopStep::Reconnect {
-                            immediate_first_attempt: false,
-                            emit_error_if_unresumable: true,
-                        }
-                    } else {
-                        session_state.on_tool_response_sent(followup);
-                        if !flush_activity(&mut session_state, event_tx).await {
-                            LoopStep::Break
-                        } else if session_state.should_reconnect_for_go_away() {
-                            LoopStep::Reconnect {
-                                immediate_first_attempt: true,
-                                emit_error_if_unresumable: true,
-                            }
-                        } else {
-                            LoopStep::Continue
-                        }
-                    }
-                } else {
-                    LoopStep::Continue
-                }
             }
             tool_msg = tool_done_rx.recv() => {
                 match tool_msg {
@@ -853,8 +706,6 @@ async fn run_session_inner(
                     tool_handles,
                     silent_tool_handles,
                     &mut active_tool_meta,
-                    &mut pending_approvals,
-                    &tool_done_tx,
                     event_tx,
                 )
                 .await
@@ -867,15 +718,12 @@ async fn run_session_inner(
                             tools,
                             &session_cfg,
                             opts.tool_policy.as_ref(),
-                            approval_timeout,
                             &mut session_state,
                             &mut session_guard,
                             active_tx,
                             tool_handles,
                             silent_tool_handles,
                             &mut active_tool_meta,
-                            &mut pending_approvals,
-                            &mut next_approval_id,
                             &tool_done_tx,
                             event_tx,
                         )
@@ -916,7 +764,6 @@ async fn run_session_inner(
                     break;
                 }
 
-                let _ = reject_all_pending_approvals(&mut pending_approvals, event_tx).await;
                 active_tool_meta.clear();
                 match attempt_upstream_reconnect(
                     tools,
@@ -954,8 +801,6 @@ async fn handle_command(
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
     silent_tool_handles: &mut Vec<JoinHandle<()>>,
     active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
-    pending_approvals: &mut HashMap<u64, PendingApproval>,
-    tool_done_tx: &mpsc::Sender<ToolFinishedMsg>,
     event_tx: &mpsc::Sender<SessionEvent>,
 ) -> LoopStep {
     let Some(cmd) = cmd else {
@@ -968,7 +813,6 @@ async fn handle_command(
 
     let write_res = match cmd {
         SessionCommand::Stop => {
-            let _ = reject_all_pending_approvals(pending_approvals, event_tx).await;
             active_tool_meta.clear();
             return LoopStep::Break;
         }
@@ -1013,75 +857,6 @@ async fn handle_command(
                 Ok(())
             }
         }
-        SessionCommand::ApprovalDecision {
-            request_id,
-            approved,
-        } => {
-            let Some(entry) = pending_approvals.remove(&request_id) else {
-                return LoopStep::Continue;
-            };
-            session_state.remove_pending_approval(request_id);
-            if !emit_event(
-                event_tx,
-                SessionEvent::ApprovalResolved {
-                    request_id,
-                    approved,
-                },
-            )
-            .await
-            {
-                return LoopStep::Break;
-            }
-            if entry.session_gen != session_state.session_gen() {
-                if !flush_activity(session_state, event_tx).await {
-                    return LoopStep::Break;
-                }
-                return LoopStep::Continue;
-            }
-            if approved {
-                spawn_tool_execution(
-                    entry.call,
-                    entry.scheduling,
-                    entry.signature,
-                    tools,
-                    session_state,
-                    tool_handles,
-                    silent_tool_handles,
-                    active_tool_meta,
-                    tool_done_tx,
-                );
-                if !flush_activity(session_state, event_tx).await {
-                    return LoopStep::Break;
-                }
-                return LoopStep::Continue;
-            }
-            if let Some(sig) = entry.signature {
-                let _ = session_guard.after_call(sig, false, None);
-            }
-            let followup = expects_model_followup(entry.scheduling);
-            let payload = FunctionResponsePayload {
-                id: entry.call.id,
-                name: entry.call.name,
-                response: json!({
-                    "error": "Tool execution was denied by the user.",
-                    "policy": {
-                        "action": "denied_by_user",
-                        "approved": false,
-                        "reason": "user_denied",
-                        "instruction": "Respect the user's decision. Do not retry this action."
-                    }
-                }),
-                scheduling: entry.scheduling,
-            };
-            let res = send_with_timeout(tx.send_tool_response(&[payload])).await;
-            if res.is_ok() {
-                session_state.on_tool_response_sent(followup);
-            }
-            if !flush_activity(session_state, event_tx).await {
-                return LoopStep::Break;
-            }
-            res
-        }
         SessionCommand::CancelActiveTools => {
             abort_all_tools(tool_handles, silent_tool_handles);
             let mut cancelled_responses: Vec<FunctionResponsePayload> = Vec::new();
@@ -1097,21 +872,6 @@ async fn handle_command(
                         }
                     }),
                     scheduling: meta.scheduling,
-                });
-            }
-            let dropped = reject_all_pending_approvals(pending_approvals, event_tx).await;
-            for entry in dropped {
-                cancelled_responses.push(FunctionResponsePayload {
-                    id: entry.call.id,
-                    name: entry.call.name,
-                    response: json!({
-                        "error": "Tool execution was cancelled by the user.",
-                        "policy": {
-                            "action": "cancelled_by_user",
-                            "instruction": "Stop the current tool sequence and wait for the user's next instruction."
-                        }
-                    }),
-                    scheduling: entry.scheduling,
                 });
             }
             session_state.clear_all_tools();
@@ -1146,15 +906,12 @@ async fn handle_gemini_events(
     tools: &Arc<ToolRegistry>,
     session_cfg: &GeminiSessionConfig,
     tool_policy: Option<&Arc<dyn ToolPolicy>>,
-    approval_timeout: Duration,
     session_state: &mut SessionState,
     session_guard: &mut SessionGuard,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
     silent_tool_handles: &mut Vec<JoinHandle<()>>,
     active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
-    pending_approvals: &mut HashMap<u64, PendingApproval>,
-    next_approval_id: &mut u64,
     tool_done_tx: &mpsc::Sender<ToolFinishedMsg>,
     event_tx: &mpsc::Sender<SessionEvent>,
 ) -> LoopStep {
@@ -1253,7 +1010,7 @@ async fn handle_gemini_events(
 
                     if let Some(policy) = tool_policy {
                         match policy.evaluate(&call.name, &call.args) {
-                            PolicyDecision::Allow { .. } => {}
+                            PolicyDecision::Allow => {}
                             PolicyDecision::Deny(denial) => {
                                 tracing::warn!(
                                     tool = %call.name,
@@ -1269,43 +1026,6 @@ async fn handle_gemini_events(
                                     response: denial.to_response_value(),
                                     scheduling,
                                 });
-                                continue;
-                            }
-                            PolicyDecision::RequireApproval(proposal) => {
-                                let request_id = *next_approval_id;
-                                *next_approval_id = next_approval_id.wrapping_add(1).max(1);
-                                let timeout_secs = approval_timeout.as_secs().max(1);
-                                session_state.add_pending_approval(
-                                    request_id,
-                                    call.name.clone(),
-                                    proposal.title.clone(),
-                                );
-                                pending_approvals.insert(
-                                    request_id,
-                                    PendingApproval {
-                                        session_gen: session_state.session_gen(),
-                                        call: call.clone(),
-                                        scheduling,
-                                        signature,
-                                        deadline: Instant::now() + approval_timeout,
-                                    },
-                                );
-                                if !emit_event(
-                                    event_tx,
-                                    SessionEvent::ApprovalRequired {
-                                        request_id,
-                                        tool: call.name,
-                                        title: proposal.title,
-                                        summary: proposal.summary,
-                                        detail: proposal.detail,
-                                        reason: proposal.reason,
-                                        timeout_secs,
-                                    },
-                                )
-                                .await
-                                {
-                                    return LoopStep::Break;
-                                }
                                 continue;
                             }
                         }
@@ -1347,37 +1067,6 @@ async fn handle_gemini_events(
                     active_tool_meta.remove(&run_id);
                     if let Some(handle) = tool_handles.remove(&run_id) {
                         handle.abort();
-                    }
-                }
-                let trimmed_ids: Vec<&str> = ids
-                    .iter()
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                let to_cancel: Vec<u64> = pending_approvals
-                    .iter()
-                    .filter(|(_, entry)| {
-                        entry
-                            .call
-                            .id
-                            .as_deref()
-                            .is_some_and(|cid| trimmed_ids.contains(&cid.trim()))
-                    })
-                    .map(|(&rid, _)| rid)
-                    .collect();
-                for request_id in to_cancel {
-                    pending_approvals.remove(&request_id);
-                    session_state.remove_pending_approval(request_id);
-                    if !emit_event(
-                        event_tx,
-                        SessionEvent::ApprovalResolved {
-                            request_id,
-                            approved: false,
-                        },
-                    )
-                    .await
-                    {
-                        return LoopStep::Break;
                     }
                 }
             }
@@ -3195,27 +2884,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn policy_deny_approve_reject_and_timeout_flows() {
+    async fn policy_deny_and_allow_flows() {
         use std::sync::atomic::AtomicUsize;
-        use crate::policy::{ApprovalProposal, PolicyDenial, RiskTier};
+        use crate::policy::PolicyDenial;
 
         struct TestPolicy;
         impl ToolPolicy for TestPolicy {
-            fn evaluate(&self, tool_name: &str, args: &Value) -> PolicyDecision {
+            fn evaluate(&self, _tool_name: &str, args: &Value) -> PolicyDecision {
                 match args.get("mode").and_then(Value::as_str) {
                     Some("deny") => PolicyDecision::Deny(PolicyDenial::new("blocked", "no")),
-                    Some("approve") | Some("reject") | Some("timeout") => {
-                        PolicyDecision::RequireApproval(ApprovalProposal {
-                            risk_tier: RiskTier::Sensitive,
-                            title: format!("Approve {tool_name}"),
-                            summary: "Needs confirmation".to_string(),
-                            detail: tool_name.to_string(),
-                            reason: "test".to_string(),
-                        })
-                    }
-                    _ => PolicyDecision::Allow {
-                        tier: RiskTier::ReadOnly,
-                    },
+                    _ => PolicyDecision::Allow,
                 }
             }
         }
@@ -3253,12 +2931,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            for (id, mode) in [
-                ("c1", "deny"),
-                ("c2", "approve"),
-                ("c3", "reject"),
-                ("c4", "timeout"),
-            ] {
+            for (id, mode) in [("c1", "deny"), ("c2", "allow")] {
                 ws.send(Message::Text(
                     json!({
                         "toolCall": {
@@ -3292,69 +2965,20 @@ mod tests {
             StartSessionOptions {
                 greet_on_connect: false,
                 tool_policy: Some(Arc::new(TestPolicy)),
-                approval_timeout: Duration::from_secs(5),
                 ..Default::default()
             },
         );
 
         assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
 
-        // c2 -> approve
-        let req2 = loop {
-            if let SessionEvent::ApprovalRequired { request_id, .. } = recv_event(&mut rx).await {
-                break request_id;
-            }
-        };
-        handle.send_approval_decision(req2, true).await.unwrap();
-        let resolved2 = loop {
-            if let SessionEvent::ApprovalResolved {
-                request_id,
-                approved,
-            } = recv_event(&mut rx).await
+        // Wait until c2 completes and returns to idle
+        loop {
+            if let SessionEvent::Activity(act) = recv_event(&mut rx).await
+                && act == ServerActivity::idle()
             {
-                break (request_id, approved);
+                break;
             }
-        };
-        assert_eq!(resolved2, (req2, true));
-
-        // c3 -> reject
-        let req3 = loop {
-            if let SessionEvent::ApprovalRequired { request_id, .. } = recv_event(&mut rx).await {
-                break request_id;
-            }
-        };
-        handle.send_approval_decision(req3, false).await.unwrap();
-        let resolved3 = loop {
-            if let SessionEvent::ApprovalResolved {
-                request_id,
-                approved,
-            } = recv_event(&mut rx).await
-            {
-                break (request_id, approved);
-            }
-        };
-        assert_eq!(resolved3, (req3, false));
-
-        // c4 -> timeout (clamped min is 5s)
-        let req4 = loop {
-            if let SessionEvent::ApprovalRequired { request_id, .. } = recv_event(&mut rx).await {
-                break request_id;
-            }
-        };
-        let resolved4 = tokio::time::timeout(Duration::from_secs(7), async {
-            loop {
-                if let Some(SessionEvent::ApprovalResolved {
-                    request_id,
-                    approved,
-                }) = rx.recv().await
-                {
-                    break (request_id, approved);
-                }
-            }
-        })
-        .await
-        .expect("timed out waiting for approval auto-deny");
-        assert_eq!(resolved4, (req4, false));
+        }
 
         // Give server a moment to record final response before stop
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -3364,22 +2988,18 @@ mod tests {
 
         assert_eq!(exec_count.load(Ordering::SeqCst), 1);
         let recorded = responses.lock().await;
-        assert_eq!(recorded.len(), 4);
+        assert_eq!(recorded.len(), 2);
         assert_eq!(
             recorded[0]["toolResponse"]["functionResponses"][0]["response"]["policy"]["action"],
             "deny"
         );
         assert_eq!(
+            recorded[0]["toolResponse"]["functionResponses"][0]["response"]["policy"]["code"],
+            "blocked"
+        );
+        assert_eq!(
             recorded[1]["toolResponse"]["functionResponses"][0]["response"]["ok"],
             true
-        );
-        assert_eq!(
-            recorded[2]["toolResponse"]["functionResponses"][0]["response"]["policy"]["action"],
-            "denied_by_user"
-        );
-        assert_eq!(
-            recorded[3]["toolResponse"]["functionResponses"][0]["response"]["policy"]["reason"],
-            "timeout"
         );
     }
 

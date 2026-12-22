@@ -41,24 +41,12 @@ pub struct NoticeBanner {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PendingApprovalView {
-    pub request_id: u64,
-    pub tool: String,
-    pub title: String,
-    pub summary: String,
-    pub detail: String,
-    pub reason: String,
-    pub timeout_secs: u64,
-}
-
 #[derive(Debug, Clone)]
 pub enum ControllerCommand {
     Start { run_id: u64, mic_muted: bool },
     Stop { run_id: u64 },
     SetMicMuted(bool),
     SendText { run_id: u64, text: String },
-    ApprovalDecision { run_id: u64, request_id: u64, approved: bool },
     CancelActiveTools { run_id: u64 },
 }
 
@@ -70,14 +58,6 @@ pub enum UiRuntimeEvent {
     Activity {
         run_id: u64,
         activity: ServerActivity,
-    },
-    ApprovalRequired {
-        run_id: u64,
-        approval: PendingApprovalView,
-    },
-    ApprovalResolved {
-        run_id: u64,
-        request_id: u64,
     },
     Interrupted {
         run_id: u64,
@@ -242,7 +222,6 @@ pub async fn run_controller_loop(
                 }
                 Some(ControllerCommand::SetMicMuted(_))
                 | Some(ControllerCommand::SendText { .. })
-                | Some(ControllerCommand::ApprovalDecision { .. })
                 | Some(ControllerCommand::CancelActiveTools { .. }) => {}
             }
             continue;
@@ -310,16 +289,6 @@ pub async fn run_controller_loop(
                 }
                 Some(ControllerCommand::Start { run_id, mic_muted }) => {
                     RuntimeStep::Restart(run_id, mic_muted)
-                }
-                Some(ControllerCommand::ApprovalDecision {
-                    run_id,
-                    request_id,
-                    approved,
-                }) => {
-                    if run_id == rt.run_id {
-                        let _ = rt.session.send_approval_decision(request_id, approved).await;
-                    }
-                    RuntimeStep::Continue
                 }
                 Some(ControllerCommand::CancelActiveTools { run_id }) => {
                     if run_id == rt.run_id {
@@ -509,38 +478,6 @@ pub async fn run_controller_loop(
                         },
                     )
                 }
-                Some(SessionEvent::ApprovalRequired {
-                    request_id,
-                    tool,
-                    title,
-                    summary,
-                    detail,
-                    reason,
-                    timeout_secs,
-                }) => emit_ui_event(
-                    &event_tx,
-                    wake.as_ref(),
-                    UiRuntimeEvent::ApprovalRequired {
-                        run_id: rt.run_id,
-                        approval: PendingApprovalView {
-                            request_id,
-                            tool,
-                            title,
-                            summary,
-                            detail,
-                            reason,
-                            timeout_secs,
-                        },
-                    },
-                ),
-                Some(SessionEvent::ApprovalResolved { request_id, .. }) => emit_ui_event(
-                    &event_tx,
-                    wake.as_ref(),
-                    UiRuntimeEvent::ApprovalResolved {
-                        run_id: rt.run_id,
-                        request_id,
-                    },
-                ),
                 Some(SessionEvent::ToolError { message, .. }) => {
                     emit_ui_event(
                         &event_tx,
@@ -1056,7 +993,6 @@ async fn start_runtime(
             greet_on_connect: app_cfg.gemini_greet_on_connect,
             guard_config: app_cfg.session_guard,
             tool_policy: Some(tool_policy),
-            approval_timeout: Duration::from_secs(app_cfg.approval_timeout_secs),
         },
     );
     tracing::debug!(run_id, "start_runtime: session spawned");

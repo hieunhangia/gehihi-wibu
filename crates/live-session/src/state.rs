@@ -19,7 +19,6 @@ impl ToolRunId {
 pub enum ServerActivityState {
     Idle,
     Reconnecting,
-    AwaitingApproval,
     ToolRunning,
     Thinking,
 }
@@ -64,20 +63,6 @@ impl ServerActivity {
         }
     }
 
-    pub fn awaiting_approval(tool: impl Into<String>, label: impl Into<String>) -> Self {
-        let label_raw = label.into();
-        let label = if label_raw.trim().is_empty() {
-            None
-        } else {
-            Some(label_raw)
-        };
-        Self {
-            state: ServerActivityState::AwaitingApproval,
-            tool: Some(tool.into()),
-            label,
-        }
-    }
-
     pub fn thinking() -> Self {
         Self {
             state: ServerActivityState::Thinking,
@@ -107,13 +92,6 @@ struct ActiveTool {
     label: String,
 }
 
-#[derive(Debug, Clone)]
-struct PendingApprovalState {
-    request_id: u64,
-    tool_name: String,
-    label: String,
-}
-
 pub struct SessionState {
     session_gen: u64,
     next_tool_run_id: u64,
@@ -127,7 +105,6 @@ pub struct SessionState {
     pending_tool_followup: bool,
     screen_active: bool,
     active_tools: Vec<ActiveTool>,
-    pending_approvals: Vec<PendingApprovalState>,
     last_emitted_activity: ServerActivity,
 }
 
@@ -170,7 +147,6 @@ impl SessionState {
             pending_tool_followup: false,
             screen_active,
             active_tools: Vec::new(),
-            pending_approvals: Vec::new(),
             last_emitted_activity: ServerActivity::idle(),
         }
     }
@@ -197,30 +173,11 @@ impl SessionState {
     }
 
     pub fn active_tool_count(&self) -> usize {
-        self.active_tools.len() + self.pending_approvals.len()
-    }
-
-    pub fn add_pending_approval(
-        &mut self,
-        request_id: u64,
-        tool_name: impl Into<String>,
-        label: impl Into<String>,
-    ) {
-        self.pending_approvals.push(PendingApprovalState {
-            request_id,
-            tool_name: tool_name.into(),
-            label: label.into(),
-        });
-    }
-
-    pub fn remove_pending_approval(&mut self, request_id: u64) {
-        self.pending_approvals
-            .retain(|p| p.request_id != request_id);
+        self.active_tools.len()
     }
 
     pub fn clear_all_tools(&mut self) {
         self.active_tools.clear();
-        self.pending_approvals.clear();
     }
 
     pub fn has_pending_tool_followup(&self) -> bool {
@@ -290,7 +247,6 @@ impl SessionState {
             && !self.turn_in_progress
             && !self.interaction_in_progress
             && self.active_tools.is_empty()
-            && self.pending_approvals.is_empty()
             && !self.pending_tool_followup
             && self.resumption_resumable
             && self.resumption_handle.is_some()
@@ -373,7 +329,6 @@ impl SessionState {
         let handle = self.resumption_handle.take()?;
         self.session_gen = self.session_gen.wrapping_add(1);
         self.active_tools.clear();
-        self.pending_approvals.clear();
         self.turn_in_progress = false;
         self.interaction_in_progress = false;
         self.resumption_resumable = false;
@@ -388,13 +343,10 @@ impl SessionState {
     }
 
     /// Compute the current activity according to priority:
-    /// `Reconnecting > AwaitingApproval > ToolRunning (LIFO) > Thinking > Idle`.
+    /// `Reconnecting > ToolRunning (LIFO) > Thinking > Idle`.
     pub fn current_activity(&self) -> ServerActivity {
         if self.reconnecting {
             return ServerActivity::reconnecting();
-        }
-        if let Some(last_approval) = self.pending_approvals.last() {
-            return ServerActivity::awaiting_approval(&last_approval.tool_name, &last_approval.label);
         }
         if let Some(last_tool) = self.active_tools.last() {
             return ServerActivity::tool_running(&last_tool.tool_name, &last_tool.label);

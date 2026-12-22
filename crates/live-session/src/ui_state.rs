@@ -19,7 +19,6 @@ pub enum UiStatusKind {
     Listening,
     Muted,
     Speaking,
-    AwaitingApproval,
     ToolRunning,
     Thinking,
 }
@@ -171,14 +170,6 @@ impl DesktopUiState {
                     };
                 }
 
-                if self.server_activity.state == ServerActivityState::AwaitingApproval {
-                    return UiStatusView {
-                        kind: UiStatusKind::AwaitingApproval,
-                        tone: UiStatusTone::Connecting,
-                        status_text: "Chờ bạn xác nhận...",
-                    };
-                }
-
                 if self.server_activity.state == ServerActivityState::ToolRunning {
                     let status_text = self
                         .server_activity
@@ -236,7 +227,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn derive_status_covers_all_10_priority_states() {
+    fn derive_status_covers_all_9_priority_states() {
         let mut ui = DesktopUiState::default();
 
         // 3. Idle

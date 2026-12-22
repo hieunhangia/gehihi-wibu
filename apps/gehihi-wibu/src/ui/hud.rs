@@ -87,18 +87,7 @@ pub enum HudAction {
     CycleCorner,
     CycleWindowScale,
     CloseWindow,
-    ApproveTool(u64),
-    DenyTool(u64),
     CancelActiveTools,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HudApprovalView<'a> {
-    pub request_id: u64,
-    pub title: &'a str,
-    pub summary: &'a str,
-    pub detail: &'a str,
-    pub remaining_secs: u64,
 }
 
 pub struct HudViewState<'a> {
@@ -108,7 +97,6 @@ pub struct HudViewState<'a> {
     pub connection: ConnectionPhase,
     pub mic_muted: bool,
     pub notice: Option<&'a NoticeBanner>,
-    pub pending_approval: Option<HudApprovalView<'a>>,
     pub window_scale: theme::WindowScalePreset,
     pub show_corner_button: bool,
     pub text_input_open: bool,
@@ -134,7 +122,6 @@ pub fn compact_status_label(kind: UiStatusKind) -> &'static str {
         UiStatusKind::Listening => "Đang nghe",
         UiStatusKind::Muted => "Tắt mic",
         UiStatusKind::Speaking => "Đang nói",
-        UiStatusKind::AwaitingApproval => "Chờ duyệt",
         UiStatusKind::ToolRunning => "Đang xử lý",
         UiStatusKind::Thinking => "Suy nghĩ...",
     }
@@ -607,10 +594,8 @@ pub fn draw_hud(
                 ui.set_max_width(inner_max_w);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if matches!(
-                        state.status_kind,
-                        UiStatusKind::ToolRunning | UiStatusKind::AwaitingApproval
-                    ) && pill_button(
+                    if state.status_kind == UiStatusKind::ToolRunning
+                        && pill_button(
                         ui,
                         Vec2::new(if compact { 16.0 } else { 18.0 }, 16.0),
                         true,
@@ -727,97 +712,6 @@ pub fn draw_hud(
                     });
             });
         interactive_rects.push(notice_resp.response.rect);
-    }
-
-    // 3b. Optional approval gate card for sensitive actions
-    if let Some(approval) = state.pending_approval {
-        let top_y = if compact { margin + 27.0 } else { margin + 34.0 };
-        let card_w = (screen_rect.width() - margin * 2.0).clamp(112.0, 290.0);
-        let pad_h: i8 = if compact { 5 } else { 8 };
-        let pad_v: i8 = if compact { 4 } else { 7 };
-
-        let approval_resp = egui::Area::new(Id::new("hud_approval_card"))
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, top_y))
-            .order(Order::Foreground)
-            .show(ctx, |ui| {
-                ui.set_max_width(card_w);
-                Frame::NONE
-                    .fill(Color32::from_rgba_unmultiplied(30, 25, 22, 238))
-                    .stroke(Stroke::new(1.2_f32, Color32::from_rgb(0xF5, 0x9E, 0x0B)))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::symmetric(pad_h, pad_v))
-                    .show(ui, |ui| {
-                        ui.set_max_width((card_w - (pad_h as f32) * 2.0).max(80.0));
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(approval.title)
-                                        .size(if compact { 9.5 } else { 11.5 })
-                                        .strong()
-                                        .color(Color32::from_rgb(0xFD, 0xE6, 0x8A)),
-                                )
-                                .truncate(),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!("{}s", approval.remaining_secs))
-                                        .size(if compact { 9.0 } else { 10.5 })
-                                        .color(Color32::from_rgb(0xFB, 0xBF, 0x24)),
-                                );
-                            });
-                        });
-                        if !compact {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(approval.summary)
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(0xE5, 0xE7, 0xEB)),
-                                )
-                                .wrap(),
-                            );
-                        }
-                        if !approval.detail.trim().is_empty() {
-                            egui::ScrollArea::vertical()
-                                .id_salt("hud_approval_detail_scroll")
-                                .max_height(if compact { 26.0 } else { 52.0 })
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(approval.detail)
-                                                .size(if compact { 8.5 } else { 10.0 })
-                                                .color(Color32::from_rgb(0xF3, 0xF4, 0xF6)),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
-                        }
-                        ui.add_space(if compact { 3.0 } else { 5.0 });
-                        ui.horizontal(|ui| {
-                            let allow_btn = egui::Button::new(
-                                RichText::new(if compact { "OK" } else { "Cho phép" })
-                                    .size(if compact { 9.5 } else { 11.0 })
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(0x05, 0x96, 0x69))
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add(allow_btn).clicked() {
-                                actions.push(HudAction::ApproveTool(approval.request_id));
-                            }
-
-                            let deny_btn = egui::Button::new(
-                                RichText::new(if compact { "Hủy" } else { "Từ chối" })
-                                    .size(if compact { 9.5 } else { 11.0 })
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(0xB9, 0x1C, 0x1C))
-                            .corner_radius(CornerRadius::same(6));
-                            if ui.add(deny_btn).clicked() {
-                                actions.push(HudAction::DenyTool(approval.request_id));
-                            }
-                        });
-                    });
-            });
-        interactive_rects.push(approval_resp.response.rect);
     }
 
     // 4. Bottom-center control pill (Start/Stop + Mic)
@@ -1224,7 +1118,6 @@ mod tests {
                 connection,
                 mic_muted,
                 notice: notice_opt,
-                pending_approval: None,
                 window_scale: scale,
                 show_corner_button: show_corner,
                 text_input_open: false,
@@ -1318,7 +1211,6 @@ mod tests {
                 connection: ConnectionPhase::Idle,
                 mic_muted: false,
                 notice: None,
-                pending_approval: None,
                 window_scale: scale,
                 show_corner_button: false,
                 text_input_open: true,
@@ -1356,7 +1248,6 @@ mod tests {
             connection: ConnectionPhase::Active,
             mic_muted: false,
             notice: None,
-            pending_approval: None,
             window_scale: theme::WindowScalePreset::OneX,
             show_corner_button: false,
             text_input_open: true,
@@ -1523,7 +1414,6 @@ mod tests {
                 connection: ConnectionPhase::Active,
                 mic_muted: false,
                 notice: None,
-                pending_approval: None,
                 window_scale: theme::WindowScalePreset::OneX,
                 show_corner_button,
                 text_input_open: false,
@@ -1553,23 +1443,16 @@ mod tests {
     }
 
     #[test]
-    fn draw_hud_approval_card_and_kill_switch_register_interactive_rects() {
+    fn draw_hud_kill_switch_on_tool_running_registers_interactive_rects() {
         let ctx = egui::Context::default();
         configure_hud_fonts(&ctx);
         let state = HudViewState {
-            status_kind: UiStatusKind::AwaitingApproval,
-            status_tone: UiStatusTone::Connecting,
-            tool_status_label: None,
+            status_kind: UiStatusKind::ToolRunning,
+            status_tone: UiStatusTone::Busy,
+            tool_status_label: Some("Đang chạy lệnh..."),
             connection: ConnectionPhase::Active,
             mic_muted: false,
             notice: None,
-            pending_approval: Some(HudApprovalView {
-                request_id: 42,
-                title: "Xác nhận chạy lệnh shell",
-                summary: "Lệnh có thể thay đổi hệ thống.",
-                detail: "mkdir demo",
-                remaining_secs: 18,
-            }),
             window_scale: theme::WindowScalePreset::OneX,
             show_corner_button: false,
             text_input_open: false,
@@ -1585,6 +1468,6 @@ mod tests {
         let _ = ctx.run(raw_input, |ctx| {
             out = draw_hud(ctx, &state, &mut draft);
         });
-        assert!(out.interactive_rects.len() >= 4);
+        assert!(out.interactive_rects.len() >= 3);
     }
 }

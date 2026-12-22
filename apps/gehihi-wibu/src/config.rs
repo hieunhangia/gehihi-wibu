@@ -8,8 +8,7 @@ use agent_tools::ToolEnableConfig;
 use gemini_live::client::GeminiSessionConfig;
 use gemini_live::protocol::ThinkingLevel;
 use live_session::{
-    DEFAULT_APPROVAL_TIMEOUT_SECS, DEFAULT_MAX_TOOL_CALLS_PER_TURN, MAX_APPROVAL_TIMEOUT_SECS,
-    MAX_MAX_TOOL_CALLS_PER_TURN, MIN_APPROVAL_TIMEOUT_SECS, MIN_MAX_TOOL_CALLS_PER_TURN,
+    DEFAULT_MAX_TOOL_CALLS_PER_TURN, MAX_MAX_TOOL_CALLS_PER_TURN, MIN_MAX_TOOL_CALLS_PER_TURN,
     SessionGuardConfig,
 };
 use vlm_client::{DEFAULT_VLM_TIMEOUT, GroundingProfile, VlmClient, VlmClientConfig};
@@ -33,7 +32,6 @@ pub struct AppConfig {
     pub vlm: Option<VlmClientConfig>,
     pub enabled_tools: ToolEnableConfig,
     pub session_guard: SessionGuardConfig,
-    pub approval_timeout_secs: u64,
     pub file_allowed_roots: Vec<PathBuf>,
 }
 
@@ -57,7 +55,6 @@ impl fmt::Debug for AppConfig {
             .field("vlm", &self.vlm)
             .field("enabled_tools", &self.enabled_tools)
             .field("session_guard", &self.session_guard)
-            .field("approval_timeout_secs", &self.approval_timeout_secs)
             .field("file_allowed_roots", &self.file_allowed_roots)
             .finish()
     }
@@ -265,23 +262,6 @@ impl AppConfig {
             ..SessionGuardConfig::default()
         };
 
-        let approval_timeout_secs = match get_trimmed("AGENT_APPROVAL_TIMEOUT_SECS") {
-            Some(raw) => {
-                let value: u64 = raw.parse().with_context(|| {
-                    format!(
-                        "invalid AGENT_APPROVAL_TIMEOUT_SECS value '{raw}': expected integer in {MIN_APPROVAL_TIMEOUT_SECS}..={MAX_APPROVAL_TIMEOUT_SECS}"
-                    )
-                })?;
-                if !(MIN_APPROVAL_TIMEOUT_SECS..=MAX_APPROVAL_TIMEOUT_SECS).contains(&value) {
-                    anyhow::bail!(
-                        "invalid AGENT_APPROVAL_TIMEOUT_SECS value '{value}': expected integer in {MIN_APPROVAL_TIMEOUT_SECS}..={MAX_APPROVAL_TIMEOUT_SECS}"
-                    );
-                }
-                value
-            }
-            None => DEFAULT_APPROVAL_TIMEOUT_SECS,
-        };
-
         let file_allowed_roots = match get_trimmed("AGENT_FILE_ALLOWED_ROOTS") {
             Some(raw) => std::env::split_paths(&raw)
                 .filter(|p| !p.as_os_str().is_empty())
@@ -304,7 +284,6 @@ impl AppConfig {
             vlm,
             enabled_tools,
             session_guard,
-            approval_timeout_secs,
             file_allowed_roots,
         })
     }
@@ -863,14 +842,13 @@ mod tests {
     }
 
     #[test]
-    fn approval_timeout_and_file_allowed_roots_parse_cleanly() {
+    fn file_allowed_roots_parse_cleanly() {
         let defaults = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
         ]))
         .unwrap();
-        assert_eq!(defaults.approval_timeout_secs, DEFAULT_APPROVAL_TIMEOUT_SECS);
         assert!(defaults.file_allowed_roots.is_empty());
         assert!(defaults.enabled_tools.run_shell);
         assert!(defaults.enabled_tools.file_ops);
@@ -880,22 +858,9 @@ mod tests {
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("AGENT_APPROVAL_TIMEOUT_SECS", "45"),
             ("AGENT_FILE_ALLOWED_ROOTS", "/tmp"),
         ]))
         .unwrap();
-        assert_eq!(custom.approval_timeout_secs, 45);
         assert_eq!(custom.file_allowed_roots, vec![PathBuf::from("/tmp")]);
-
-        for bad in ["4", "121", "abc"] {
-            let err = AppConfig::from_lookup(map_lookup(&[
-                ("GEMINI_API_KEY", "k"),
-                ("GEMINI_MODEL", "m"),
-                ("GEMINI_VOICE", "v"),
-                ("AGENT_APPROVAL_TIMEOUT_SECS", bad),
-            ]))
-            .unwrap_err();
-            assert!(err.to_string().contains("AGENT_APPROVAL_TIMEOUT_SECS"));
-        }
     }
 }
