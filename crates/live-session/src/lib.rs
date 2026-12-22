@@ -18,5 +18,5 @@ pub use tool::{
 };
 pub use ui_state::{
     ConnectionPhase, DesktopUiState, SubtitleSource, SubtitleState, UiStatusKind, UiStatusTone,
-    UiStatusView, append_transcript_chunk,
+    UiStatusView, push_transcript_chunk,
 };

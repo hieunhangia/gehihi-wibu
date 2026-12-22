@@ -19,7 +19,6 @@ use crate::ui::hud::{
 use crate::ui::renderer::NativeRenderer;
 use crate::ui::theme;
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 pub const HIDE_FROM_CAPTURE_ENV: &str = "GEHIHI_HIDE_FROM_CAPTURE";
 
 /// Parse `GEHIHI_HIDE_FROM_CAPTURE` using a custom lookup function.
@@ -542,7 +541,7 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                 let focus_requested = self.state.take_focus_text_input_request();
                 let ime_preedit_active = self.ime_preedit_active;
                 let mut hud_output = HudOutput::default();
-                let full_output = egui_ctx.run(raw_input, |ctx| {
+                let mut full_output = egui_ctx.run(raw_input, |ctx| {
                     let (hud_state, draft) = self.state.hud_view_state_and_draft_mut(
                         false,
                         focus_requested,
@@ -564,7 +563,10 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                     }
                 }
 
-                egui_state.handle_platform_output(&window, full_output.platform_output.clone());
+                egui_state.handle_platform_output(
+                    &window,
+                    std::mem::take(&mut full_output.platform_output),
+                );
 
                 for action in hud_output.actions {
                     match action {
@@ -671,6 +673,7 @@ pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
         state.set_controller_sender(tx);
     }
 
+    let initial_frame_interval = state.target_frame_interval();
     let mut runner = WinitDesktopRunner {
         state,
         bridge,
@@ -678,7 +681,7 @@ pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
         egui_ctx: None,
         egui_state: None,
         renderer: None,
-        next_frame_at: Instant::now() + FRAME_INTERVAL,
+        next_frame_at: Instant::now() + initial_frame_interval,
         minimized: false,
         click_through: click_through_from_env(),
         pointer_probe: GlobalPointerProbe::new(),

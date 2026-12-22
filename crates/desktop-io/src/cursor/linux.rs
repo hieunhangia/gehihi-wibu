@@ -125,14 +125,6 @@ pub fn parse_hyprland_monitors_json(json_str: &str) -> Vec<HyprlandMonitor> {
     monitors
 }
 
-/// Parses Hyprland `j/monitors` JSON and returns the virtual desktop bounding box
-/// `(min_x, min_y, total_width, total_height)` in logical coordinates.
-#[allow(dead_code)]
-pub fn parse_hyprland_monitors_bounds_json(json_str: &str) -> Option<(f32, f32, f32, f32)> {
-    let monitors = parse_hyprland_monitors_json(json_str);
-    virtual_monitors_bounds(&monitors)
-}
-
 fn virtual_monitors_bounds(monitors: &[HyprlandMonitor]) -> Option<(f32, f32, f32, f32)> {
     if monitors.is_empty() {
         return None;
@@ -488,33 +480,6 @@ mod tests {
         assert_eq!(parse_hyprland_cursorpos_json("not json"), None);
         assert_eq!(parse_hyprland_cursorpos_json(r#"{"x": "10", "y": 20}"#), None);
         assert_eq!(parse_hyprland_cursorpos_json(r#"{"x": 10}"#), None);
-    }
-
-    #[test]
-    fn parse_hyprland_monitors_bounds_json_computes_virtual_bounds() {
-        let single = r#"[{
-            "id": 0,
-            "x": 0,
-            "y": 0,
-            "width": 2560,
-            "height": 1440,
-            "scale": 1.25
-        }]"#;
-        let bounds = parse_hyprland_monitors_bounds_json(single).unwrap();
-        assert!((bounds.0 - 0.0).abs() < 1e-4);
-        assert!((bounds.1 - 0.0).abs() < 1e-4);
-        assert!((bounds.2 - 2048.0).abs() < 1e-3);
-        assert!((bounds.3 - 1152.0).abs() < 1e-3);
-
-        let multi = r#"[
-            {"id": 0, "x": -1920, "y": 0, "width": 1920, "height": 1080, "scale": 1.0},
-            {"id": 1, "x": 0, "y": 0, "width": 3840, "height": 2160, "scale": 2.0}
-        ]"#;
-        let multi_bounds = parse_hyprland_monitors_bounds_json(multi).unwrap();
-        assert_eq!(multi_bounds, (-1920.0, 0.0, 3840.0, 1080.0));
-
-        assert_eq!(parse_hyprland_monitors_bounds_json("[]"), None);
-        assert_eq!(parse_hyprland_monitors_bounds_json("invalid"), None);
     }
 
     #[test]

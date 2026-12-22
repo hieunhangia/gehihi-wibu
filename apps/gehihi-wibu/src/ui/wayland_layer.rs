@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::ptr::NonNull;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use anyhow::Context as _;
 use raw_window_handle::{
@@ -59,7 +59,6 @@ use crate::ui::theme;
 
 const LAYER_NAMESPACE: &str = "gehihi-wibu";
 const LAYER_MARGIN: i32 = 10;
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_CLIPBOARD_PASTE_BYTES: usize = 1024 * 1024;
 
 struct TextInputManagerData;
@@ -348,7 +347,6 @@ struct WaylandLayerRunner {
     scale_factor: i32,
     started_at: Instant,
     pending_egui_events: Vec<egui::Event>,
-    pointer_pos: Option<egui::Pos2>,
     keyboard_focused: bool,
     modifiers: egui::Modifiers,
     last_input_serial: u32,
@@ -1261,7 +1259,6 @@ impl PointerHandler for WaylandLayerRunner {
             let pos = egui::Pos2::new(event.position.0 as f32, event.position.1 as f32);
             match event.kind {
                 PointerEventKind::Enter { .. } => {
-                    self.pointer_pos = Some(pos);
                     self.pending_egui_events.push(egui::Event::PointerMoved(pos));
                     if !self.egui_ctx.is_pointer_over_area() {
                         self.state.on_local_cursor_moved(pos.x, pos.y);
@@ -1270,7 +1267,6 @@ impl PointerHandler for WaylandLayerRunner {
                     self.needs_redraw = true;
                 }
                 PointerEventKind::Motion { .. } => {
-                    self.pointer_pos = Some(pos);
                     self.pending_egui_events.push(egui::Event::PointerMoved(pos));
                     if !self.egui_ctx.is_pointer_over_area() {
                         self.state.on_local_cursor_moved(pos.x, pos.y);
@@ -1278,13 +1274,11 @@ impl PointerHandler for WaylandLayerRunner {
                     self.needs_redraw = true;
                 }
                 PointerEventKind::Leave { .. } => {
-                    self.pointer_pos = None;
                     self.pending_egui_events.push(egui::Event::PointerGone);
                     self.urgent_redraw = true;
                     self.needs_redraw = true;
                 }
                 PointerEventKind::Press { button, serial, .. } => {
-                    self.pointer_pos = Some(pos);
                     self.last_input_serial = serial;
                     if let Some(egui_button) = map_pointer_button(button) {
                         self.pending_egui_events.push(egui::Event::PointerButton {
@@ -1298,7 +1292,6 @@ impl PointerHandler for WaylandLayerRunner {
                     }
                 }
                 PointerEventKind::Release { button, serial, .. } => {
-                    self.pointer_pos = Some(pos);
                     self.last_input_serial = serial;
                     if let Some(egui_button) = map_pointer_button(button) {
                         self.pending_egui_events.push(egui::Event::PointerButton {
@@ -1436,12 +1429,15 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
         .map_err(|err| anyhow::anyhow!("failed to insert wake channel into calloop: {err}"))?;
 
     loop_handle
-        .insert_source(Timer::from_duration(FRAME_INTERVAL), |_, _, runner| {
-            if runner.renderer.is_some() && !runner.frame_callback_pending {
-                runner.needs_redraw = true;
-            }
-            TimeoutAction::ToDuration(FRAME_INTERVAL)
-        })
+        .insert_source(
+            Timer::from_duration(state.target_frame_interval()),
+            |_, _, runner| {
+                if runner.renderer.is_some() && !runner.frame_callback_pending {
+                    runner.needs_redraw = true;
+                }
+                TimeoutAction::ToDuration(runner.state.target_frame_interval())
+            },
+        )
         .map_err(|err| anyhow::anyhow!("failed to insert frame timer into calloop: {err}"))?;
 
     let (paste_tx, paste_rx) = calloop_channel::channel::<String>();
@@ -1497,7 +1493,6 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
         scale_factor: 1,
         started_at: Instant::now(),
         pending_egui_events: Vec::new(),
-        pointer_pos: None,
         keyboard_focused: false,
         modifiers: egui::Modifiers::NONE,
         last_input_serial: 0,

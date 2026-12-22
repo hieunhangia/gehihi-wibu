@@ -39,8 +39,6 @@ pub struct UiStatusView {
     pub kind: UiStatusKind,
     pub tone: UiStatusTone,
     pub status_text: String,
-    pub primary_button_label: &'static str,
-    pub show_input_level: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -56,20 +54,21 @@ pub enum SubtitleSource {
     TextDelta,
 }
 
-/// Concatenate a streaming transcript delta onto `existing` without introducing double spaces.
-pub fn append_transcript_chunk(existing: &str, delta: &str) -> String {
+/// Append a streaming transcript delta onto `target` in place without introducing double spaces.
+pub fn push_transcript_chunk(target: &mut String, delta: &str) {
     if delta.is_empty() {
-        return existing.to_string();
+        return;
     }
-    if existing.is_empty() {
-        return delta.trim_start().to_string();
+    if target.is_empty() {
+        target.push_str(delta.trim_start());
+        return;
     }
-    let existing_ends_ws = existing.chars().last().is_some_and(char::is_whitespace);
+    let target_ends_ws = target.chars().last().is_some_and(char::is_whitespace);
     let delta_starts_ws = delta.chars().next().is_some_and(char::is_whitespace);
-    if existing_ends_ws && delta_starts_ws {
-        format!("{existing}{}", delta.trim_start())
+    if target_ends_ws && delta_starts_ws {
+        target.push_str(delta.trim_start());
     } else {
-        format!("{existing}{delta}")
+        target.push_str(delta);
     }
 }
 
@@ -93,7 +92,7 @@ impl SubtitleState {
             self.uses_output_transcript = true;
         }
 
-        self.text = append_transcript_chunk(&self.text, delta);
+        push_transcript_chunk(&mut self.text, delta);
     }
 
     /// Mark the assistant turn finished while keeping the last subtitle text visible.
@@ -201,22 +200,16 @@ impl DesktopUiState {
                 kind: UiStatusKind::Connecting,
                 tone: UiStatusTone::Connecting,
                 status_text: "Đang kết nối...".to_string(),
-                primary_button_label: "Hủy kết nối",
-                show_input_level: false,
             },
             ConnectionPhase::Stopping => UiStatusView {
                 kind: UiStatusKind::Stopping,
                 tone: UiStatusTone::Stopping,
                 status_text: "Đang dừng...".to_string(),
-                primary_button_label: "Đang dừng...",
-                show_input_level: false,
             },
             ConnectionPhase::Idle => UiStatusView {
                 kind: UiStatusKind::Idle,
                 tone: UiStatusTone::Idle,
                 status_text: "Sẵn sàng nói chuyện".to_string(),
-                primary_button_label: "Bắt đầu",
-                show_input_level: false,
             },
             ConnectionPhase::Active => {
                 if self.server_activity.state == ServerActivityState::Reconnecting {
@@ -224,8 +217,6 @@ impl DesktopUiState {
                         kind: UiStatusKind::Reconnecting,
                         tone: UiStatusTone::Connecting,
                         status_text: "Đang giữ kết nối...".to_string(),
-                        primary_button_label: "Dừng lại",
-                        show_input_level: false,
                     };
                 }
 
@@ -234,8 +225,6 @@ impl DesktopUiState {
                         kind: UiStatusKind::Listening,
                         tone: UiStatusTone::Listening,
                         status_text: listening_status_text(self.screen_active),
-                        primary_button_label: "Dừng lại",
-                        show_input_level: true,
                     };
                 }
 
@@ -244,8 +233,6 @@ impl DesktopUiState {
                         kind: UiStatusKind::Speaking,
                         tone: UiStatusTone::Speaking,
                         status_text: "Trợ lý đang trả lời...".to_string(),
-                        primary_button_label: "Dừng lại",
-                        show_input_level: false,
                     };
                 }
 
@@ -259,8 +246,6 @@ impl DesktopUiState {
                         kind: UiStatusKind::ToolRunning,
                         tone: UiStatusTone::Busy,
                         status_text,
-                        primary_button_label: "Dừng lại",
-                        show_input_level: false,
                     };
                 }
 
@@ -269,8 +254,6 @@ impl DesktopUiState {
                         kind: UiStatusKind::Thinking,
                         tone: UiStatusTone::Busy,
                         status_text: "Trợ lý đang suy nghĩ...".to_string(),
-                        primary_button_label: "Dừng lại",
-                        show_input_level: false,
                     };
                 }
 
@@ -284,8 +267,6 @@ impl DesktopUiState {
                         kind: UiStatusKind::Muted,
                         tone: UiStatusTone::Muted,
                         status_text: status_text.to_string(),
-                        primary_button_label: "Dừng lại",
-                        show_input_level: false,
                     };
                 }
 
@@ -293,8 +274,6 @@ impl DesktopUiState {
                     kind: UiStatusKind::Listening,
                     tone: UiStatusTone::Listening,
                     status_text: listening_status_text(self.screen_active),
-                    primary_button_label: "Dừng lại",
-                    show_input_level: true,
                 }
             }
         }
@@ -322,8 +301,6 @@ mod tests {
         assert_eq!(v.kind, UiStatusKind::Idle);
         assert_eq!(v.tone, UiStatusTone::Idle);
         assert_eq!(v.status_text, "Sẵn sàng nói chuyện");
-        assert_eq!(v.primary_button_label, "Bắt đầu");
-        assert!(!v.show_input_level);
 
         // 1. Connecting
         ui.on_connect_started();
@@ -331,8 +308,6 @@ mod tests {
         assert_eq!(v.kind, UiStatusKind::Connecting);
         assert_eq!(v.tone, UiStatusTone::Connecting);
         assert_eq!(v.status_text, "Đang kết nối...");
-        assert_eq!(v.primary_button_label, "Hủy kết nối");
-        assert!(!v.show_input_level);
 
         // 2. Stopping
         ui.on_stopping();
@@ -340,8 +315,6 @@ mod tests {
         assert_eq!(v.kind, UiStatusKind::Stopping);
         assert_eq!(v.tone, UiStatusTone::Stopping);
         assert_eq!(v.status_text, "Đang dừng...");
-        assert_eq!(v.primary_button_label, "Đang dừng...");
-        assert!(!v.show_input_level);
 
         // 10. Active default (Listening with screen_active = true / false)
         ui.on_ready();
@@ -349,14 +322,11 @@ mod tests {
         assert_eq!(v.kind, UiStatusKind::Listening);
         assert_eq!(v.tone, UiStatusTone::Listening);
         assert_eq!(v.status_text, "Đang nghe và xem màn hình...");
-        assert_eq!(v.primary_button_label, "Dừng lại");
-        assert!(v.show_input_level);
 
         ui.on_screen_active_changed(false);
         let v = ui.derive_status();
         assert_eq!(v.kind, UiStatusKind::Listening);
         assert_eq!(v.status_text, "Đang nghe bạn nói...");
-        assert!(v.show_input_level);
 
         // 9. Muted (screen_active false / true)
         ui.on_mic_muted_changed(true);
@@ -364,14 +334,11 @@ mod tests {
         assert_eq!(v.kind, UiStatusKind::Muted);
         assert_eq!(v.tone, UiStatusTone::Muted);
         assert_eq!(v.status_text, "Micro đang tắt");
-        assert_eq!(v.primary_button_label, "Dừng lại");
-        assert!(!v.show_input_level);
 
         ui.on_screen_active_changed(true);
         let v = ui.derive_status();
         assert_eq!(v.kind, UiStatusKind::Muted);
         assert_eq!(v.status_text, "Micro đang tắt · Vẫn đang xem màn hình");
-        assert!(!v.show_input_level);
 
         // mic_muted suppresses barge_in
         ui.on_barge_in_changed(true);
@@ -385,7 +352,6 @@ mod tests {
         assert_eq!(v.kind, UiStatusKind::Thinking);
         assert_eq!(v.tone, UiStatusTone::Busy);
         assert_eq!(v.status_text, "Trợ lý đang suy nghĩ...");
-        assert!(!v.show_input_level);
 
         // 7. ToolRunning (default fallback and custom label)
         ui.on_server_activity(ServerActivity::tool_running("web_search", ""));
@@ -393,7 +359,6 @@ mod tests {
         assert_eq!(v.kind, UiStatusKind::ToolRunning);
         assert_eq!(v.tone, UiStatusTone::Busy);
         assert_eq!(v.status_text, DEFAULT_TOOL_BUSY_STATUS_TEXT);
-        assert!(!v.show_input_level);
 
         ui.on_server_activity(ServerActivity::tool_running(
             "web_search",
@@ -409,7 +374,6 @@ mod tests {
         assert_eq!(v.kind, UiStatusKind::Speaking);
         assert_eq!(v.tone, UiStatusTone::Speaking);
         assert_eq!(v.status_text, "Trợ lý đang trả lời...");
-        assert!(!v.show_input_level);
 
         // 5. Barge-in overrides Speaking when not muted (both screen_active true & false)
         ui.on_barge_in_changed(true);
@@ -417,7 +381,6 @@ mod tests {
         assert_eq!(v.kind, UiStatusKind::Listening);
         assert_eq!(v.tone, UiStatusTone::Listening);
         assert_eq!(v.status_text, "Đang nghe và xem màn hình...");
-        assert!(v.show_input_level);
 
         ui.on_screen_active_changed(false);
         assert_eq!(ui.derive_status().status_text, "Đang nghe bạn nói...");
@@ -436,8 +399,6 @@ mod tests {
         assert_eq!(v.kind, UiStatusKind::Reconnecting);
         assert_eq!(v.tone, UiStatusTone::Connecting);
         assert_eq!(v.status_text, "Đang giữ kết nối...");
-        assert_eq!(v.primary_button_label, "Dừng lại");
-        assert!(!v.show_input_level);
 
         // Stopped resets transient flags
         ui.on_stopped();
@@ -448,16 +409,21 @@ mod tests {
     }
 
     #[test]
-    fn append_transcript_chunk_handles_whitespace_and_fragments() {
-        assert_eq!(append_transcript_chunk("", ""), "");
-        assert_eq!(append_transcript_chunk("Xin chào", ""), "Xin chào");
-        assert_eq!(append_transcript_chunk("", "   Xin chào"), "Xin chào");
-        assert_eq!(append_transcript_chunk("Xin ", "  chào"), "Xin chào");
-        assert_eq!(append_transcript_chunk("Xin", " chào"), "Xin chào");
-        assert_eq!(append_transcript_chunk("tuyệt ", "vời"), "tuyệt vời");
-        assert_eq!(append_transcript_chunk("thành", " công"), "thành công");
-        assert_eq!(append_transcript_chunk("trợ", " lý"), "trợ lý");
-        assert_eq!(append_transcript_chunk("hel", "lo"), "hello");
+    fn push_transcript_chunk_handles_whitespace_and_fragments() {
+        let push = |a: &str, b: &str| {
+            let mut s = a.to_string();
+            push_transcript_chunk(&mut s, b);
+            s
+        };
+        assert_eq!(push("", ""), "");
+        assert_eq!(push("Xin chào", ""), "Xin chào");
+        assert_eq!(push("", "   Xin chào"), "Xin chào");
+        assert_eq!(push("Xin ", "  chào"), "Xin chào");
+        assert_eq!(push("Xin", " chào"), "Xin chào");
+        assert_eq!(push("tuyệt ", "vời"), "tuyệt vời");
+        assert_eq!(push("thành", " công"), "thành công");
+        assert_eq!(push("trợ", " lý"), "trợ lý");
+        assert_eq!(push("hel", "lo"), "hello");
     }
 
     #[test]

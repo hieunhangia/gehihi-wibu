@@ -18,7 +18,7 @@ gemini-live.workspace = true
 live-session.workspace = true
 raw-window-handle.workspace = true
 tavily-client.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "rt"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 voice-audio.workspace = true
