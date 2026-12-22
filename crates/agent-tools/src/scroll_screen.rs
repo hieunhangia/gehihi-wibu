@@ -26,9 +26,9 @@ pub const SCROLL_SCREEN_ERROR_NOTICE_TEXT: &str =
 pub const DEFAULT_SCROLL_AMOUNT: u32 = 3;
 
 const SCROLL_SCREEN_SYSTEM_INSTRUCTION: &str = "\
-Dùng công cụ scroll_screen để cuộn trang hoặc khung nội dung lên, xuống, trái hoặc phải khi người dùng yêu cầu. \
-Nếu cần cuộn một vùng cụ thể (và công cụ có tham số target), hãy truyền target để di chuột tới vùng đó trước khi cuộn. \
-Sau khi cuộn, hãy kiểm tra verification.screen_changed để phát hiện khi đã tới cuối trang hoặc cuộn nhầm vùng.";
+Use scroll_screen to scroll up, down, left, or right when requested. \
+If scrolling a specific region (and target is available), provide target to hover over it first. \
+After scrolling, check verification.screen_changed to detect reaching the end or scrolling the wrong area.";
 
 pub struct ScrollScreenTool {
     grounder: Option<Arc<dyn ScreenGrounder>>,

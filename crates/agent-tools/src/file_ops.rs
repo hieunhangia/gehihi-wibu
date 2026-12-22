@@ -20,9 +20,9 @@ pub const DEFAULT_LIST_MAX_ENTRIES: usize = 100;
 pub const MAX_LIST_ENTRIES: usize = 200;
 
 const FILE_OPS_SYSTEM_INSTRUCTION: &str = "\
-Chỉ gọi file_ops khi người dùng trực tiếp yêu cầu đọc, ghi, nối thêm hoặc liệt kê tệp/thư mục; \
-không tự ý ghi đè tệp quan trọng khi người dùng chưa yêu cầu rõ. \
-Nếu thao tác thất bại, hãy thông báo ngắn gọn bằng tiếng Việt.";
+Call file_ops only when the user asks to read, write, append, or list files/directories. \
+Do not overwrite important files without explicit user request. \
+If an operation fails, report it briefly.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileAction {

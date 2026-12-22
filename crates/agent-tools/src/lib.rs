@@ -351,9 +351,9 @@ mod tests {
 
         let with_type_text = build_effective_system_instruction(&with_tools, now, true, true);
         assert!(with_type_text.contains(TYPE_TEXT_TOOL_NAME));
-        assert!(with_type_text.contains("Chỉ gọi công cụ type_text khi người dùng trực tiếp nhờ"));
-        assert!(with_type_text.contains("KHÔNG hỏi xác nhận lại"));
-        assert!(with_type_text.contains("KHÔNG đưa ký tự xuống dòng/Enter"));
+        assert!(with_type_text.contains("Call type_text only when the user explicitly asks"));
+        assert!(with_type_text.contains("without asking for confirmation again"));
+        assert!(with_type_text.contains("never include newlines/Enter"));
     }
 
     #[test]

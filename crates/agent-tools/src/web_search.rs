@@ -7,9 +7,9 @@ use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 pub const WEB_SEARCH_TOOL_NAME: &str = "web_search";
 
 const WEB_SEARCH_SYSTEM_INSTRUCTION: &str = "\
-Khi cần thông tin mới nhất theo thời gian thực hoặc khi chưa chắc chắn về sự kiện, giá cả, thời tiết, lịch trình hay tin tức, hãy gọi công cụ web_search (non-blocking). \
-Trong lúc chờ kết quả tra cứu, hãy nói ngắn gọn với người dùng là bạn đang kiểm tra giúp họ. \
-Khi có kết quả, hãy trả lời tự nhiên bằng tiếng Việt, súc tích và không đọc nguyên văn đường dẫn URL.";
+Call web_search (non-blocking) for up-to-date information or when uncertain about current events, prices, weather, schedules, or news. \
+While waiting for results, briefly let the user know you are checking. \
+Summarize results concisely and do not read raw URLs aloud.";
 
 pub struct WebSearchTool {
     client: TavilyClient,
@@ -30,14 +30,14 @@ impl Tool for WebSearchTool {
     fn declaration(&self) -> FunctionDeclaration {
         FunctionDeclaration {
             name: WEB_SEARCH_TOOL_NAME.to_string(),
-            description: "Tra cứu thông tin mới nhất trên internet bằng tiếng Việt hoặc tiếng Anh."
+            description: "Search the web for up-to-date information."
                 .to_string(),
             parameters: json!({
                 "type": "OBJECT",
                 "properties": {
                     "query": {
                         "type": "STRING",
-                        "description": "Từ khóa hoặc câu hỏi cần tra cứu trên web."
+                        "description": "Search query or question."
                     }
                 },
                 "required": ["query"]

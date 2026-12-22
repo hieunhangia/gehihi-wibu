@@ -20,10 +20,10 @@ pub const MAX_HOTKEY_REPEAT: u32 = 10;
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(30);
 
 const PRESS_HOTKEY_SYSTEM_INSTRUCTION: &str = "\
-Chỉ gọi công cụ press_hotkey để nhấn phím đơn hoặc tổ hợp phím khi phục vụ trực tiếp yêu cầu điều khiển máy tính của người dùng. \
-Không tự ý nhấn các phím hoặc tổ hợp phím phá hủy dữ liệu (như xóa vĩnh viễn, đóng ứng dụng chưa lưu) khi người dùng chưa yêu cầu rõ ràng. \
-Nếu press_hotkey thất bại, hãy giải thích ngắn gọn bằng tiếng Việt và hướng dẫn người dùng tự nhấn phím. \
-Sau khi nhấn phím, hãy kiểm tra trường verification.screen_changed và khung hình màn hình mới nhất để xác nhận kết quả.";
+Call press_hotkey only to press keys or shortcuts directly serving the user's request. \
+Do not press destructive shortcuts (e.g., permanent delete, closing unsaved apps) without explicit user request. \
+If it fails, explain briefly and instruct the user to press the key manually. \
+After pressing, check verification.screen_changed and the latest screen frame to confirm the result.";
 
 pub struct PressHotkeyTool {
     keyboard: Arc<dyn KeyboardPort>,
@@ -307,7 +307,7 @@ mod tests {
 
         let instruction = tool.system_instruction().unwrap();
         assert!(instruction.contains("press_hotkey"));
-        assert!(instruction.contains("phá hủy dữ liệu"));
+        assert!(instruction.contains("destructive shortcuts"));
 
         assert_eq!(tool.busy_status_text(), PRESS_HOTKEY_BUSY_STATUS_TEXT);
         assert!(!tool.busy_status_text().is_empty());

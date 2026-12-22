@@ -25,9 +25,9 @@ const REDACTED_CHILD_ENV_VARS: &[&str] = &["GEMINI_API_KEY", "TAVILY_API_KEY", "
 const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 const RUN_SHELL_SYSTEM_INSTRUCTION: &str = "\
-Chỉ gọi run_shell khi người dùng trực tiếp yêu cầu chạy lệnh terminal hoặc cần kiểm tra hệ thống để thực hiện yêu cầu của họ; \
-tuyệt đối không tự ý chạy lệnh phá hủy (`rm -rf`, format ổ đĩa, thay đổi quyền hệ thống, tải và thực thi script không rõ nguồn) khi người dùng chưa xác nhận rõ. \
-Nếu lệnh lỗi hoặc hết thời gian chờ, hãy thông báo ngắn gọn bằng tiếng Việt.";
+Call run_shell only when the user asks to run a command or inspect the system for their request. \
+Do not run destructive commands (e.g., `rm -rf`, disk formatting, permission changes, untrusted scripts) without explicit user confirmation. \
+If a command fails or times out, report it briefly.";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RunShellTool;

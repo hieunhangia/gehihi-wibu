@@ -20,9 +20,10 @@ pub const OPEN_TARGET_ERROR_NOTICE_TEXT: &str =
     "Không thể mở ứng dụng hoặc liên kết lúc này, trợ lý vẫn sẽ trả lời bạn.";
 
 const OPEN_TARGET_SYSTEM_INSTRUCTION: &str = "\
-Chỉ gọi open_target khi người dùng yêu cầu mở trang web hoặc khởi chạy ứng dụng; luôn dùng target_type: \"url\" cho đường dẫn http:// hoặc https:// và target_type: \"app\" cho tên ứng dụng. \
-Nếu thất bại, hãy thông báo ngắn gọn bằng tiếng Việt. \
-Sau khi gọi, hãy kiểm tra trường verification.screen_changed và khung hình màn hình mới nhất; nếu ứng dụng khởi động chậm, có thể cần dùng wait hoặc window_control.";
+Call open_target only when the user asks to open a webpage or launch an app. \
+Use target_type: \"url\" for http/https URLs and target_type: \"app\" for app names. \
+If opening fails, report it briefly. \
+After calling, check verification.screen_changed and the latest screen frame; use wait or window_control if the app starts slowly.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetType {

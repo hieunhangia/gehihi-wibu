@@ -23,11 +23,11 @@ pub const CLICK_SCREEN_ERROR_NOTICE_TEXT: &str =
     "Không thể nhấn chuột vào vị trí đó lúc này, trợ lý vẫn sẽ trả lời bạn.";
 
 const CLICK_SCREEN_SYSTEM_INSTRUCTION: &str = "\
-Chỉ gọi công cụ click_screen khi người dùng yêu cầu thao tác nhấn chuột lên giao diện màn hình. \
-Hãy mô tả target thật cụ thể theo nhãn, biểu tượng hoặc điều khiển đang thấy trên màn hình (và truyền context nếu có nhiều nút giống nhau để phân biệt). \
-Không tự ý nhấn các nút xóa vĩnh viễn, thanh toán hoặc xác nhận nhạy cảm nếu người dùng chưa đồng ý rõ ràng. \
-Sau khi nhấn, luôn kiểm tra verification.screen_changed và ảnh màn hình mới nhất trước khi xác nhận đã hoàn tất. \
-Nếu mô hình thị giác báo không tìm thấy mục tiêu, hãy giải thích ngắn gọn bằng tiếng Việt.";
+Call click_screen only when the user asks to click on the screen. \
+Describe target specifically using its visible label, icon, or control (use context to disambiguate similar controls). \
+Do not click permanent deletion, payment, or sensitive confirmation controls without explicit user confirmation. \
+After clicking, check verification.screen_changed and the latest screen frame before confirming completion. \
+If the target is not found, explain briefly.";
 
 pub struct ClickScreenTool {
     grounder: Arc<dyn ScreenGrounder>,
@@ -477,7 +477,7 @@ mod tests {
         let instruction = tool.system_instruction().unwrap();
         assert!(instruction.contains("click_screen"));
         assert!(instruction.contains("context"));
-        assert!(instruction.contains("xóa vĩnh viễn"));
+        assert!(instruction.contains("permanent deletion"));
 
         assert_eq!(tool.busy_status_text(), CLICK_SCREEN_BUSY_STATUS_TEXT);
         assert_eq!(tool.error_notice_text(), CLICK_SCREEN_ERROR_NOTICE_TEXT);

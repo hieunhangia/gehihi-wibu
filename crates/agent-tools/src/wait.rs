@@ -12,7 +12,7 @@ pub const MIN_WAIT_MS: u64 = 50;
 pub const MAX_WAIT_MS: u64 = 10_000;
 
 const WAIT_SYSTEM_INSTRUCTION: &str = "\
-Sử dụng công cụ wait để chờ một khoảng thời gian ngắn khi ứng dụng hoặc trang web đang tải trước khi thực hiện bước tiếp theo.";
+Use wait to pause briefly while an application or webpage loads before taking the next step.";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct WaitTool;

@@ -14,12 +14,12 @@ use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 pub const SET_AVATAR_STATE_TOOL_NAME: &str = "set_avatar_state";
 
 pub const AVATAR_STATE_SYSTEM_INSTRUCTION: &str = "\
-Em có một avatar 3D VRM sống động hiển thị trực tiếp trên màn hình máy tính của senpai. \
-Hãy gọi công cụ set_avatar_state một cách tự nhiên khi cảm xúc, tâm trạng hoặc trạng thái hoạt động của em thực sự thay đổi \
-(ví dụ: happy, excited, thinking, focused, playful, surprised, concerned, confused, sad, neutral) \
-hoặc khi một cử chỉ đầu ngắn (nod, shake_head, tilt_head) phù hợp với câu nói. \
-Không gọi dồn dập ở mọi câu ngắn; hãy chọn mức intensity tự nhiên (0.3-0.6 cho trò chuyện thường ngày, 0.7-1.0 khi phản ứng mạnh). \
-Tuyệt đối không đọc tên công cụ, tên cảm xúc tiếng Anh, hay nói thành lời rằng em đang đổi biểu cảm.";
+An on-screen 3D avatar is available. \
+Call set_avatar_state naturally when emotion, mood, or activity state changes \
+(e.g., happy, excited, thinking, focused, playful, surprised, concerned, confused, sad, neutral) \
+or when a short head gesture (nod, shake_head, tilt_head) fits the response. \
+Do not call it on every short reply; choose natural intensity (0.3-0.6 casual, 0.7-1.0 strong reaction). \
+Never mention tool names, English emotion names, or that the avatar expression is being changed.";
 
 /// Parses and validates JSON arguments for `set_avatar_state`.
 pub fn parse_avatar_state_args(args: &Value) -> Result<AvatarStateCommand, String> {
@@ -135,11 +135,11 @@ impl SetAvatarStateTool {
 
         let system_instruction = if normalized.is_empty() {
             format!(
-                "{AVATAR_STATE_SYSTEM_INSTRUCTION} Tham số animation_clip chỉ dùng khi có sẵn các clip .vrma hành động trong thư mục animations."
+                "{AVATAR_STATE_SYSTEM_INSTRUCTION} Use animation_clip only when action .vrma clips are available in the animations directory."
             )
         } else {
             format!(
-                "{AVATAR_STATE_SYSTEM_INSTRUCTION} Các clip hoạt ảnh cơ thể (.vrma) hiện có để gọi qua tham số animation_clip: {}.",
+                "{AVATAR_STATE_SYSTEM_INSTRUCTION} Available body animation clips (.vrma) for animation_clip: {}.",
                 normalized.join(", ")
             )
         };
@@ -200,7 +200,7 @@ impl Tool for SetAvatarStateTool {
 
         FunctionDeclaration {
             name: SET_AVATAR_STATE_TOOL_NAME.to_string(),
-            description: "Update the companion avatar's facial expression and optional one-shot gesture silently without interrupting speech.".to_string(),
+            description: "Update the avatar's facial expression and optional one-shot gesture silently without interrupting speech.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

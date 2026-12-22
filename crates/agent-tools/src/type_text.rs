@@ -18,12 +18,12 @@ pub const TYPE_TEXT_ERROR_NOTICE_TEXT: &str =
     "Không thể gõ chữ vào máy lúc này, trợ lý vẫn sẽ trả lời bạn.";
 
 const TYPE_TEXT_SYSTEM_INSTRUCTION: &str = "\
-Chỉ gọi công cụ type_text khi người dùng trực tiếp nhờ bạn gõ, nhập hoặc điền chữ vào máy tính của họ. \
-Khi người dùng đã yêu cầu gõ và nội dung cần gõ đã rõ ràng, hãy gọi type_text ngay lập tức và KHÔNG hỏi xác nhận lại thêm lần nữa; chỉ hỏi lại thật ngắn gọn nếu bạn nghe chưa rõ hoặc người dùng chưa nói nội dung cần gõ. \
-Chỉ truyền đúng các ký tự in được (chữ cái, chữ số, dấu cách, dấu câu, ký hiệu) tại vị trí con trỏ hiện tại; tuyệt đối KHÔNG đưa ký tự xuống dòng/Enter, Tab, ký tự điều khiển hay phím tắt vào nội dung. \
-Với ứng dụng thông thường, để paste_shortcut mặc định là \"ctrl_v\"; khi gõ vào cửa sổ terminal/dòng lệnh, hãy truyền paste_shortcut: \"ctrl_shift_v\" (hoặc \"shift_insert\" nếu cần). \
-Nếu type_text thất bại, hãy giải thích ngắn gọn bằng tiếng Việt dễ hiểu và hướng dẫn họ tự gõ tay. \
-Sau khi thực hiện, hãy kiểm tra trường verification.screen_changed và khung hình màn hình mới nhất để xác nhận văn bản đã xuất hiện đúng ô nhập liệu.";
+Call type_text only when the user explicitly asks to type, enter, or fill in text. \
+When the user requests typing and the text is clear, call type_text immediately without asking for confirmation again; ask briefly only if the text is unclear or missing. \
+Pass only printable characters (letters, numbers, spaces, punctuation, symbols) at the current cursor position; never include newlines/Enter, Tab, control characters, or hotkeys. \
+Use default paste_shortcut \"ctrl_v\" for normal apps, and \"ctrl_shift_v\" (or \"shift_insert\") for terminals. \
+If it fails, explain briefly and instruct the user to type manually. \
+After typing, check verification.screen_changed and the latest screen frame to confirm the text appeared in the right input field.";
 
 fn paste_shortcut_canonical(shortcut: PasteShortcut) -> &'static str {
     match shortcut {
@@ -310,9 +310,9 @@ mod tests {
 
         let instruction = tool.system_instruction().unwrap();
         assert!(instruction.contains("type_text"));
-        assert!(instruction.contains("Chỉ gọi công cụ type_text khi người dùng trực tiếp nhờ"));
-        assert!(instruction.contains("KHÔNG hỏi xác nhận lại"));
-        assert!(instruction.contains("KHÔNG đưa ký tự xuống dòng/Enter"));
+        assert!(instruction.contains("Call type_text only when the user explicitly asks"));
+        assert!(instruction.contains("without asking for confirmation again"));
+        assert!(instruction.contains("never include newlines/Enter"));
         assert!(instruction.contains("ctrl_shift_v"));
         assert!(instruction.contains("shift_insert"));
 

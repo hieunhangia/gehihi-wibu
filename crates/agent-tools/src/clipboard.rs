@@ -14,8 +14,8 @@ pub const MAX_CLIPBOARD_WRITE_CHARS: usize = 50_000;
 pub const MAX_CLIPBOARD_READ_CHARS: usize = 8_000;
 
 const CLIPBOARD_SYSTEM_INSTRUCTION: &str = "\
-Sử dụng công cụ clipboard để đọc, ghi hoặc xóa nội dung văn bản trong clipboard khi người dùng yêu cầu hoặc khi cần sao chép/dán dữ liệu để hoàn thành nhiệm vụ. \
-Nếu clipboard thất bại, hãy thông báo ngắn gọn bằng tiếng Việt.";
+Use clipboard to read, write, or clear plain text in the system clipboard when requested or needed to complete a task. \
+If clipboard access fails, report it briefly.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardAction {

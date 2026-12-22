@@ -13,7 +13,7 @@ pub const DEFAULT_MAX_STAGNANT_DESKTOP_STEPS: usize = 4;
 pub const DEFAULT_MAX_BLOCKED_BEFORE_HARD_TRIP: usize = 2;
 
 const HISTORY_CAPACITY: usize = 24;
-const STOP_INSTRUCTION: &str = "STOP calling tools for this approach. Report clearly to senpai what was attempted, where it got stuck, and ask how to proceed.";
+const STOP_INSTRUCTION: &str = "STOP calling tools for this approach. Report clearly to the user what was attempted, where it got stuck, and ask how to proceed.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionGuardConfig {

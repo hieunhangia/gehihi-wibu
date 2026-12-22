@@ -22,9 +22,10 @@ pub const MAX_LIST_WINDOWS: usize = 50;
 const MAX_AMBIGUOUS_CANDIDATES: usize = 10;
 
 const WINDOW_CONTROL_SYSTEM_INSTRUCTION: &str = "\
-Dùng window_control để liệt kê, chuyển tiêu điểm (focus) hoặc đóng cửa sổ khi người dùng yêu cầu; không tự ý đóng cửa sổ đang chứa dữ liệu chưa lưu nếu người dùng chưa yêu cầu rõ. \
-Khi muốn focus/close theo tên ứng dụng, có thể truyền query hoặc gọi list trước để lấy đúng window_id. \
-Sau khi focus hoặc close, hãy kiểm tra trường verification.screen_changed và khung hình màn hình mới nhất để xác nhận cửa sổ đã đổi đúng ý.";
+Use window_control to list, focus, or close windows when requested. \
+Do not close windows with unsaved data without explicit user request. \
+To focus or close by app name, provide query or call list first to get the exact window_id. \
+After focus or close, check verification.screen_changed and the latest screen frame to confirm the expected window change.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowAction {

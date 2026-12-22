@@ -23,9 +23,9 @@ pub const DRAG_SCREEN_ERROR_NOTICE_TEXT: &str =
     "Không thể kéo thả trên màn hình lúc này, trợ lý vẫn sẽ trả lời bạn.";
 
 const DRAG_SCREEN_SYSTEM_INSTRUCTION: &str = "\
-Dùng công cụ drag_screen để kéo thả phần tử từ vị trí from_target đến to_target khi người dùng yêu cầu. \
-Hãy mô tả thật rõ điểm đầu và điểm cuối đang hiển thị trên màn hình. \
-Sau khi kéo thả, luôn kiểm tra verification.screen_changed và ảnh màn hình mới nhất trước khi xác nhận đã hoàn tất.";
+Use drag_screen to drag an element from from_target to to_target when requested. \
+Describe both start and destination elements clearly as visible on screen. \
+After dragging, check verification.screen_changed and the latest screen frame before confirming completion.";
 
 pub struct DragScreenTool {
     grounder: Arc<dyn ScreenGrounder>,
