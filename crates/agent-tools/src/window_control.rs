@@ -1,11 +1,18 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::bail;
 use serde_json::{Value, json};
 
-use desktop_io::control::{WindowControlPort, create_platform_window_control};
+use crate::verification::{
+    DEFAULT_APP_SETTLE_DELAY, POST_ACTION_FRAME_JPEG_QUALITY, POST_ACTION_FRAME_MAX_DIMENSION,
+    apply_verification, capture_snapshot_best_effort, verify_post_action,
+};
+use desktop_io::control::{
+    ScreenSnapshotPort, WindowControlPort, create_platform_window_control,
+};
 use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
-use live_session::tool::{BoxFuture, Tool, ToolOutcome};
+use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
 
 pub const WINDOW_CONTROL_TOOL_NAME: &str = "window_control";
 pub const WINDOW_CONTROL_BUSY_STATUS_TEXT: &str = "Đang điều khiển cửa sổ...";
@@ -16,7 +23,8 @@ const MAX_AMBIGUOUS_CANDIDATES: usize = 10;
 
 const WINDOW_CONTROL_SYSTEM_INSTRUCTION: &str = "\
 Dùng window_control để liệt kê, chuyển tiêu điểm (focus) hoặc đóng cửa sổ khi người dùng yêu cầu; không tự ý đóng cửa sổ đang chứa dữ liệu chưa lưu nếu người dùng chưa yêu cầu rõ. \
-Khi muốn focus/close theo tên ứng dụng, có thể truyền query hoặc gọi list trước để lấy đúng window_id.";
+Khi muốn focus/close theo tên ứng dụng, có thể truyền query hoặc gọi list trước để lấy đúng window_id. \
+Sau khi focus hoặc close, hãy kiểm tra trường verification.screen_changed và khung hình màn hình mới nhất để xác nhận cửa sổ đã đổi đúng ý.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowAction {
@@ -46,11 +54,29 @@ impl WindowAction {
 
 pub struct WindowControlTool {
     windows: Arc<dyn WindowControlPort>,
+    snapshot: Option<Arc<dyn ScreenSnapshotPort>>,
+    settle_delay: Duration,
 }
 
 impl WindowControlTool {
     pub fn new(windows: Arc<dyn WindowControlPort>) -> Self {
-        Self { windows }
+        Self {
+            windows,
+            snapshot: None,
+            settle_delay: DEFAULT_APP_SETTLE_DELAY,
+        }
+    }
+
+    /// Attach a [`ScreenSnapshotPort`] for best-effort post-action visual verification on `focus`/`close`.
+    pub fn with_snapshot(mut self, snapshot: Arc<dyn ScreenSnapshotPort>) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_settle_delay(mut self, delay: Duration) -> Self {
+        self.settle_delay = delay;
+        self
     }
 
     pub fn platform_default() -> Self {
@@ -147,6 +173,22 @@ impl Tool for WindowControlTool {
                 );
             }
 
+            let before = if matches!(action, WindowAction::Focus | WindowAction::Close) {
+                match &self.snapshot {
+                    Some(snapshot) => {
+                        capture_snapshot_best_effort(
+                            snapshot,
+                            POST_ACTION_FRAME_MAX_DIMENSION,
+                            POST_ACTION_FRAME_JPEG_QUALITY,
+                        )
+                        .await
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+
             let windows_port = Arc::clone(&self.windows);
             let join_res = tokio::task::spawn_blocking(move || match action {
                 WindowAction::List => {
@@ -237,7 +279,24 @@ impl Tool for WindowControlTool {
             .await;
 
             match join_res {
-                Ok(Ok(val)) => ToolOutcome::ok(val),
+                Ok(Ok(val)) => {
+                    let outcome = ToolOutcome::ok(val);
+                    if matches!(action, WindowAction::Focus | WindowAction::Close) {
+                        if let Some(snapshot) = &self.snapshot {
+                            let verification =
+                                verify_post_action(snapshot, before, None, self.settle_delay).await;
+                            apply_verification(outcome, verification)
+                        } else {
+                            outcome.with_observation(ToolObservation {
+                                mutates_desktop: true,
+                                screen_changed: None,
+                                screen_fingerprint: None,
+                            })
+                        }
+                    } else {
+                        outcome
+                    }
+                }
                 Ok(Err(err)) => {
                     tracing::warn!(error = %err, "window_control tool failed");
                     ToolOutcome::err(format!("Failed to control window: {err:#}"))
@@ -501,5 +560,174 @@ mod tests {
                 .unwrap()
                 .contains("compositor unavailable")
         );
+    }
+
+    struct SequenceSnapshot {
+        items: Mutex<std::collections::VecDeque<Result<desktop_io::control::ScreenSnapshot, String>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SequenceSnapshot {
+        fn new(items: Vec<Result<desktop_io::control::ScreenSnapshot, String>>) -> Arc<Self> {
+            Arc::new(Self {
+                items: Mutex::new(items.into()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl ScreenSnapshotPort for SequenceSnapshot {
+        fn capture_snapshot(
+            &self,
+            _max_dimension: u32,
+            _jpeg_quality: u8,
+        ) -> anyhow::Result<desktop_io::control::ScreenSnapshot> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.items.lock().unwrap().pop_front() {
+                Some(Ok(snap)) => Ok(snap),
+                Some(Err(msg)) => bail!("{msg}"),
+                None => bail!("no snapshot queued"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_never_captures_snapshot_or_sets_observation() {
+        let snap = SequenceSnapshot::new(vec![]);
+        let tool = WindowControlTool::new(Arc::new(MockWindows::new(sample_windows())))
+            .with_snapshot(Arc::clone(&snap) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let res = tool.execute(&json!({ "action": "list" })).await;
+        assert!(!res.failed);
+        assert_eq!(snap.call_count(), 0);
+        assert!(res.response.get("verification").is_none());
+        assert!(res.post_action_frame.is_none());
+        assert!(res.observation.is_none());
+    }
+
+    #[tokio::test]
+    async fn snapshot_none_sets_observation_only_for_focus_and_close() {
+        let tool = WindowControlTool::new(Arc::new(MockWindows::new(sample_windows())));
+
+        let list_res = tool.execute(&json!({ "action": "list" })).await;
+        assert!(!list_res.failed);
+        assert!(list_res.observation.is_none());
+
+        for action in ["focus", "close"] {
+            let outcome = tool
+                .execute(&json!({ "action": action, "window_id": "0x2" }))
+                .await;
+            assert!(!outcome.failed);
+            assert!(outcome.response.get("verification").is_none());
+            assert!(outcome.post_action_frame.is_none());
+            assert_eq!(
+                outcome.observation,
+                Some(ToolObservation {
+                    mutates_desktop: true,
+                    screen_changed: None,
+                    screen_fingerprint: None,
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_args_skip_before_snapshot() {
+        let snap = SequenceSnapshot::new(vec![]);
+        let tool = WindowControlTool::new(Arc::new(MockWindows::new(sample_windows())))
+            .with_snapshot(Arc::clone(&snap) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        assert!(tool.execute(&json!({ "action": "focus" })).await.failed);
+        assert_eq!(snap.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn focus_and_close_verify_changed_and_unchanged() {
+        use crate::verification::make_test_jpeg_snapshot;
+
+        let before = make_test_jpeg_snapshot(160, 90, [20, 30, 40], None);
+        let after_changed = make_test_jpeg_snapshot(160, 90, [220, 200, 180], None);
+        let snap_changed = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(after_changed)]);
+        let tool_changed = WindowControlTool::new(Arc::new(MockWindows::new(sample_windows())))
+            .with_snapshot(Arc::clone(&snap_changed) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let r_focus = tool_changed
+            .execute(&json!({ "action": "focus", "window_id": "0x2" }))
+            .await;
+        assert!(!r_focus.failed);
+        assert_eq!(r_focus.response["verification"]["status"], "changed");
+        assert_eq!(r_focus.response["verification"]["screen_changed"], true);
+        assert!(r_focus.post_action_frame.is_some());
+        let obs = r_focus.observation.unwrap();
+        assert!(obs.mutates_desktop);
+        assert_eq!(obs.screen_changed, Some(true));
+        assert!(obs.screen_fingerprint.is_some());
+        assert_eq!(snap_changed.call_count(), 2);
+
+        let snap_same = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(before)]);
+        let tool_same = WindowControlTool::new(Arc::new(MockWindows::new(sample_windows())))
+            .with_snapshot(Arc::clone(&snap_same) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let r_close = tool_same
+            .execute(&json!({ "action": "close", "window_id": "0x3" }))
+            .await;
+        assert!(!r_close.failed);
+        assert_eq!(r_close.response["verification"]["status"], "unchanged");
+        assert_eq!(r_close.response["verification"]["screen_changed"], false);
+        assert!(r_close.post_action_frame.is_some());
+        assert_eq!(r_close.observation.unwrap().screen_changed, Some(false));
+        assert_eq!(snap_same.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_failure_resilient_and_ambiguous_or_error_skips_after() {
+        use crate::verification::make_test_jpeg_snapshot;
+
+        let snap_fail = SequenceSnapshot::new(vec![
+            Err("before failed".to_string()),
+            Err("after failed".to_string()),
+        ]);
+        let tool_ok = WindowControlTool::new(Arc::new(MockWindows::new(sample_windows())))
+            .with_snapshot(Arc::clone(&snap_fail) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let outcome = tool_ok
+            .execute(&json!({ "action": "focus", "window_id": "0x2" }))
+            .await;
+        assert!(!outcome.failed);
+        assert_eq!(outcome.response["verification"]["status"], "unavailable");
+        assert!(outcome.post_action_frame.is_none());
+        let obs = outcome.observation.unwrap();
+        assert!(obs.mutates_desktop);
+        assert_eq!(obs.screen_changed, None);
+
+        let before = make_test_jpeg_snapshot(64, 64, [10, 20, 30], None);
+        let snap_amb = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(before.clone())]);
+        let tool_amb = WindowControlTool::new(Arc::new(MockWindows::new(sample_windows())))
+            .with_snapshot(Arc::clone(&snap_amb) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let amb_outcome = tool_amb
+            .execute(&json!({ "action": "close", "query": "firefox" }))
+            .await;
+        assert!(amb_outcome.failed);
+        assert_eq!(snap_amb.call_count(), 1);
+        assert!(amb_outcome.post_action_frame.is_none());
+        assert!(amb_outcome.observation.is_none());
+
+        let snap_err = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(before)]);
+        let tool_err = WindowControlTool::new(Arc::new(MockWindows::failing("boom")))
+            .with_snapshot(Arc::clone(&snap_err) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let err_outcome = tool_err
+            .execute(&json!({ "action": "focus", "window_id": "0x1" }))
+            .await;
+        assert!(err_outcome.failed);
+        assert_eq!(snap_err.call_count(), 1);
+        assert!(err_outcome.post_action_frame.is_none());
+        assert!(err_outcome.observation.is_none());
     }
 }

@@ -1,10 +1,16 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
-use live_session::tool::{BoxFuture, Tool, ToolOutcome};
+use crate::verification::{
+    DEFAULT_INPUT_SETTLE_DELAY, POST_ACTION_FRAME_JPEG_QUALITY, POST_ACTION_FRAME_MAX_DIMENSION,
+    apply_verification, capture_snapshot_best_effort, verify_post_action,
+};
+use desktop_io::control::ScreenSnapshotPort;
 use desktop_io::typing::{PasteShortcut, TextTyper, TypeTextResult, validate_printable_text};
+use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
 
 pub const TYPE_TEXT_TOOL_NAME: &str = "type_text";
 pub const TYPE_TEXT_BUSY_STATUS_TEXT: &str = "Đang gõ chữ...";
@@ -16,7 +22,8 @@ Chỉ gọi công cụ type_text khi người dùng trực tiếp nhờ bạn g�
 Khi người dùng đã yêu cầu gõ và nội dung cần gõ đã rõ ràng, hãy gọi type_text ngay lập tức và KHÔNG hỏi xác nhận lại thêm lần nữa; chỉ hỏi lại thật ngắn gọn nếu bạn nghe chưa rõ hoặc người dùng chưa nói nội dung cần gõ. \
 Chỉ truyền đúng các ký tự in được (chữ cái, chữ số, dấu cách, dấu câu, ký hiệu) tại vị trí con trỏ hiện tại; tuyệt đối KHÔNG đưa ký tự xuống dòng/Enter, Tab, ký tự điều khiển hay phím tắt vào nội dung. \
 Với ứng dụng thông thường, để paste_shortcut mặc định là \"ctrl_v\"; khi gõ vào cửa sổ terminal/dòng lệnh, hãy truyền paste_shortcut: \"ctrl_shift_v\" (hoặc \"shift_insert\" nếu cần). \
-Nếu type_text thất bại, hãy giải thích ngắn gọn bằng tiếng Việt dễ hiểu và hướng dẫn họ tự gõ tay.";
+Nếu type_text thất bại, hãy giải thích ngắn gọn bằng tiếng Việt dễ hiểu và hướng dẫn họ tự gõ tay. \
+Sau khi thực hiện, hãy kiểm tra trường verification.screen_changed và khung hình màn hình mới nhất để xác nhận văn bản đã xuất hiện đúng ô nhập liệu.";
 
 fn paste_shortcut_canonical(shortcut: PasteShortcut) -> &'static str {
     match shortcut {
@@ -29,6 +36,8 @@ fn paste_shortcut_canonical(shortcut: PasteShortcut) -> &'static str {
 pub struct TypeTextTool {
     typer: Arc<dyn TextTyper>,
     exec_lock: Arc<tokio::sync::Mutex<()>>,
+    snapshot: Option<Arc<dyn ScreenSnapshotPort>>,
+    settle_delay: Duration,
 }
 
 impl TypeTextTool {
@@ -42,7 +51,24 @@ impl TypeTextTool {
         typer: Arc<dyn TextTyper>,
         exec_lock: Arc<tokio::sync::Mutex<()>>,
     ) -> Self {
-        Self { typer, exec_lock }
+        Self {
+            typer,
+            exec_lock,
+            snapshot: None,
+            settle_delay: DEFAULT_INPUT_SETTLE_DELAY,
+        }
+    }
+
+    /// Attach a [`ScreenSnapshotPort`] for best-effort post-action visual verification.
+    pub fn with_snapshot(mut self, snapshot: Arc<dyn ScreenSnapshotPort>) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_settle_delay(mut self, delay: Duration) -> Self {
+        self.settle_delay = delay;
+        self
     }
 
     /// Create a `TypeTextTool` using the default platform [`TextTyper`].
@@ -126,19 +152,46 @@ impl Tool for TypeTextTool {
             let owned_text = text.to_owned();
 
             let owned_guard = exec_lock.lock_owned().await;
+            let before = match &self.snapshot {
+                Some(snapshot) => {
+                    capture_snapshot_best_effort(
+                        snapshot,
+                        POST_ACTION_FRAME_MAX_DIMENSION,
+                        POST_ACTION_FRAME_JPEG_QUALITY,
+                    )
+                    .await
+                }
+                None => None,
+            };
             let join_res = tokio::task::spawn_blocking(move || {
-                let _guard = owned_guard;
-                typer.type_text(&owned_text, shortcut)
+                let res = typer.type_text(&owned_text, shortcut);
+                (owned_guard, res)
             })
             .await;
 
             match join_res {
-                Ok(Ok(TypeTextResult { chars_typed })) => ToolOutcome::ok(json!({
-                    "ok": true,
-                    "chars_typed": chars_typed,
-                    "paste_shortcut": shortcut_canonical
-                })),
-                Ok(Err(err)) => {
+                Ok((owned_guard, Ok(TypeTextResult { chars_typed }))) => {
+                    let outcome = ToolOutcome::ok(json!({
+                        "ok": true,
+                        "chars_typed": chars_typed,
+                        "paste_shortcut": shortcut_canonical
+                    }));
+                    if let Some(snapshot) = &self.snapshot {
+                        let verification =
+                            verify_post_action(snapshot, before, None, self.settle_delay).await;
+                        drop(owned_guard);
+                        apply_verification(outcome, verification)
+                    } else {
+                        drop(owned_guard);
+                        outcome.with_observation(ToolObservation {
+                            mutates_desktop: true,
+                            screen_changed: None,
+                            screen_fingerprint: None,
+                        })
+                    }
+                }
+                Ok((owned_guard, Err(err))) => {
+                    drop(owned_guard);
                     tracing::warn!(error = %err, "type_text tool failed");
                     ToolOutcome::err(format!("Failed to type text: {err:#}"))
                 }
@@ -477,5 +530,134 @@ mod tests {
             *typer.events.lock().unwrap(),
             vec!["start:first", "end:first", "start:second", "end:second"]
         );
+    }
+
+    struct SequenceSnapshot {
+        items: Mutex<std::collections::VecDeque<Result<desktop_io::control::ScreenSnapshot, String>>>,
+        calls: AtomicUsize,
+    }
+
+    impl SequenceSnapshot {
+        fn new(
+            items: Vec<Result<desktop_io::control::ScreenSnapshot, String>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                items: Mutex::new(items.into()),
+                calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ScreenSnapshotPort for SequenceSnapshot {
+        fn capture_snapshot(
+            &self,
+            _max_dimension: u32,
+            _jpeg_quality: u8,
+        ) -> anyhow::Result<desktop_io::control::ScreenSnapshot> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.items.lock().unwrap().pop_front() {
+                Some(Ok(snap)) => Ok(snap),
+                Some(Err(msg)) => bail!("{msg}"),
+                None => bail!("no snapshot queued"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_none_sets_observation_without_verification() {
+        let typer = Arc::new(MockTyper::ok());
+        let tool = TypeTextTool::new(Arc::clone(&typer) as Arc<dyn TextTyper>);
+        let outcome = tool.execute(&json!({ "text": "hello" })).await;
+        assert!(!outcome.failed);
+        assert!(outcome.response.get("verification").is_none());
+        assert!(outcome.post_action_frame.is_none());
+        assert_eq!(
+            outcome.observation,
+            Some(ToolObservation {
+                mutates_desktop: true,
+                screen_changed: None,
+                screen_fingerprint: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_args_skip_before_snapshot() {
+        let snap = SequenceSnapshot::new(vec![]);
+        let tool = TypeTextTool::new(Arc::new(MockTyper::ok()))
+            .with_snapshot(Arc::clone(&snap) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let outcome = tool.execute(&json!({ "text": "" })).await;
+        assert!(outcome.failed);
+        assert_eq!(snap.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn verification_reports_changed_and_unchanged() {
+        use crate::verification::make_test_jpeg_snapshot;
+
+        let before = make_test_jpeg_snapshot(160, 90, [20, 30, 40], None);
+        let after_changed = make_test_jpeg_snapshot(160, 90, [220, 210, 200], None);
+        let snap_changed = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(after_changed)]);
+        let tool_changed = TypeTextTool::new(Arc::new(MockTyper::ok()))
+            .with_snapshot(Arc::clone(&snap_changed) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let r_changed = tool_changed.execute(&json!({ "text": "hi" })).await;
+        assert!(!r_changed.failed);
+        assert_eq!(r_changed.response["verification"]["status"], "changed");
+        assert_eq!(r_changed.response["verification"]["screen_changed"], true);
+        assert!(r_changed.post_action_frame.is_some());
+        let obs = r_changed.observation.unwrap();
+        assert!(obs.mutates_desktop);
+        assert_eq!(obs.screen_changed, Some(true));
+        assert!(obs.screen_fingerprint.is_some());
+        assert_eq!(snap_changed.call_count(), 2);
+
+        let snap_same = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(before)]);
+        let tool_same = TypeTextTool::new(Arc::new(MockTyper::ok()))
+            .with_snapshot(Arc::clone(&snap_same) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let r_same = tool_same.execute(&json!({ "text": "hi" })).await;
+        assert!(!r_same.failed);
+        assert_eq!(r_same.response["verification"]["status"], "unchanged");
+        assert_eq!(r_same.response["verification"]["screen_changed"], false);
+        assert!(r_same.post_action_frame.is_some());
+        assert_eq!(r_same.observation.unwrap().screen_changed, Some(false));
+        assert_eq!(snap_same.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_failure_resilient_and_backend_error_skips_after() {
+        use crate::verification::make_test_jpeg_snapshot;
+
+        let snap_fail = SequenceSnapshot::new(vec![
+            Err("before failed".to_string()),
+            Err("after failed".to_string()),
+        ]);
+        let tool_ok = TypeTextTool::new(Arc::new(MockTyper::ok()))
+            .with_snapshot(Arc::clone(&snap_fail) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let outcome = tool_ok.execute(&json!({ "text": "ok" })).await;
+        assert!(!outcome.failed);
+        assert_eq!(outcome.response["verification"]["status"], "unavailable");
+        assert!(outcome.post_action_frame.is_none());
+        let obs = outcome.observation.unwrap();
+        assert!(obs.mutates_desktop);
+        assert_eq!(obs.screen_changed, None);
+
+        let before = make_test_jpeg_snapshot(64, 64, [10, 20, 30], None);
+        let snap_err = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(before)]);
+        let tool_err = TypeTextTool::new(Arc::new(MockTyper::failing("boom")))
+            .with_snapshot(Arc::clone(&snap_err) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let err_outcome = tool_err.execute(&json!({ "text": "ok" })).await;
+        assert!(err_outcome.failed);
+        assert_eq!(snap_err.call_count(), 1);
+        assert!(err_outcome.post_action_frame.is_none());
+        assert!(err_outcome.observation.is_none());
     }
 }

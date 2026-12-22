@@ -141,22 +141,30 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
         || config.enabled_tools.clipboard
         || has_click
         || has_scroll
-        || has_drag;
+        || has_drag
+        || config.enabled_tools.open_target
+        || config.enabled_tools.window_control;
     if needs_control {
         let control_ports = desktop_io::control::create_platform_control_ports();
         let input_lock = Arc::new(tokio::sync::Mutex::new(()));
 
         if config.enabled_tools.type_text {
-            registry.register(TypeTextTool::with_exec_lock(
-                Arc::clone(&control_ports.typer),
-                Arc::clone(&input_lock),
-            ))?;
+            registry.register(
+                TypeTextTool::with_exec_lock(
+                    Arc::clone(&control_ports.typer),
+                    Arc::clone(&input_lock),
+                )
+                .with_snapshot(Arc::clone(&control_ports.snapshot)),
+            )?;
         }
         if config.enabled_tools.press_hotkey {
-            registry.register(PressHotkeyTool::with_exec_lock(
-                Arc::clone(&control_ports.keyboard),
-                Arc::clone(&input_lock),
-            ))?;
+            registry.register(
+                PressHotkeyTool::with_exec_lock(
+                    Arc::clone(&control_ports.keyboard),
+                    Arc::clone(&input_lock),
+                )
+                .with_snapshot(Arc::clone(&control_ports.snapshot)),
+            )?;
         }
         if config.enabled_tools.clipboard {
             registry.register(ClipboardTool::with_exec_lock(
@@ -188,12 +196,18 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
                 Arc::clone(&input_lock),
             ))?;
         }
-    }
-    if config.enabled_tools.open_target {
-        registry.register(OpenTargetTool::platform_default())?;
-    }
-    if config.enabled_tools.window_control {
-        registry.register(WindowControlTool::platform_default())?;
+        if config.enabled_tools.open_target {
+            registry.register(
+                OpenTargetTool::platform_default()
+                    .with_snapshot(Arc::clone(&control_ports.snapshot)),
+            )?;
+        }
+        if config.enabled_tools.window_control {
+            registry.register(
+                WindowControlTool::platform_default()
+                    .with_snapshot(Arc::clone(&control_ports.snapshot)),
+            )?;
+        }
     }
     if config.enabled_tools.run_shell {
         registry.register(RunShellTool::new())?;

@@ -1,12 +1,18 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::verification::{
+    DEFAULT_APP_SETTLE_DELAY, POST_ACTION_FRAME_JPEG_QUALITY, POST_ACTION_FRAME_MAX_DIMENSION,
+    apply_verification, capture_snapshot_best_effort, verify_post_action,
+};
 use desktop_io::control::{
-    TargetOpenerPort, create_platform_target_opener, validate_http_url, validate_launch_app,
+    ScreenSnapshotPort, TargetOpenerPort, create_platform_target_opener, validate_http_url,
+    validate_launch_app,
 };
 use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
-use live_session::tool::{BoxFuture, Tool, ToolOutcome};
+use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
 
 pub const OPEN_TARGET_TOOL_NAME: &str = "open_target";
 pub const OPEN_TARGET_BUSY_STATUS_TEXT: &str = "Đang mở ứng dụng/liên kết...";
@@ -15,7 +21,8 @@ pub const OPEN_TARGET_ERROR_NOTICE_TEXT: &str =
 
 const OPEN_TARGET_SYSTEM_INSTRUCTION: &str = "\
 Chỉ gọi open_target khi người dùng yêu cầu mở trang web hoặc khởi chạy ứng dụng; luôn dùng target_type: \"url\" cho đường dẫn http:// hoặc https:// và target_type: \"app\" cho tên ứng dụng. \
-Nếu thất bại, hãy thông báo ngắn gọn bằng tiếng Việt.";
+Nếu thất bại, hãy thông báo ngắn gọn bằng tiếng Việt. \
+Sau khi gọi, hãy kiểm tra trường verification.screen_changed và khung hình màn hình mới nhất; nếu ứng dụng khởi động chậm, có thể cần dùng wait hoặc window_control.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetType {
@@ -42,11 +49,29 @@ impl TargetType {
 
 pub struct OpenTargetTool {
     opener: Arc<dyn TargetOpenerPort>,
+    snapshot: Option<Arc<dyn ScreenSnapshotPort>>,
+    settle_delay: Duration,
 }
 
 impl OpenTargetTool {
     pub fn new(opener: Arc<dyn TargetOpenerPort>) -> Self {
-        Self { opener }
+        Self {
+            opener,
+            snapshot: None,
+            settle_delay: DEFAULT_APP_SETTLE_DELAY,
+        }
+    }
+
+    /// Attach a [`ScreenSnapshotPort`] for best-effort post-action visual verification.
+    pub fn with_snapshot(mut self, snapshot: Arc<dyn ScreenSnapshotPort>) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_settle_delay(mut self, delay: Duration) -> Self {
+        self.settle_delay = delay;
+        self
     }
 
     pub fn platform_default() -> Self {
@@ -156,6 +181,18 @@ impl Tool for OpenTargetTool {
                 },
             };
 
+            let before = match &self.snapshot {
+                Some(snapshot) => {
+                    capture_snapshot_best_effort(
+                        snapshot,
+                        POST_ACTION_FRAME_MAX_DIMENSION,
+                        POST_ACTION_FRAME_JPEG_QUALITY,
+                    )
+                    .await
+                }
+                None => None,
+            };
+
             let opener = Arc::clone(&self.opener);
             let target_for_task = validated_target.clone();
             let join_res = tokio::task::spawn_blocking(move || match target_type {
@@ -165,11 +202,24 @@ impl Tool for OpenTargetTool {
             .await;
 
             match join_res {
-                Ok(Ok(())) => ToolOutcome::ok(json!({
-                    "ok": true,
-                    "target_type": target_type.as_str(),
-                    "target": validated_target
-                })),
+                Ok(Ok(())) => {
+                    let outcome = ToolOutcome::ok(json!({
+                        "ok": true,
+                        "target_type": target_type.as_str(),
+                        "target": validated_target
+                    }));
+                    if let Some(snapshot) = &self.snapshot {
+                        let verification =
+                            verify_post_action(snapshot, before, None, self.settle_delay).await;
+                        apply_verification(outcome, verification)
+                    } else {
+                        outcome.with_observation(ToolObservation {
+                            mutates_desktop: true,
+                            screen_changed: None,
+                            screen_fingerprint: None,
+                        })
+                    }
+                }
                 Ok(Err(err)) => {
                     tracing::warn!(error = %err, "open_target tool failed");
                     ToolOutcome::err(format!("Failed to open target: {err:#}"))
@@ -352,5 +402,144 @@ mod tests {
                 .unwrap()
                 .contains("xdg-open missing")
         );
+    }
+
+    struct SequenceSnapshot {
+        items: Mutex<std::collections::VecDeque<Result<desktop_io::control::ScreenSnapshot, String>>>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SequenceSnapshot {
+        fn new(items: Vec<Result<desktop_io::control::ScreenSnapshot, String>>) -> Arc<Self> {
+            Arc::new(Self {
+                items: Mutex::new(items.into()),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl ScreenSnapshotPort for SequenceSnapshot {
+        fn capture_snapshot(
+            &self,
+            _max_dimension: u32,
+            _jpeg_quality: u8,
+        ) -> anyhow::Result<desktop_io::control::ScreenSnapshot> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.items.lock().unwrap().pop_front() {
+                Some(Ok(snap)) => Ok(snap),
+                Some(Err(msg)) => bail!("{msg}"),
+                None => bail!("no snapshot queued"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_none_sets_observation_without_verification() {
+        let tool = OpenTargetTool::new(Arc::new(MockOpener::new()));
+        let outcome = tool
+            .execute(&json!({ "target_type": "url", "target": "https://example.com" }))
+            .await;
+        assert!(!outcome.failed);
+        assert!(outcome.response.get("verification").is_none());
+        assert!(outcome.post_action_frame.is_none());
+        assert_eq!(
+            outcome.observation,
+            Some(ToolObservation {
+                mutates_desktop: true,
+                screen_changed: None,
+                screen_fingerprint: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_args_skip_before_snapshot() {
+        let snap = SequenceSnapshot::new(vec![]);
+        let tool = OpenTargetTool::new(Arc::new(MockOpener::new()))
+            .with_snapshot(Arc::clone(&snap) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let outcome = tool
+            .execute(&json!({ "target_type": "url", "target": "file:///etc/passwd" }))
+            .await;
+        assert!(outcome.failed);
+        assert_eq!(snap.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn verification_reports_changed_and_unchanged() {
+        use crate::verification::make_test_jpeg_snapshot;
+
+        let before = make_test_jpeg_snapshot(160, 90, [20, 30, 40], None);
+        let after_changed = make_test_jpeg_snapshot(160, 90, [200, 220, 180], None);
+        let snap_changed = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(after_changed)]);
+        let tool_changed = OpenTargetTool::new(Arc::new(MockOpener::new()))
+            .with_snapshot(Arc::clone(&snap_changed) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let r_changed = tool_changed
+            .execute(&json!({ "target_type": "app", "target": "firefox" }))
+            .await;
+        assert!(!r_changed.failed);
+        assert_eq!(r_changed.response["verification"]["status"], "changed");
+        assert_eq!(r_changed.response["verification"]["screen_changed"], true);
+        assert!(r_changed.post_action_frame.is_some());
+        let obs = r_changed.observation.unwrap();
+        assert!(obs.mutates_desktop);
+        assert_eq!(obs.screen_changed, Some(true));
+        assert!(obs.screen_fingerprint.is_some());
+        assert_eq!(snap_changed.call_count(), 2);
+
+        let snap_same = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(before)]);
+        let tool_same = OpenTargetTool::new(Arc::new(MockOpener::new()))
+            .with_snapshot(Arc::clone(&snap_same) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let r_same = tool_same
+            .execute(&json!({ "target_type": "url", "target": "https://example.com" }))
+            .await;
+        assert!(!r_same.failed);
+        assert_eq!(r_same.response["verification"]["status"], "unchanged");
+        assert_eq!(r_same.response["verification"]["screen_changed"], false);
+        assert!(r_same.post_action_frame.is_some());
+        assert_eq!(r_same.observation.unwrap().screen_changed, Some(false));
+        assert_eq!(snap_same.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_failure_resilient_and_backend_error_skips_after() {
+        use crate::verification::make_test_jpeg_snapshot;
+
+        let snap_fail = SequenceSnapshot::new(vec![
+            Err("before failed".to_string()),
+            Err("after failed".to_string()),
+        ]);
+        let tool_ok = OpenTargetTool::new(Arc::new(MockOpener::new()))
+            .with_snapshot(Arc::clone(&snap_fail) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let outcome = tool_ok
+            .execute(&json!({ "target_type": "url", "target": "https://example.com" }))
+            .await;
+        assert!(!outcome.failed);
+        assert_eq!(outcome.response["verification"]["status"], "unavailable");
+        assert!(outcome.post_action_frame.is_none());
+        let obs = outcome.observation.unwrap();
+        assert!(obs.mutates_desktop);
+        assert_eq!(obs.screen_changed, None);
+
+        let before = make_test_jpeg_snapshot(64, 64, [10, 20, 30], None);
+        let snap_err = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(before)]);
+        let tool_err = OpenTargetTool::new(Arc::new(MockOpener::failing("boom")))
+            .with_snapshot(Arc::clone(&snap_err) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let err_outcome = tool_err
+            .execute(&json!({ "target_type": "url", "target": "https://example.com" }))
+            .await;
+        assert!(err_outcome.failed);
+        assert_eq!(snap_err.call_count(), 1);
+        assert!(err_outcome.post_action_frame.is_none());
+        assert!(err_outcome.observation.is_none());
     }
 }

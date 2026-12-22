@@ -3,9 +3,14 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::verification::{
+    DEFAULT_INPUT_SETTLE_DELAY, POST_ACTION_FRAME_JPEG_QUALITY, POST_ACTION_FRAME_MAX_DIMENSION,
+    apply_verification, capture_snapshot_best_effort, verify_post_action,
+};
+use desktop_io::control::ScreenSnapshotPort;
 use desktop_io::typing::{KeyCombo, KeyboardPort};
 use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
-use live_session::tool::{BoxFuture, Tool, ToolOutcome};
+use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
 
 pub const PRESS_HOTKEY_TOOL_NAME: &str = "press_hotkey";
 pub const PRESS_HOTKEY_BUSY_STATUS_TEXT: &str = "Đang nhấn phím tắt...";
@@ -17,12 +22,15 @@ const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(30);
 const PRESS_HOTKEY_SYSTEM_INSTRUCTION: &str = "\
 Chỉ gọi công cụ press_hotkey để nhấn phím đơn hoặc tổ hợp phím khi phục vụ trực tiếp yêu cầu điều khiển máy tính của người dùng. \
 Không tự ý nhấn các phím hoặc tổ hợp phím phá hủy dữ liệu (như xóa vĩnh viễn, đóng ứng dụng chưa lưu) khi người dùng chưa yêu cầu rõ ràng. \
-Nếu press_hotkey thất bại, hãy giải thích ngắn gọn bằng tiếng Việt và hướng dẫn người dùng tự nhấn phím.";
+Nếu press_hotkey thất bại, hãy giải thích ngắn gọn bằng tiếng Việt và hướng dẫn người dùng tự nhấn phím. \
+Sau khi nhấn phím, hãy kiểm tra trường verification.screen_changed và khung hình màn hình mới nhất để xác nhận kết quả.";
 
 pub struct PressHotkeyTool {
     keyboard: Arc<dyn KeyboardPort>,
     exec_lock: Arc<tokio::sync::Mutex<()>>,
     repeat_delay: Duration,
+    snapshot: Option<Arc<dyn ScreenSnapshotPort>>,
+    settle_delay: Duration,
 }
 
 impl PressHotkeyTool {
@@ -40,7 +48,21 @@ impl PressHotkeyTool {
             keyboard,
             exec_lock,
             repeat_delay: DEFAULT_REPEAT_DELAY,
+            snapshot: None,
+            settle_delay: DEFAULT_INPUT_SETTLE_DELAY,
         }
+    }
+
+    /// Attach a [`ScreenSnapshotPort`] for best-effort post-action visual verification.
+    pub fn with_snapshot(mut self, snapshot: Arc<dyn ScreenSnapshotPort>) -> Self {
+        self.snapshot = Some(snapshot);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_settle_delay(mut self, delay: Duration) -> Self {
+        self.settle_delay = delay;
+        self
     }
 
     #[cfg(test)]
@@ -53,6 +75,8 @@ impl PressHotkeyTool {
             keyboard,
             exec_lock,
             repeat_delay,
+            snapshot: None,
+            settle_delay: DEFAULT_INPUT_SETTLE_DELAY,
         }
     }
 }
@@ -131,25 +155,54 @@ impl Tool for PressHotkeyTool {
             let repeat_delay = self.repeat_delay;
 
             let owned_guard = exec_lock.lock_owned().await;
-            let join_res = tokio::task::spawn_blocking(move || {
-                let _guard = owned_guard;
-                for i in 0..repeat {
-                    if i > 0 && !repeat_delay.is_zero() {
-                        std::thread::sleep(repeat_delay);
-                    }
-                    keyboard.press_combo(&combo)?;
+            let before = match &self.snapshot {
+                Some(snapshot) => {
+                    capture_snapshot_best_effort(
+                        snapshot,
+                        POST_ACTION_FRAME_MAX_DIMENSION,
+                        POST_ACTION_FRAME_JPEG_QUALITY,
+                    )
+                    .await
                 }
-                Ok::<(), anyhow::Error>(())
+                None => None,
+            };
+            let join_res = tokio::task::spawn_blocking(move || {
+                let res = (|| -> anyhow::Result<()> {
+                    for i in 0..repeat {
+                        if i > 0 && !repeat_delay.is_zero() {
+                            std::thread::sleep(repeat_delay);
+                        }
+                        keyboard.press_combo(&combo)?;
+                    }
+                    Ok(())
+                })();
+                (owned_guard, res)
             })
             .await;
 
             match join_res {
-                Ok(Ok(())) => ToolOutcome::ok(json!({
-                    "ok": true,
-                    "keys": canonical,
-                    "repeat": repeat
-                })),
-                Ok(Err(err)) => {
+                Ok((owned_guard, Ok(()))) => {
+                    let outcome = ToolOutcome::ok(json!({
+                        "ok": true,
+                        "keys": canonical,
+                        "repeat": repeat
+                    }));
+                    if let Some(snapshot) = &self.snapshot {
+                        let verification =
+                            verify_post_action(snapshot, before, None, self.settle_delay).await;
+                        drop(owned_guard);
+                        apply_verification(outcome, verification)
+                    } else {
+                        drop(owned_guard);
+                        outcome.with_observation(ToolObservation {
+                            mutates_desktop: true,
+                            screen_changed: None,
+                            screen_fingerprint: None,
+                        })
+                    }
+                }
+                Ok((owned_guard, Err(err))) => {
+                    drop(owned_guard);
                     tracing::warn!(error = %err, "press_hotkey tool failed");
                     ToolOutcome::err(format!("Failed to press hotkey: {err:#}"))
                 }
@@ -371,5 +424,131 @@ mod tests {
         assert!(!r2.failed);
         assert_eq!(kb.max_active(), 1);
         assert_eq!(kb.calls().len(), 2);
+    }
+
+    struct SequenceSnapshot {
+        items: Mutex<std::collections::VecDeque<Result<desktop_io::control::ScreenSnapshot, String>>>,
+        calls: AtomicUsize,
+    }
+
+    impl SequenceSnapshot {
+        fn new(items: Vec<Result<desktop_io::control::ScreenSnapshot, String>>) -> Arc<Self> {
+            Arc::new(Self {
+                items: Mutex::new(items.into()),
+                calls: AtomicUsize::new(0),
+            })
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl ScreenSnapshotPort for SequenceSnapshot {
+        fn capture_snapshot(
+            &self,
+            _max_dimension: u32,
+            _jpeg_quality: u8,
+        ) -> anyhow::Result<desktop_io::control::ScreenSnapshot> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.items.lock().unwrap().pop_front() {
+                Some(Ok(snap)) => Ok(snap),
+                Some(Err(msg)) => bail!("{msg}"),
+                None => bail!("no snapshot queued"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_none_sets_observation_without_verification() {
+        let tool = PressHotkeyTool::new(Arc::new(MockKeyboard::ok()));
+        let outcome = tool.execute(&json!({ "keys": "Enter" })).await;
+        assert!(!outcome.failed);
+        assert!(outcome.response.get("verification").is_none());
+        assert!(outcome.post_action_frame.is_none());
+        assert_eq!(
+            outcome.observation,
+            Some(ToolObservation {
+                mutates_desktop: true,
+                screen_changed: None,
+                screen_fingerprint: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_args_skip_before_snapshot() {
+        let snap = SequenceSnapshot::new(vec![]);
+        let tool = PressHotkeyTool::new(Arc::new(MockKeyboard::ok()))
+            .with_snapshot(Arc::clone(&snap) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let outcome = tool.execute(&json!({ "keys": "Unknown" })).await;
+        assert!(outcome.failed);
+        assert_eq!(snap.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn verification_reports_changed_and_unchanged() {
+        use crate::verification::make_test_jpeg_snapshot;
+
+        let before = make_test_jpeg_snapshot(160, 90, [20, 30, 40], None);
+        let after_changed = make_test_jpeg_snapshot(160, 90, [210, 190, 170], None);
+        let snap_changed = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(after_changed)]);
+        let tool_changed = PressHotkeyTool::new(Arc::new(MockKeyboard::ok()))
+            .with_snapshot(Arc::clone(&snap_changed) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let r_changed = tool_changed.execute(&json!({ "keys": "Ctrl+C" })).await;
+        assert!(!r_changed.failed);
+        assert_eq!(r_changed.response["verification"]["status"], "changed");
+        assert_eq!(r_changed.response["verification"]["screen_changed"], true);
+        assert!(r_changed.post_action_frame.is_some());
+        let obs = r_changed.observation.unwrap();
+        assert!(obs.mutates_desktop);
+        assert_eq!(obs.screen_changed, Some(true));
+        assert!(obs.screen_fingerprint.is_some());
+        assert_eq!(snap_changed.call_count(), 2);
+
+        let snap_same = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(before)]);
+        let tool_same = PressHotkeyTool::new(Arc::new(MockKeyboard::ok()))
+            .with_snapshot(Arc::clone(&snap_same) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let r_same = tool_same.execute(&json!({ "keys": "Tab" })).await;
+        assert!(!r_same.failed);
+        assert_eq!(r_same.response["verification"]["status"], "unchanged");
+        assert_eq!(r_same.response["verification"]["screen_changed"], false);
+        assert!(r_same.post_action_frame.is_some());
+        assert_eq!(r_same.observation.unwrap().screen_changed, Some(false));
+        assert_eq!(snap_same.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_failure_resilient_and_backend_error_skips_after() {
+        use crate::verification::make_test_jpeg_snapshot;
+
+        let snap_fail = SequenceSnapshot::new(vec![
+            Err("before failed".to_string()),
+            Err("after failed".to_string()),
+        ]);
+        let tool_ok = PressHotkeyTool::new(Arc::new(MockKeyboard::ok()))
+            .with_snapshot(Arc::clone(&snap_fail) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let outcome = tool_ok.execute(&json!({ "keys": "Enter" })).await;
+        assert!(!outcome.failed);
+        assert_eq!(outcome.response["verification"]["status"], "unavailable");
+        assert!(outcome.post_action_frame.is_none());
+        let obs = outcome.observation.unwrap();
+        assert!(obs.mutates_desktop);
+        assert_eq!(obs.screen_changed, None);
+
+        let before = make_test_jpeg_snapshot(64, 64, [10, 20, 30], None);
+        let snap_err = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(before)]);
+        let tool_err = PressHotkeyTool::new(Arc::new(MockKeyboard::failing("boom")))
+            .with_snapshot(Arc::clone(&snap_err) as Arc<dyn ScreenSnapshotPort>)
+            .with_settle_delay(Duration::ZERO);
+        let err_outcome = tool_err.execute(&json!({ "keys": "Enter" })).await;
+        assert!(err_outcome.failed);
+        assert_eq!(snap_err.call_count(), 1);
+        assert!(err_outcome.post_action_frame.is_none());
+        assert!(err_outcome.observation.is_none());
     }
 }
