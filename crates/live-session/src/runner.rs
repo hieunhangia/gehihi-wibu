@@ -9,9 +9,17 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use gemini_live::client::{self, GeminiReceiver, GeminiSender, GeminiSessionConfig};
-use gemini_live::protocol::{FunctionResponsePayload, GeminiEvent};
+use gemini_live::protocol::{
+    FunctionCall, FunctionResponsePayload, FunctionResponseScheduling, GeminiEvent,
+};
+use serde_json::json;
+use tokio::time::Instant;
 use crate::guard::{
     CallSignature, PreCallDecision, SessionGuard, SessionGuardConfig, inject_guardrail_warning,
+};
+use crate::policy::{
+    DEFAULT_APPROVAL_TIMEOUT_SECS, MAX_APPROVAL_TIMEOUT_SECS, MIN_APPROVAL_TIMEOUT_SECS,
+    PolicyDecision, ToolPolicy,
 };
 use crate::prompt::{INITIAL_GREETING_TRIGGER, build_effective_system_instruction};
 use crate::state::{GoAwayDecision, ServerActivity, SessionState, ToolRunId};
@@ -29,12 +37,27 @@ const RECONNECT_BACKOFFS: [Duration; 3] = [
     Duration::from_millis(1500),
 ];
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct StartSessionOptions {
     pub voice_override: Option<String>,
     pub initial_screen_active: bool,
     pub greet_on_connect: bool,
     pub guard_config: SessionGuardConfig,
+    pub tool_policy: Option<Arc<dyn ToolPolicy>>,
+    pub approval_timeout: Duration,
+}
+
+impl std::fmt::Debug for StartSessionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StartSessionOptions")
+            .field("voice_override", &self.voice_override)
+            .field("initial_screen_active", &self.initial_screen_active)
+            .field("greet_on_connect", &self.greet_on_connect)
+            .field("guard_config", &self.guard_config)
+            .field("tool_policy", &self.tool_policy.as_ref().map(|_| "Some(ToolPolicy)"))
+            .field("approval_timeout", &self.approval_timeout)
+            .finish()
+    }
 }
 
 impl Default for StartSessionOptions {
@@ -44,6 +67,8 @@ impl Default for StartSessionOptions {
             initial_screen_active: true,
             greet_on_connect: true,
             guard_config: SessionGuardConfig::default(),
+            tool_policy: None,
+            approval_timeout: Duration::from_secs(DEFAULT_APPROVAL_TIMEOUT_SECS),
         }
     }
 }
@@ -60,6 +85,11 @@ pub enum SessionCommand {
     ScreenState {
         active: bool,
     },
+    ApprovalDecision {
+        request_id: u64,
+        approved: bool,
+    },
+    CancelActiveTools,
     Stop,
 }
 
@@ -75,6 +105,19 @@ pub enum SessionEvent {
         pcm_data: Bytes,
     },
     Activity(ServerActivity),
+    ApprovalRequired {
+        request_id: u64,
+        tool: String,
+        title: String,
+        summary: String,
+        detail: String,
+        reason: String,
+        timeout_secs: u64,
+    },
+    ApprovalResolved {
+        request_id: u64,
+        approved: bool,
+    },
     ToolError {
         tool: String,
         message: String,
@@ -129,6 +172,23 @@ impl SessionHandle {
     pub async fn send_screen_state(&self, active: bool) -> Result<()> {
         self.cmd_tx
             .send(SessionCommand::ScreenState { active })
+            .await
+            .context("session command channel closed")
+    }
+
+    pub async fn send_approval_decision(&self, request_id: u64, approved: bool) -> Result<()> {
+        self.cmd_tx
+            .send(SessionCommand::ApprovalDecision {
+                request_id,
+                approved,
+            })
+            .await
+            .context("session command channel closed")
+    }
+
+    pub async fn cancel_active_tools(&self) -> Result<()> {
+        self.cmd_tx
+            .send(SessionCommand::CancelActiveTools)
             .await
             .context("session command channel closed")
     }
@@ -197,6 +257,156 @@ struct ToolFinishedMsg {
     signature: Option<CallSignature>,
     post_action_frame: Option<ToolVisualFrame>,
     observation: Option<ToolObservation>,
+}
+
+struct ActiveToolMeta {
+    call_id: Option<String>,
+    tool_name: String,
+    scheduling: Option<FunctionResponseScheduling>,
+}
+
+struct PendingApproval {
+    session_gen: u64,
+    call: FunctionCall,
+    scheduling: Option<FunctionResponseScheduling>,
+    signature: Option<CallSignature>,
+    deadline: Instant,
+}
+
+fn clamped_approval_timeout(raw: Duration) -> Duration {
+    raw.clamp(
+        Duration::from_secs(MIN_APPROVAL_TIMEOUT_SECS),
+        Duration::from_secs(MAX_APPROVAL_TIMEOUT_SECS),
+    )
+}
+
+fn next_approval_deadline(pending: &HashMap<u64, PendingApproval>) -> Option<(u64, Instant)> {
+    pending
+        .iter()
+        .min_by_key(|(_, entry)| entry.deadline)
+        .map(|(&id, entry)| (id, entry.deadline))
+}
+
+async fn sleep_until_opt(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tool_execution(
+    call: FunctionCall,
+    scheduling: Option<FunctionResponseScheduling>,
+    signature: Option<CallSignature>,
+    tools: &Arc<ToolRegistry>,
+    session_state: &mut SessionState,
+    tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<JoinHandle<()>>,
+    active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
+    tool_done_tx: &mpsc::Sender<ToolFinishedMsg>,
+) {
+    let tools_clone = Arc::clone(tools);
+    let tool_done_tx = tool_done_tx.clone();
+    let session_gen = session_state.session_gen();
+
+    if tools.reports_busy_activity(&call.name) {
+        let label = tools.busy_status_text(&call.name).to_string();
+        let start_res = session_state.start_tool(call.id.clone(), call.name.clone(), label);
+        if let Some(replaced_id) = start_res.replaced_run_id {
+            active_tool_meta.remove(&replaced_id);
+            if let Some(old_handle) = tool_handles.remove(&replaced_id) {
+                old_handle.abort();
+            }
+        }
+
+        let run_id = start_res.run_id;
+        active_tool_meta.insert(
+            run_id,
+            ActiveToolMeta {
+                call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                scheduling,
+            },
+        );
+        let handle = tokio::spawn(async move {
+            let outcome = tools_clone.execute(&call).await;
+            let error_notice = if outcome.failed {
+                Some(tools_clone.error_notice_text(&call.name).to_string())
+            } else {
+                None
+            };
+            let payload = FunctionResponsePayload {
+                id: call.id,
+                name: call.name,
+                response: outcome.response,
+                scheduling,
+            };
+            let _ = tool_done_tx
+                .send(ToolFinishedMsg {
+                    session_gen,
+                    run_id: Some(run_id),
+                    payload,
+                    error_notice,
+                    failed: outcome.failed,
+                    signature,
+                    post_action_frame: outcome.post_action_frame,
+                    observation: outcome.observation,
+                })
+                .await;
+        });
+        tool_handles.insert(run_id, handle);
+    } else {
+        let handle = tokio::spawn(async move {
+            let outcome = tools_clone.execute(&call).await;
+            if outcome.failed {
+                tracing::debug!(
+                    tool = %call.name,
+                    response = %outcome.response,
+                    "Silent background tool execution failed"
+                );
+            }
+            let payload = FunctionResponsePayload {
+                id: call.id,
+                name: call.name,
+                response: outcome.response,
+                scheduling,
+            };
+            let _ = tool_done_tx
+                .send(ToolFinishedMsg {
+                    session_gen,
+                    run_id: None,
+                    payload,
+                    error_notice: None,
+                    failed: outcome.failed,
+                    signature,
+                    post_action_frame: outcome.post_action_frame,
+                    observation: outcome.observation,
+                })
+                .await;
+        });
+        silent_tool_handles.push(handle);
+    }
+}
+
+async fn reject_all_pending_approvals(
+    pending_approvals: &mut HashMap<u64, PendingApproval>,
+    event_tx: &mpsc::Sender<SessionEvent>,
+) -> Vec<PendingApproval> {
+    let entries: Vec<(u64, PendingApproval)> = pending_approvals.drain().collect();
+    let mut out = Vec::with_capacity(entries.len());
+    for (request_id, entry) in entries {
+        let _ = emit_event(
+            event_tx,
+            SessionEvent::ApprovalResolved {
+                request_id,
+                approved: false,
+            },
+        )
+        .await;
+        out.push(entry);
+    }
+    out
 }
 
 enum LoopStep {
@@ -433,18 +643,81 @@ async fn run_session_inner(
         latest_screen_active,
     );
     let mut session_guard = SessionGuard::new(opts.guard_config);
+    let mut active_tool_meta: HashMap<ToolRunId, ActiveToolMeta> = HashMap::new();
+    let mut pending_approvals: HashMap<u64, PendingApproval> = HashMap::new();
+    let mut next_approval_id: u64 = 1;
+    let approval_timeout = clamped_approval_timeout(opts.approval_timeout);
 
     loop {
+        let next_timeout = next_approval_deadline(&pending_approvals);
+        let next_timeout_at = next_timeout.map(|(_, at)| at);
         let step = tokio::select! {
             biased;
             _ = wait_for_shutdown(shutdown_rx) => {
+                let _ = reject_all_pending_approvals(&mut pending_approvals, event_tx).await;
+                active_tool_meta.clear();
                 LoopStep::Break
+            }
+            _ = sleep_until_opt(next_timeout_at) => {
+                if let Some((request_id, _)) = next_timeout
+                    && let Some(entry) = pending_approvals.remove(&request_id)
+                {
+                    session_state.remove_pending_approval(request_id);
+                    if let Some(sig) = entry.signature {
+                        let _ = session_guard.after_call(sig, false, None);
+                    }
+                    let payload = FunctionResponsePayload {
+                        id: entry.call.id,
+                        name: entry.call.name,
+                        response: json!({
+                            "error": "Tool approval timed out and was automatically denied.",
+                            "policy": {
+                                "action": "denied_by_user",
+                                "approved": false,
+                                "reason": "timeout",
+                                "instruction": "Do not retry automatically. Inform the user that the confirmation timed out."
+                            }
+                        }),
+                        scheduling: entry.scheduling,
+                    };
+                    if !emit_event(
+                        event_tx,
+                        SessionEvent::ApprovalResolved {
+                            request_id,
+                            approved: false,
+                        },
+                    )
+                    .await
+                    {
+                        LoopStep::Break
+                    } else if let Some(tx) = active_tx.as_mut()
+                        && let Err(err) = send_with_timeout(tx.send_tool_response(&[payload])).await
+                    {
+                        tracing::warn!(error = %err, "Failed to send timed-out approval toolResponse");
+                        LoopStep::Reconnect {
+                            immediate_first_attempt: false,
+                            emit_error_if_unresumable: true,
+                        }
+                    } else if !flush_activity(&mut session_state, event_tx).await {
+                        LoopStep::Break
+                    } else if session_state.should_reconnect_for_go_away() {
+                        LoopStep::Reconnect {
+                            immediate_first_attempt: true,
+                            emit_error_if_unresumable: true,
+                        }
+                    } else {
+                        LoopStep::Continue
+                    }
+                } else {
+                    LoopStep::Continue
+                }
             }
             tool_msg = tool_done_rx.recv() => {
                 match tool_msg {
                     Some(mut msg) => {
                         if let Some(run_id) = msg.run_id {
                             tool_handles.remove(&run_id);
+                            active_tool_meta.remove(&run_id);
                             if !session_state.finish_tool(msg.session_gen, run_id) {
                                 LoopStep::Continue
                             } else {
@@ -565,6 +838,12 @@ async fn run_session_inner(
                     &mut session_state,
                     &mut session_guard,
                     active_tx,
+                    tool_handles,
+                    silent_tool_handles,
+                    &mut active_tool_meta,
+                    &mut pending_approvals,
+                    &tool_done_tx,
+                    event_tx,
                 )
                 .await
             }
@@ -575,11 +854,16 @@ async fn run_session_inner(
                             events,
                             tools,
                             &session_cfg,
+                            opts.tool_policy.as_ref(),
+                            approval_timeout,
                             &mut session_state,
                             &mut session_guard,
                             active_tx,
                             tool_handles,
                             silent_tool_handles,
+                            &mut active_tool_meta,
+                            &mut pending_approvals,
+                            &mut next_approval_id,
                             &tool_done_tx,
                             event_tx,
                         )
@@ -620,6 +904,8 @@ async fn run_session_inner(
                     break;
                 }
 
+                let _ = reject_all_pending_approvals(&mut pending_approvals, event_tx).await;
+                active_tool_meta.clear();
                 match attempt_upstream_reconnect(
                     tools,
                     &mut session_cfg,
@@ -645,6 +931,7 @@ async fn run_session_inner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_command(
     cmd: Option<SessionCommand>,
     tools: &Arc<ToolRegistry>,
@@ -652,6 +939,12 @@ async fn handle_command(
     session_state: &mut SessionState,
     session_guard: &mut SessionGuard,
     active_tx: &mut Option<GeminiSender>,
+    tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<JoinHandle<()>>,
+    active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
+    pending_approvals: &mut HashMap<u64, PendingApproval>,
+    tool_done_tx: &mpsc::Sender<ToolFinishedMsg>,
+    event_tx: &mpsc::Sender<SessionEvent>,
 ) -> LoopStep {
     let Some(cmd) = cmd else {
         return LoopStep::Break;
@@ -662,7 +955,11 @@ async fn handle_command(
     };
 
     let write_res = match cmd {
-        SessionCommand::Stop => return LoopStep::Break,
+        SessionCommand::Stop => {
+            let _ = reject_all_pending_approvals(pending_approvals, event_tx).await;
+            active_tool_meta.clear();
+            return LoopStep::Break;
+        }
         SessionCommand::AudioPcm(pcm) => {
             if pcm.is_empty() {
                 Ok(())
@@ -703,6 +1000,115 @@ async fn handle_command(
                 Ok(())
             }
         }
+        SessionCommand::ApprovalDecision {
+            request_id,
+            approved,
+        } => {
+            let Some(entry) = pending_approvals.remove(&request_id) else {
+                return LoopStep::Continue;
+            };
+            session_state.remove_pending_approval(request_id);
+            if !emit_event(
+                event_tx,
+                SessionEvent::ApprovalResolved {
+                    request_id,
+                    approved,
+                },
+            )
+            .await
+            {
+                return LoopStep::Break;
+            }
+            if entry.session_gen != session_state.session_gen() {
+                if !flush_activity(session_state, event_tx).await {
+                    return LoopStep::Break;
+                }
+                return LoopStep::Continue;
+            }
+            if approved {
+                spawn_tool_execution(
+                    entry.call,
+                    entry.scheduling,
+                    entry.signature,
+                    tools,
+                    session_state,
+                    tool_handles,
+                    silent_tool_handles,
+                    active_tool_meta,
+                    tool_done_tx,
+                );
+                if !flush_activity(session_state, event_tx).await {
+                    return LoopStep::Break;
+                }
+                return LoopStep::Continue;
+            }
+            if let Some(sig) = entry.signature {
+                let _ = session_guard.after_call(sig, false, None);
+            }
+            let payload = FunctionResponsePayload {
+                id: entry.call.id,
+                name: entry.call.name,
+                response: json!({
+                    "error": "Tool execution was denied by the user.",
+                    "policy": {
+                        "action": "denied_by_user",
+                        "approved": false,
+                        "reason": "user_denied",
+                        "instruction": "Respect the user's decision. Do not retry this action."
+                    }
+                }),
+                scheduling: entry.scheduling,
+            };
+            let res = send_with_timeout(tx.send_tool_response(&[payload])).await;
+            if !flush_activity(session_state, event_tx).await {
+                return LoopStep::Break;
+            }
+            res
+        }
+        SessionCommand::CancelActiveTools => {
+            abort_all_tools(tool_handles, silent_tool_handles);
+            let mut cancelled_responses: Vec<FunctionResponsePayload> = Vec::new();
+            for (_, meta) in active_tool_meta.drain() {
+                cancelled_responses.push(FunctionResponsePayload {
+                    id: meta.call_id,
+                    name: meta.tool_name,
+                    response: json!({
+                        "error": "Tool execution was cancelled by the user.",
+                        "policy": {
+                            "action": "cancelled_by_user",
+                            "instruction": "Stop the current tool sequence and wait for the user's next instruction."
+                        }
+                    }),
+                    scheduling: meta.scheduling,
+                });
+            }
+            let dropped = reject_all_pending_approvals(pending_approvals, event_tx).await;
+            for entry in dropped {
+                cancelled_responses.push(FunctionResponsePayload {
+                    id: entry.call.id,
+                    name: entry.call.name,
+                    response: json!({
+                        "error": "Tool execution was cancelled by the user.",
+                        "policy": {
+                            "action": "cancelled_by_user",
+                            "instruction": "Stop the current tool sequence and wait for the user's next instruction."
+                        }
+                    }),
+                    scheduling: entry.scheduling,
+                });
+            }
+            session_state.clear_all_tools();
+            session_guard.on_user_input();
+            let res = if cancelled_responses.is_empty() {
+                Ok(())
+            } else {
+                send_with_timeout(tx.send_tool_response(&cancelled_responses)).await
+            };
+            if !flush_activity(session_state, event_tx).await {
+                return LoopStep::Break;
+            }
+            res
+        }
     };
 
     if let Err(err) = write_res {
@@ -721,11 +1127,16 @@ async fn handle_gemini_events(
     events: Vec<GeminiEvent>,
     tools: &Arc<ToolRegistry>,
     session_cfg: &GeminiSessionConfig,
+    tool_policy: Option<&Arc<dyn ToolPolicy>>,
+    approval_timeout: Duration,
     session_state: &mut SessionState,
     session_guard: &mut SessionGuard,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
     silent_tool_handles: &mut Vec<JoinHandle<()>>,
+    active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
+    pending_approvals: &mut HashMap<u64, PendingApproval>,
+    next_approval_id: &mut u64,
     tool_done_tx: &mpsc::Sender<ToolFinishedMsg>,
     event_tx: &mpsc::Sender<SessionEvent>,
 ) -> LoopStep {
@@ -819,79 +1230,77 @@ async fn handle_gemini_events(
                         None
                     };
 
-                    let tools_clone = Arc::clone(tools);
-                    let tool_done_tx = tool_done_tx.clone();
-                    let session_gen = session_state.session_gen();
-
-                    if tools.reports_busy_activity(&call.name) {
-                        let label = tools.busy_status_text(&call.name).to_string();
-                        let start_res =
-                            session_state.start_tool(call.id.clone(), call.name.clone(), label);
-                        if let Some(replaced_id) = start_res.replaced_run_id
-                            && let Some(old_handle) = tool_handles.remove(&replaced_id)
-                        {
-                            old_handle.abort();
-                        }
-
-                        let run_id = start_res.run_id;
-                        let handle = tokio::spawn(async move {
-                            let outcome = tools_clone.execute(&call).await;
-                            let error_notice = if outcome.failed {
-                                Some(tools_clone.error_notice_text(&call.name).to_string())
-                            } else {
-                                None
-                            };
-                            let payload = FunctionResponsePayload {
-                                id: call.id,
-                                name: call.name,
-                                response: outcome.response,
-                                scheduling,
-                            };
-                            let _ = tool_done_tx
-                                .send(ToolFinishedMsg {
-                                    session_gen,
-                                    run_id: Some(run_id),
-                                    payload,
-                                    error_notice,
-                                    failed: outcome.failed,
-                                    signature,
-                                    post_action_frame: outcome.post_action_frame,
-                                    observation: outcome.observation,
-                                })
-                                .await;
-                        });
-                        tool_handles.insert(run_id, handle);
-                    } else {
-                        let handle = tokio::spawn(async move {
-                            let outcome = tools_clone.execute(&call).await;
-                            if outcome.failed {
-                                tracing::debug!(
+                    if let Some(policy) = tool_policy {
+                        match policy.evaluate(&call.name, &call.args) {
+                            PolicyDecision::Allow { .. } => {}
+                            PolicyDecision::Deny(denial) => {
+                                tracing::warn!(
                                     tool = %call.name,
-                                    response = %outcome.response,
-                                    "Silent background tool execution failed"
+                                    code = denial.code,
+                                    "ToolPolicy denied tool call"
                                 );
+                                if let Some(sig) = signature {
+                                    let _ = session_guard.after_call(sig, true, None);
+                                }
+                                blocked_responses.push(FunctionResponsePayload {
+                                    id: call.id,
+                                    name: call.name,
+                                    response: denial.to_response_value(),
+                                    scheduling,
+                                });
+                                continue;
                             }
-                            let payload = FunctionResponsePayload {
-                                id: call.id,
-                                name: call.name,
-                                response: outcome.response,
-                                scheduling,
-                            };
-                            let _ = tool_done_tx
-                                .send(ToolFinishedMsg {
-                                    session_gen,
-                                    run_id: None,
-                                    payload,
-                                    error_notice: None,
-                                    failed: outcome.failed,
-                                    signature,
-                                    post_action_frame: outcome.post_action_frame,
-                                    observation: outcome.observation,
-                                })
-                                .await;
-                        });
-                        silent_tool_handles.push(handle);
+                            PolicyDecision::RequireApproval(proposal) => {
+                                let request_id = *next_approval_id;
+                                *next_approval_id = next_approval_id.wrapping_add(1).max(1);
+                                let timeout_secs = approval_timeout.as_secs().max(1);
+                                session_state.add_pending_approval(
+                                    request_id,
+                                    call.name.clone(),
+                                    proposal.title.clone(),
+                                );
+                                pending_approvals.insert(
+                                    request_id,
+                                    PendingApproval {
+                                        session_gen: session_state.session_gen(),
+                                        call: call.clone(),
+                                        scheduling,
+                                        signature,
+                                        deadline: Instant::now() + approval_timeout,
+                                    },
+                                );
+                                if !emit_event(
+                                    event_tx,
+                                    SessionEvent::ApprovalRequired {
+                                        request_id,
+                                        tool: call.name,
+                                        title: proposal.title,
+                                        summary: proposal.summary,
+                                        detail: proposal.detail,
+                                        reason: proposal.reason,
+                                        timeout_secs,
+                                    },
+                                )
+                                .await
+                                {
+                                    return LoopStep::Break;
+                                }
+                                continue;
+                            }
+                        }
                     }
+
+                    spawn_tool_execution(
+                        call,
+                        scheduling,
+                        signature,
+                        tools,
+                        session_state,
+                        tool_handles,
+                        silent_tool_handles,
+                        active_tool_meta,
+                        tool_done_tx,
+                    );
                 }
 
                 if !blocked_responses.is_empty()
@@ -908,8 +1317,40 @@ async fn handle_gemini_events(
             }
             GeminiEvent::ToolCallCancellation { ids } => {
                 for run_id in session_state.cancel_tools(&ids) {
+                    active_tool_meta.remove(&run_id);
                     if let Some(handle) = tool_handles.remove(&run_id) {
                         handle.abort();
+                    }
+                }
+                let trimmed_ids: Vec<&str> = ids
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let to_cancel: Vec<u64> = pending_approvals
+                    .iter()
+                    .filter(|(_, entry)| {
+                        entry
+                            .call
+                            .id
+                            .as_deref()
+                            .is_some_and(|cid| trimmed_ids.contains(&cid.trim()))
+                    })
+                    .map(|(&rid, _)| rid)
+                    .collect();
+                for request_id in to_cancel {
+                    pending_approvals.remove(&request_id);
+                    session_state.remove_pending_approval(request_id);
+                    if !emit_event(
+                        event_tx,
+                        SessionEvent::ApprovalResolved {
+                            request_id,
+                            approved: false,
+                        },
+                    )
+                    .await
+                    {
+                        return LoopStep::Break;
                     }
                 }
             }
@@ -2728,5 +3169,287 @@ mod tests {
 
         assert_eq!(busy_count.load(Ordering::SeqCst), 2);
         assert_eq!(silent_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn policy_deny_approve_reject_and_timeout_flows() {
+        use std::sync::atomic::AtomicUsize;
+        use crate::policy::{ApprovalProposal, PolicyDenial, RiskTier};
+
+        struct TestPolicy;
+        impl ToolPolicy for TestPolicy {
+            fn evaluate(&self, tool_name: &str, args: &Value) -> PolicyDecision {
+                match args.get("mode").and_then(Value::as_str) {
+                    Some("deny") => PolicyDecision::Deny(PolicyDenial::new("blocked", "no")),
+                    Some("approve") | Some("reject") | Some("timeout") => {
+                        PolicyDecision::RequireApproval(ApprovalProposal {
+                            risk_tier: RiskTier::Sensitive,
+                            title: format!("Approve {tool_name}"),
+                            summary: "Needs confirmation".to_string(),
+                            detail: tool_name.to_string(),
+                            reason: "test".to_string(),
+                        })
+                    }
+                    _ => PolicyDecision::Allow {
+                        tier: RiskTier::ReadOnly,
+                    },
+                }
+            }
+        }
+
+        struct CounterTool(Arc<AtomicUsize>);
+        impl Tool for CounterTool {
+            fn name(&self) -> &'static str {
+                "gated_tool"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "gated_tool".to_string(),
+                    description: "gated".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                    behavior: Some(FunctionBehavior::Blocking),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    ToolOutcome::ok(json!({ "ok": true }))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let responses_srv = Arc::clone(&responses);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _setup = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into()))
+                .await
+                .unwrap();
+
+            for (id, mode) in [
+                ("c1", "deny"),
+                ("c2", "approve"),
+                ("c3", "reject"),
+                ("c4", "timeout"),
+            ] {
+                ws.send(Message::Text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{
+                                "id": id,
+                                "name": "gated_tool",
+                                "args": { "mode": mode }
+                            }]
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+
+                let msg = ws.next().await.unwrap().unwrap();
+                let parsed: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+                responses_srv.lock().await.push(parsed);
+            }
+            let _ = ws.next().await;
+        });
+
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(CounterTool(Arc::clone(&exec_count))).unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                tool_policy: Some(Arc::new(TestPolicy)),
+                approval_timeout: Duration::from_secs(5),
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+        // c2 -> approve
+        let req2 = loop {
+            if let SessionEvent::ApprovalRequired { request_id, .. } = recv_event(&mut rx).await {
+                break request_id;
+            }
+        };
+        handle.send_approval_decision(req2, true).await.unwrap();
+        let resolved2 = loop {
+            if let SessionEvent::ApprovalResolved {
+                request_id,
+                approved,
+            } = recv_event(&mut rx).await
+            {
+                break (request_id, approved);
+            }
+        };
+        assert_eq!(resolved2, (req2, true));
+
+        // c3 -> reject
+        let req3 = loop {
+            if let SessionEvent::ApprovalRequired { request_id, .. } = recv_event(&mut rx).await {
+                break request_id;
+            }
+        };
+        handle.send_approval_decision(req3, false).await.unwrap();
+        let resolved3 = loop {
+            if let SessionEvent::ApprovalResolved {
+                request_id,
+                approved,
+            } = recv_event(&mut rx).await
+            {
+                break (request_id, approved);
+            }
+        };
+        assert_eq!(resolved3, (req3, false));
+
+        // c4 -> timeout (clamped min is 5s)
+        let req4 = loop {
+            if let SessionEvent::ApprovalRequired { request_id, .. } = recv_event(&mut rx).await {
+                break request_id;
+            }
+        };
+        let resolved4 = tokio::time::timeout(Duration::from_secs(7), async {
+            loop {
+                if let Some(SessionEvent::ApprovalResolved {
+                    request_id,
+                    approved,
+                }) = rx.recv().await
+                {
+                    break (request_id, approved);
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for approval auto-deny");
+        assert_eq!(resolved4, (req4, false));
+
+        // Give server a moment to record final response before stop
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.request_stop();
+        let _ = join.await;
+        let _ = server.await;
+
+        assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+        let recorded = responses.lock().await;
+        assert_eq!(recorded.len(), 4);
+        assert_eq!(
+            recorded[0]["toolResponse"]["functionResponses"][0]["response"]["policy"]["action"],
+            "deny"
+        );
+        assert_eq!(
+            recorded[1]["toolResponse"]["functionResponses"][0]["response"]["ok"],
+            true
+        );
+        assert_eq!(
+            recorded[2]["toolResponse"]["functionResponses"][0]["response"]["policy"]["action"],
+            "denied_by_user"
+        );
+        assert_eq!(
+            recorded[3]["toolResponse"]["functionResponses"][0]["response"]["policy"]["reason"],
+            "timeout"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_active_tools_aborts_slow_tool_and_sends_cancelled_response() {
+        struct SlowTool;
+        impl Tool for SlowTool {
+            fn name(&self) -> &'static str {
+                "slow_tool"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "slow_tool".to_string(),
+                    description: "slow".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                    behavior: Some(FunctionBehavior::Blocking),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    ToolOutcome::ok(json!({ "ok": true }))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(tokio::sync::Mutex::new(None::<Value>));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _setup = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into()))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [{
+                            "id": "slow-1",
+                            "name": "slow_tool",
+                            "args": {}
+                        }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            *captured_srv.lock().await =
+                Some(serde_json::from_str(&msg.into_text().unwrap()).unwrap());
+            let _ = ws.next().await;
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(SlowTool).unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(a) if a.state == crate::state::ServerActivityState::ToolRunning
+        ));
+
+        handle.cancel_active_tools().await.unwrap();
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.request_stop();
+        let _ = join.await;
+        let _ = server.await;
+
+        let val = captured.lock().await.clone().expect("expected cancelled response");
+        assert_eq!(
+            val["toolResponse"]["functionResponses"][0]["response"]["policy"]["action"],
+            "cancelled_by_user"
+        );
     }
 }

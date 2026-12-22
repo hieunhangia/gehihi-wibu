@@ -470,6 +470,8 @@ pub async fn run_controller_loop(
                         },
                     )
                 }
+                Some(SessionEvent::ApprovalRequired { .. })
+                | Some(SessionEvent::ApprovalResolved { .. }) => RuntimeStep::Continue,
                 Some(SessionEvent::ToolError { message, .. }) => {
                     emit_ui_event(
                         &event_tx,
@@ -979,6 +981,7 @@ async fn start_runtime(
             initial_screen_active,
             greet_on_connect: app_cfg.gemini_greet_on_connect,
             guard_config: app_cfg.session_guard,
+            ..Default::default()
         },
     );
     tracing::debug!(run_id, "start_runtime: session spawned");

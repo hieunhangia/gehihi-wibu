@@ -19,6 +19,7 @@ pub enum UiStatusKind {
     Listening,
     Muted,
     Speaking,
+    AwaitingApproval,
     ToolRunning,
     Thinking,
 }
@@ -167,6 +168,14 @@ impl DesktopUiState {
                         kind: UiStatusKind::Speaking,
                         tone: UiStatusTone::Speaking,
                         status_text: "Trợ lý đang trả lời...",
+                    };
+                }
+
+                if self.server_activity.state == ServerActivityState::AwaitingApproval {
+                    return UiStatusView {
+                        kind: UiStatusKind::AwaitingApproval,
+                        tone: UiStatusTone::Connecting,
+                        status_text: "Chờ bạn xác nhận...",
                     };
                 }
 

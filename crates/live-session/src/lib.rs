@@ -1,4 +1,5 @@
 pub mod guard;
+pub mod policy;
 pub mod prompt;
 pub mod runner;
 pub mod state;
@@ -11,6 +12,10 @@ pub use guard::{
     DEFAULT_MAX_TOOL_CALLS_PER_TURN, GuardBlock, GuardBlockReason, MAX_MAX_TOOL_CALLS_PER_TURN,
     MIN_MAX_TOOL_CALLS_PER_TURN, PreCallDecision, SessionGuard, SessionGuardConfig,
     inject_guardrail_warning,
+};
+pub use policy::{
+    AllowAllPolicy, ApprovalProposal, DEFAULT_APPROVAL_TIMEOUT_SECS, MAX_APPROVAL_TIMEOUT_SECS,
+    MIN_APPROVAL_TIMEOUT_SECS, PolicyDecision, PolicyDenial, RiskTier, ToolPolicy,
 };
 pub use prompt::{
     BASE_SYSTEM_INSTRUCTION, INITIAL_GREETING_TRIGGER, build_effective_system_instruction,

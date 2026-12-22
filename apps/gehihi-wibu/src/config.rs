@@ -288,6 +288,7 @@ impl AppConfig {
             available_animation_clips,
             vlm: self.vlm.clone(),
             enabled_tools: self.enabled_tools.clone(),
+            self_window_region: None,
         }
     }
 }

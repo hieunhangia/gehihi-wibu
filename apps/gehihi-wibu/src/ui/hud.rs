@@ -121,6 +121,7 @@ pub fn compact_status_label(kind: UiStatusKind) -> &'static str {
         UiStatusKind::Listening => "Đang nghe",
         UiStatusKind::Muted => "Tắt mic",
         UiStatusKind::Speaking => "Đang nói",
+        UiStatusKind::AwaitingApproval => "Chờ duyệt",
         UiStatusKind::ToolRunning => "Đang xử lý",
         UiStatusKind::Thinking => "Suy nghĩ...",
     }
