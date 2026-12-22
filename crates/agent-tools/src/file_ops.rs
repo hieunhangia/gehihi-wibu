@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -87,17 +87,25 @@ fn execute_blocking(
         FileAction::Read => {
             let meta = fs::metadata(&path)
                 .map_err(|err| format!("Failed to stat '{path_str}': {err}"))?;
-            if meta.is_dir() {
-                return Err(format!("Path '{path_str}' is a directory, not a file."));
+            if !meta.is_file() {
+                return Err(format!("Path '{path_str}' is not a regular file."));
             }
             if meta.len() > MAX_FILE_READ_BYTES {
                 return Err(format!(
-                    "File '{path_str}' is too large ({} bytes, max {MAX_FILE_READ_BYTES} bytes).",
-                    meta.len()
+                    "File '{path_str}' exceeds maximum readable size of {MAX_FILE_READ_BYTES} bytes."
                 ));
             }
-            let bytes = fs::read(&path)
+            let file = fs::File::open(&path)
+                .map_err(|err| format!("Failed to open '{path_str}': {err}"))?;
+            let mut bytes = Vec::new();
+            file.take(MAX_FILE_READ_BYTES + 1)
+                .read_to_end(&mut bytes)
                 .map_err(|err| format!("Failed to read '{path_str}': {err}"))?;
+            if bytes.len() as u64 > MAX_FILE_READ_BYTES {
+                return Err(format!(
+                    "File '{path_str}' exceeds maximum readable size of {MAX_FILE_READ_BYTES} bytes."
+                ));
+            }
             let bytes_len = bytes.len();
             let text = String::from_utf8(bytes)
                 .map_err(|_| "File is not valid UTF-8 text.".to_string())?;
@@ -600,5 +608,24 @@ mod tests {
             let outcome = tool.execute(&bad).await;
             assert!(outcome.failed, "expected error for {bad}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_rejects_special_file_dev_zero_immediately() {
+        let tool = FileOpsTool::new();
+        let outcome = tool
+            .execute(&json!({
+                "action": "read",
+                "path": "/dev/zero"
+            }))
+            .await;
+        assert!(outcome.failed);
+        assert!(
+            outcome.response["error"]
+                .as_str()
+                .unwrap()
+                .contains("not a regular file")
+        );
     }
 }

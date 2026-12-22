@@ -30,11 +30,12 @@ const DRAG_STEP_DELAY: Duration = Duration::from_millis(15);
 
 fn primary_monitor() -> Result<Monitor> {
     let monitors = Monitor::all().context("failed to enumerate Windows monitors")?;
-    monitors
-        .into_iter()
-        .find(|m| m.is_primary().unwrap_or(false))
-        .or_else(|| Monitor::all().ok().and_then(|list| list.into_iter().next()))
-        .context("no Windows monitor available")
+    let mut iter = monitors.into_iter();
+    let first = iter.next().context("no Windows monitor available")?;
+    if first.is_primary().unwrap_or(false) {
+        return Ok(first);
+    }
+    Ok(iter.find(|m| m.is_primary().unwrap_or(false)).unwrap_or(first))
 }
 
 fn primary_monitor_rect() -> Result<ScreenRect> {

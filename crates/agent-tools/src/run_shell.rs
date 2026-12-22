@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -20,6 +21,8 @@ pub const MAX_SHELL_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_SHELL_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_SHELL_OUTPUT_CHARS: usize = 8_000;
 const MAX_PIPE_CAPTURE_BYTES: usize = 256 * 1024;
+const REDACTED_CHILD_ENV_VARS: &[&str] = &["GEMINI_API_KEY", "TAVILY_API_KEY", "VLM_API_KEY"];
+const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 const RUN_SHELL_SYSTEM_INSTRUCTION: &str = "\
 Chỉ gọi run_shell khi người dùng trực tiếp yêu cầu chạy lệnh terminal hoặc cần kiểm tra hệ thống để thực hiện yêu cầu của họ; \
@@ -35,31 +38,83 @@ impl RunShellTool {
     }
 }
 
-async fn read_pipe_bounded<R: AsyncRead + Unpin>(mut reader: R) -> (Vec<u8>, bool) {
-    let mut captured = Vec::new();
-    let mut truncated = false;
+type PipeState = Arc<Mutex<(Vec<u8>, bool)>>;
+type PipeTask = (tokio::task::JoinHandle<()>, PipeState);
+
+fn build_shell_command(command: &str, cwd: Option<&str>) -> Command {
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+
+    for var in REDACTED_CHILD_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    cmd
+}
+
+async fn read_pipe_bounded<R: AsyncRead + Unpin>(mut reader: R, state: PipeState) {
     let mut buf = [0u8; 8192];
 
     loop {
         match reader.read(&mut buf).await {
             Ok(0) => break,
             Ok(n) => {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let (captured, truncated) = &mut *guard;
                 if captured.len() < MAX_PIPE_CAPTURE_BYTES {
                     let remaining = MAX_PIPE_CAPTURE_BYTES - captured.len();
                     let take = n.min(remaining);
                     captured.extend_from_slice(&buf[..take]);
                     if take < n {
-                        truncated = true;
+                        *truncated = true;
                     }
                 } else {
-                    truncated = true;
+                    *truncated = true;
                 }
             }
             Err(_) => break,
         }
     }
+}
 
+async fn await_pipe_bounded(pipe: Option<PipeTask>, drain_timeout: Duration) -> (Vec<u8>, bool) {
+    let Some((mut handle, state)) = pipe else {
+        return (Vec::new(), false);
+    };
+    let timed_out = tokio::time::timeout(drain_timeout, &mut handle)
+        .await
+        .is_err();
+    if timed_out {
+        handle.abort();
+        let _ = handle.await;
+    }
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let captured = std::mem::take(&mut guard.0);
+    let truncated = guard.1 || timed_out;
     (captured, truncated)
+}
+
+async fn abort_pipe(pipe: Option<PipeTask>) {
+    if let Some((handle, _)) = pipe {
+        handle.abort();
+        let _ = handle.await;
+    }
 }
 
 fn truncate_output_chars(bytes: &[u8], pipe_truncated: bool) -> (String, bool) {
@@ -184,26 +239,7 @@ impl Tool for RunShellTool {
                 }
             };
 
-            #[cfg(target_os = "windows")]
-            let mut cmd = {
-                let mut c = Command::new("cmd");
-                c.args(["/C", command]);
-                c
-            };
-            #[cfg(not(target_os = "windows"))]
-            let mut cmd = {
-                let mut c = Command::new("sh");
-                c.args(["-c", command]);
-                c
-            };
-
-            if let Some(dir) = cwd.as_deref() {
-                cmd.current_dir(dir);
-            }
-            cmd.stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
+            let mut cmd = build_shell_command(command, cwd.as_deref());
 
             let mut child = match cmd.spawn() {
                 Ok(child) => child,
@@ -213,15 +249,18 @@ impl Tool for RunShellTool {
                 }
             };
 
-            let stdout_handle = child
-                .stdout
-                .take()
-                .map(|out| tokio::spawn(read_pipe_bounded(out)));
-            let stderr_handle = child
-                .stderr
-                .take()
-                .map(|err| tokio::spawn(read_pipe_bounded(err)));
+            let stdout_pipe = child.stdout.take().map(|out| {
+                let state: PipeState = Arc::new(Mutex::new((Vec::new(), false)));
+                let handle = tokio::spawn(read_pipe_bounded(out, Arc::clone(&state)));
+                (handle, state)
+            });
+            let stderr_pipe = child.stderr.take().map(|err| {
+                let state: PipeState = Arc::new(Mutex::new((Vec::new(), false)));
+                let handle = tokio::spawn(read_pipe_bounded(err, Arc::clone(&state)));
+                (handle, state)
+            });
 
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             let wait_result =
                 tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await;
 
@@ -229,37 +268,27 @@ impl Tool for RunShellTool {
                 Err(_) => {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    if let Some(h) = stdout_handle {
-                        h.abort();
-                        let _ = h.await;
-                    }
-                    if let Some(h) = stderr_handle {
-                        h.abort();
-                        let _ = h.await;
-                    }
+                    abort_pipe(stdout_pipe).await;
+                    abort_pipe(stderr_pipe).await;
                     ToolOutcome::err(format!("Command timed out after {timeout_ms} ms."))
                 }
                 Ok(Err(err)) => {
-                    if let Some(h) = stdout_handle {
-                        h.abort();
-                        let _ = h.await;
-                    }
-                    if let Some(h) = stderr_handle {
-                        h.abort();
-                        let _ = h.await;
-                    }
+                    abort_pipe(stdout_pipe).await;
+                    abort_pipe(stderr_pipe).await;
                     tracing::warn!(error = %err, "run_shell failed while waiting for command");
                     ToolOutcome::err(format!("Failed while waiting for shell command: {err}"))
                 }
                 Ok(Ok(status)) => {
-                    let (stdout_bytes, stdout_pipe_truncated) = match stdout_handle {
-                        Some(h) => h.await.unwrap_or_default(),
-                        None => (Vec::new(), false),
-                    };
-                    let (stderr_bytes, stderr_pipe_truncated) = match stderr_handle {
-                        Some(h) => h.await.unwrap_or_default(),
-                        None => (Vec::new(), false),
-                    };
+                    let drain_timeout = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(POST_EXIT_PIPE_DRAIN_TIMEOUT);
+                    let (
+                        (stdout_bytes, stdout_pipe_truncated),
+                        (stderr_bytes, stderr_pipe_truncated),
+                    ) = tokio::join!(
+                        await_pipe_bounded(stdout_pipe, drain_timeout),
+                        await_pipe_bounded(stderr_pipe, drain_timeout),
+                    );
 
                     let (stdout, stdout_truncated) =
                         truncate_output_chars(&stdout_bytes, stdout_pipe_truncated);
@@ -483,5 +512,44 @@ mod tests {
             let outcome = tool.execute(&bad).await;
             assert!(outcome.failed, "expected error for {bad}");
         }
+    }
+
+    #[test]
+    fn build_shell_command_strips_secret_env_vars() {
+        let cmd = build_shell_command("echo ok", None);
+        let envs: Vec<_> = cmd.as_std().get_envs().collect();
+        for key in REDACTED_CHILD_ENV_VARS {
+            assert!(
+                envs.iter().any(|(k, v)| *k == *key && v.is_none()),
+                "expected {key} to be removed from child env"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn background_grandchild_holding_stdout_does_not_hang() {
+        let tool = RunShellTool::new();
+        let started = Instant::now();
+        let outcome = tool
+            .execute(&json!({
+                "command": "echo done; (sleep 5) &",
+                "timeout_ms": 4_000
+            }))
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(!outcome.failed, "unexpected failure: {}", outcome.response);
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "expected prompt return, took {elapsed:?}"
+        );
+        assert!(
+            outcome.response["stdout"]
+                .as_str()
+                .unwrap()
+                .contains("done")
+        );
+        assert_eq!(outcome.response["stdout_truncated"], json!(true));
     }
 }

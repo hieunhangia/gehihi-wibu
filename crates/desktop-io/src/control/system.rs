@@ -3,7 +3,11 @@
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+#[cfg(any(target_os = "linux", test))]
 use serde_json::Value;
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const REDACTED_CHILD_ENV_VARS: &[&str] = &["GEMINI_API_KEY", "TAVILY_API_KEY", "VLM_API_KEY"];
 
 pub const MAX_URL_CHARS: usize = 2_048;
 pub const MAX_APP_CHARS: usize = 256;
@@ -136,6 +140,20 @@ pub fn parse_win32_hwnd_id(raw: &str) -> Result<isize> {
     Ok(val as isize)
 }
 
+/// Returns `true` only when `app` is a safe bare command or desktop ID for shell/launcher fallbacks.
+pub(crate) fn is_safe_launcher_fallback_name(app: &str) -> bool {
+    if app.is_empty() || app.starts_with('-') || app.contains("..") {
+        return false;
+    }
+    app.chars().all(|c| {
+        !c.is_control()
+            && !c.is_whitespace()
+            && !matches!(c, '/' | '\\' | ':')
+            && (c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_hyprland_clients(json_str: &str) -> Result<Vec<WindowInfo>> {
     let val: Value = serde_json::from_str(json_str)?;
     let Some(arr) = val.as_array() else {
@@ -176,6 +194,7 @@ pub(crate) fn parse_hyprland_clients(json_str: &str) -> Result<Vec<WindowInfo>> 
     Ok(windows)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn collect_sway_windows(node: &Value, out: &mut Vec<WindowInfo>) {
     let node_type = node.get("type").and_then(Value::as_str).unwrap_or("");
     if matches!(node_type, "con" | "floating_con") {
@@ -227,6 +246,7 @@ fn collect_sway_windows(node: &Value, out: &mut Vec<WindowInfo>) {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_sway_tree(json_str: &str) -> Result<Vec<WindowInfo>> {
     let root: Value = serde_json::from_str(json_str)?;
     let mut windows = Vec::new();
@@ -234,6 +254,7 @@ pub(crate) fn parse_sway_tree(json_str: &str) -> Result<Vec<WindowInfo>> {
     Ok(windows)
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn parse_niri_windows(json_str: &str) -> Result<Vec<WindowInfo>> {
     let val: Value = serde_json::from_str(json_str)?;
     let Some(arr) = val.as_array() else {
@@ -291,9 +312,9 @@ mod linux_impl {
     use anyhow::{Context, Result, bail};
 
     use super::{
-        TargetOpenerPort, WindowControlPort, WindowInfo, parse_hyprland_clients,
-        parse_niri_windows, parse_sway_tree, validate_http_url, validate_launch_app,
-        validate_wayland_window_id,
+        REDACTED_CHILD_ENV_VARS, TargetOpenerPort, WindowControlPort, WindowInfo,
+        is_safe_launcher_fallback_name, parse_hyprland_clients, parse_niri_windows,
+        parse_sway_tree, validate_http_url, validate_launch_app, validate_wayland_window_id,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,8 +354,11 @@ mod linux_impl {
     }
 
     fn spawn_detached(program: &str, args: &[String]) -> std::io::Result<()> {
-        Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        for key in REDACTED_CHILD_ENV_VARS {
+            cmd.env_remove(key);
+        }
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -388,7 +412,11 @@ mod linux_impl {
             let (app, args) = validate_launch_app(app, args)?;
             match spawn_detached(&app, &args) {
                 Ok(()) => Ok(()),
-                Err(err) if err.kind() == ErrorKind::NotFound && args.is_empty() => {
+                Err(err)
+                    if err.kind() == ErrorKind::NotFound
+                        && args.is_empty()
+                        && is_safe_launcher_fallback_name(&app) =>
+                {
                     spawn_detached("gtk-launch", &[app])
                         .context("Failed to launch application via gtk-launch fallback")
                 }
@@ -496,7 +524,8 @@ mod windows_impl {
     };
 
     use super::{
-        TargetOpenerPort, WindowControlPort, WindowInfo, parse_win32_hwnd_id, validate_http_url,
+        REDACTED_CHILD_ENV_VARS, TargetOpenerPort, WindowControlPort, WindowInfo,
+        is_safe_launcher_fallback_name, parse_win32_hwnd_id, validate_http_url,
         validate_launch_app,
     };
 
@@ -539,12 +568,14 @@ mod windows_impl {
         if title_len <= 0 {
             return 1;
         }
-        let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+        let title_len = (title_len as usize).min(title_buf.len());
+        let title = String::from_utf16_lossy(&title_buf[..title_len]);
         let mut class_buf = [0u16; 256];
         let class_len =
             unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
         let app_id = if class_len > 0 {
-            String::from_utf16_lossy(&class_buf[..class_len as usize])
+            let class_len = (class_len as usize).min(class_buf.len());
+            String::from_utf16_lossy(&class_buf[..class_len])
         } else {
             String::new()
         };
@@ -567,7 +598,11 @@ mod windows_impl {
 
         fn launch_app(&self, app: &str, args: &[String]) -> Result<()> {
             let (app, args) = validate_launch_app(app, args)?;
-            match Command::new(&app)
+            let mut cmd = Command::new(&app);
+            for key in REDACTED_CHILD_ENV_VARS {
+                cmd.env_remove(key);
+            }
+            match cmd
                 .args(&args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -575,7 +610,11 @@ mod windows_impl {
                 .spawn()
             {
                 Ok(_) => Ok(()),
-                Err(err) if err.kind() == ErrorKind::NotFound && args.is_empty() => {
+                Err(err)
+                    if err.kind() == ErrorKind::NotFound
+                        && args.is_empty()
+                        && is_safe_launcher_fallback_name(&app) =>
+                {
                     shell_execute_open(&app)
                 }
                 Err(err) => Err(err).with_context(|| format!("Failed to launch '{app}'")),
@@ -757,6 +796,36 @@ mod tests {
         assert!(
             validate_launch_app("app", &["x".repeat(MAX_APP_ARG_CHARS + 1)]).is_err()
         );
+    }
+
+    #[test]
+    fn is_safe_launcher_fallback_name_accepts_app_ids_and_rejects_unsafe_inputs() {
+        for ok in ["firefox", "org.mozilla.firefox", "notepad", "my-app_2"] {
+            assert!(
+                is_safe_launcher_fallback_name(ok),
+                "expected safe fallback name for {ok:?}"
+            );
+        }
+        for bad in [
+            "",
+            "-x",
+            "--help",
+            "file:///etc/passwd",
+            "ms-msdt:/id",
+            r"C:\Windows\cmd.exe",
+            r"\\server\share\a.exe",
+            "../evil",
+            "foo/bar",
+            "a b",
+            "app\tname",
+            "app\n",
+            "foo;bar",
+        ] {
+            assert!(
+                !is_safe_launcher_fallback_name(bad),
+                "expected unsafe fallback name rejection for {bad:?}"
+            );
+        }
     }
 
     #[test]
