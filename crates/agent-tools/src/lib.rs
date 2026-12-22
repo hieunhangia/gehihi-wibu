@@ -1,6 +1,10 @@
 pub mod avatar_state;
+pub mod click_screen;
 pub mod clipboard;
+pub mod drag_screen;
+pub mod grounding;
 pub mod press_hotkey;
+pub mod scroll_screen;
 pub mod type_text;
 pub mod wait;
 pub mod web_search;
@@ -14,8 +18,12 @@ use tavily_client::TavilyClient;
 use tokio::sync::broadcast;
 
 pub use avatar_state::{SET_AVATAR_STATE_TOOL_NAME, SetAvatarStateTool};
+pub use click_screen::{CLICK_SCREEN_TOOL_NAME, ClickScreenTool};
 pub use clipboard::{CLIPBOARD_TOOL_NAME, ClipboardTool};
+pub use drag_screen::{DRAG_SCREEN_TOOL_NAME, DragScreenTool};
+pub use grounding::{ScreenGrounder, VlmScreenGrounder};
 pub use press_hotkey::{PRESS_HOTKEY_TOOL_NAME, PressHotkeyTool};
+pub use scroll_screen::{SCROLL_SCREEN_TOOL_NAME, ScrollScreenTool};
 pub use type_text::{TYPE_TEXT_BUSY_STATUS_TEXT, TYPE_TEXT_TOOL_NAME, TypeTextTool};
 pub use wait::{WAIT_TOOL_NAME, WaitTool};
 pub use web_search::{WEB_SEARCH_TOOL_NAME, WebSearchTool};
@@ -92,8 +100,24 @@ impl BuiltinToolBundle {
 
 /// Build a `ToolRegistry` populated with all enabled built-in desktop agent tools.
 pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBundle> {
-    if let Some(vlm_cfg) = &config.vlm {
-        let _vlm_client = vlm_client::VlmClient::new(vlm_cfg.clone())?;
+    let vlm_grounder: Option<Arc<dyn ScreenGrounder>> = match &config.vlm {
+        Some(vlm_cfg) => {
+            let client = vlm_client::VlmClient::new(vlm_cfg.clone())?;
+            Some(Arc::new(VlmScreenGrounder::new(client)))
+        }
+        None => None,
+    };
+
+    let has_click = config.enabled_tools.click_screen && vlm_grounder.is_some();
+    let has_drag = config.enabled_tools.drag_screen && vlm_grounder.is_some();
+    let has_scroll = config.enabled_tools.scroll_screen;
+
+    if (config.enabled_tools.click_screen || config.enabled_tools.drag_screen)
+        && vlm_grounder.is_none()
+    {
+        tracing::info!(
+            "Skipping VLM pointer tools (click_screen/drag_screen) because VLM grounding is not configured"
+        );
     }
 
     let mut registry = ToolRegistry::new();
@@ -105,7 +129,10 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
     }
     let needs_control = config.enabled_tools.type_text
         || config.enabled_tools.press_hotkey
-        || config.enabled_tools.clipboard;
+        || config.enabled_tools.clipboard
+        || has_click
+        || has_scroll
+        || has_drag;
     if needs_control {
         let control_ports = desktop_io::control::create_platform_control_ports();
         let input_lock = Arc::new(tokio::sync::Mutex::new(()));
@@ -125,6 +152,30 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
         if config.enabled_tools.clipboard {
             registry.register(ClipboardTool::with_exec_lock(
                 Arc::clone(&control_ports.clipboard),
+                Arc::clone(&input_lock),
+            ))?;
+        }
+        if has_click && let Some(grounder) = vlm_grounder.as_ref() {
+            registry.register(ClickScreenTool::with_exec_lock(
+                Arc::clone(grounder),
+                Arc::clone(&control_ports.snapshot),
+                Arc::clone(&control_ports.pointer),
+                Arc::clone(&input_lock),
+            ))?;
+        }
+        if has_scroll {
+            registry.register(ScrollScreenTool::with_exec_lock(
+                vlm_grounder.clone(),
+                Arc::clone(&control_ports.snapshot),
+                Arc::clone(&control_ports.pointer),
+                Arc::clone(&input_lock),
+            ))?;
+        }
+        if has_drag && let Some(grounder) = vlm_grounder.as_ref() {
+            registry.register(DragScreenTool::with_exec_lock(
+                Arc::clone(grounder),
+                Arc::clone(&control_ports.snapshot),
+                Arc::clone(&control_ports.pointer),
                 Arc::clone(&input_lock),
             ))?;
         }
@@ -160,10 +211,13 @@ mod tests {
     fn build_builtin_tools_with_and_without_tavily_key() {
         let without_search = build_builtin_tools(&BuiltinToolsConfig::default()).unwrap();
         assert!(!without_search.registry.is_empty());
-        assert_eq!(without_search.registry.len(), 5);
+        assert_eq!(without_search.registry.len(), 6);
         assert!(without_search.registry.contains(TYPE_TEXT_TOOL_NAME));
         assert!(without_search.registry.contains(PRESS_HOTKEY_TOOL_NAME));
         assert!(without_search.registry.contains(CLIPBOARD_TOOL_NAME));
+        assert!(without_search.registry.contains(SCROLL_SCREEN_TOOL_NAME));
+        assert!(!without_search.registry.contains(CLICK_SCREEN_TOOL_NAME));
+        assert!(!without_search.registry.contains(DRAG_SCREEN_TOOL_NAME));
         assert!(without_search.registry.contains(WAIT_TOOL_NAME));
         assert!(without_search.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
         assert!(!without_search.registry.contains(WEB_SEARCH_TOOL_NAME));
@@ -190,6 +244,7 @@ mod tests {
                 TYPE_TEXT_TOOL_NAME,
                 PRESS_HOTKEY_TOOL_NAME,
                 CLIPBOARD_TOOL_NAME,
+                SCROLL_SCREEN_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -201,11 +256,12 @@ mod tests {
         })
         .unwrap();
         assert!(!with_search.registry.is_empty());
-        assert_eq!(with_search.registry.len(), 6);
+        assert_eq!(with_search.registry.len(), 7);
         assert!(with_search.registry.contains(WEB_SEARCH_TOOL_NAME));
         assert!(with_search.registry.contains(TYPE_TEXT_TOOL_NAME));
         assert!(with_search.registry.contains(PRESS_HOTKEY_TOOL_NAME));
         assert!(with_search.registry.contains(CLIPBOARD_TOOL_NAME));
+        assert!(with_search.registry.contains(SCROLL_SCREEN_TOOL_NAME));
         assert!(with_search.registry.contains(WAIT_TOOL_NAME));
         assert!(with_search.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
         let _rx = with_search.subscribe_avatar_state();
@@ -216,6 +272,7 @@ mod tests {
                 TYPE_TEXT_TOOL_NAME,
                 PRESS_HOTKEY_TOOL_NAME,
                 CLIPBOARD_TOOL_NAME,
+                SCROLL_SCREEN_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -285,6 +342,9 @@ mod tests {
                 press_hotkey: false,
                 clipboard: false,
                 wait: false,
+                click_screen: false,
+                scroll_screen: false,
+                drag_screen: false,
                 ..Default::default()
             },
             ..Default::default()
@@ -296,6 +356,9 @@ mod tests {
         assert!(!bundle.registry.contains(TYPE_TEXT_TOOL_NAME));
         assert!(!bundle.registry.contains(PRESS_HOTKEY_TOOL_NAME));
         assert!(!bundle.registry.contains(CLIPBOARD_TOOL_NAME));
+        assert!(!bundle.registry.contains(SCROLL_SCREEN_TOOL_NAME));
+        assert!(!bundle.registry.contains(CLICK_SCREEN_TOOL_NAME));
+        assert!(!bundle.registry.contains(DRAG_SCREEN_TOOL_NAME));
         assert!(!bundle.registry.contains(WAIT_TOOL_NAME));
         assert!(!bundle.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
 
@@ -326,6 +389,7 @@ mod tests {
                 TYPE_TEXT_TOOL_NAME,
                 PRESS_HOTKEY_TOOL_NAME,
                 CLIPBOARD_TOOL_NAME,
+                SCROLL_SCREEN_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -338,6 +402,7 @@ mod tests {
                 type_text: false,
                 press_hotkey: false,
                 clipboard: false,
+                scroll_screen: false,
                 ..Default::default()
             },
             ..Default::default()
@@ -367,8 +432,54 @@ mod tests {
                 TYPE_TEXT_TOOL_NAME,
                 PRESS_HOTKEY_TOOL_NAME,
                 CLIPBOARD_TOOL_NAME,
+                SCROLL_SCREEN_TOOL_NAME,
             ]
         );
+    }
+
+    #[test]
+    fn build_builtin_tools_registers_vlm_pointer_tools_when_configured() {
+        let vlm_cfg = vlm_client::VlmClientConfig {
+            profile: vlm_client::GroundingProfile::Holo2_4b,
+            base_url: "http://127.0.0.1:8000/v1".to_string(),
+            model: None,
+            api_key: None,
+            timeout: vlm_client::DEFAULT_VLM_TIMEOUT,
+        };
+
+        let with_vlm = build_builtin_tools(&BuiltinToolsConfig {
+            vlm: Some(vlm_cfg.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            with_vlm.registry.names(),
+            vec![
+                TYPE_TEXT_TOOL_NAME,
+                PRESS_HOTKEY_TOOL_NAME,
+                CLIPBOARD_TOOL_NAME,
+                CLICK_SCREEN_TOOL_NAME,
+                SCROLL_SCREEN_TOOL_NAME,
+                DRAG_SCREEN_TOOL_NAME,
+                WAIT_TOOL_NAME,
+                SET_AVATAR_STATE_TOOL_NAME,
+            ]
+        );
+
+        let disabled_pointer = build_builtin_tools(&BuiltinToolsConfig {
+            vlm: Some(vlm_cfg),
+            enabled_tools: ToolEnableConfig {
+                click_screen: false,
+                scroll_screen: false,
+                drag_screen: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!disabled_pointer.registry.contains(CLICK_SCREEN_TOOL_NAME));
+        assert!(!disabled_pointer.registry.contains(SCROLL_SCREEN_TOOL_NAME));
+        assert!(!disabled_pointer.registry.contains(DRAG_SCREEN_TOOL_NAME));
     }
 
     #[test]
