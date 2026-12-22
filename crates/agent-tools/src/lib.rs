@@ -275,11 +275,10 @@ mod tests {
     fn build_builtin_tools_rejects_invalid_vlm_config() {
         let cfg = BuiltinToolsConfig {
             vlm: Some(vlm_client::VlmClientConfig {
-                provider: vlm_client::VlmProvider::Gemini,
+                profile: vlm_client::GroundingProfile::Holo2_4b,
                 base_url: "not-a-url".to_string(),
-                api_key: Some("key".to_string()),
-                model: "gemini-2.5-flash".to_string(),
-                coord_mode: vlm_client::CoordMode::Normalized1000,
+                model: None,
+                api_key: None,
                 timeout: vlm_client::DEFAULT_VLM_TIMEOUT,
             }),
             ..Default::default()

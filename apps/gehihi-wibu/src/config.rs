@@ -6,10 +6,7 @@ use anyhow::{Context, Result};
 use agent_tools::ToolEnableConfig;
 use gemini_live::client::GeminiSessionConfig;
 use gemini_live::protocol::ThinkingLevel;
-use vlm_client::{
-    CoordMode, DEFAULT_GEMINI_API_BASE_URL, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_VLM_TIMEOUT,
-    VlmClient, VlmClientConfig, VlmProvider,
-};
+use vlm_client::{DEFAULT_VLM_TIMEOUT, GroundingProfile, VlmClient, VlmClientConfig};
 
 pub use gemini_live::DEFAULT_GEMINI_WS_URL;
 pub use tavily_client::DEFAULT_TAVILY_API_URL;
@@ -180,50 +177,29 @@ impl AppConfig {
             )?,
         };
 
-        let vlm_provider_raw = get_trimmed("VLM_PROVIDER");
-        let vlm_model_raw = get_trimmed("VLM_MODEL");
+        let vlm_profile_raw = get_trimmed("VLM_PROFILE");
         let vlm_base_url_raw = get_trimmed("VLM_BASE_URL");
+        let vlm_model_raw = get_trimmed("VLM_MODEL");
         let vlm_api_key_raw = get_trimmed("VLM_API_KEY");
-        let vlm_coord_mode_raw = get_trimmed("VLM_COORD_MODE");
         let vlm_timeout_ms_raw = get_trimmed("VLM_TIMEOUT_MS");
 
-        let any_vlm_set = vlm_provider_raw.is_some()
-            || vlm_model_raw.is_some()
+        let any_vlm_set = vlm_profile_raw.is_some()
             || vlm_base_url_raw.is_some()
+            || vlm_model_raw.is_some()
             || vlm_api_key_raw.is_some()
-            || vlm_coord_mode_raw.is_some()
             || vlm_timeout_ms_raw.is_some();
 
         let vlm = if any_vlm_set {
-            let provider_str = vlm_provider_raw
-                .context("missing or empty required env var VLM_PROVIDER")?;
-            let provider = VlmProvider::parse(&provider_str).ok_or_else(|| {
+            let profile_str =
+                vlm_profile_raw.context("missing or empty required env var VLM_PROFILE")?;
+            let profile = GroundingProfile::parse(&profile_str).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "invalid VLM_PROVIDER value '{provider_str}': expected gemini, google, openai, openai_compatible, or local"
+                    "invalid VLM_PROFILE value '{profile_str}': expected lfm3-vl-2b or holo2-4b"
                 )
             })?;
 
-            let model =
-                vlm_model_raw.context("missing or empty required env var VLM_MODEL")?;
-
-            let base_url = vlm_base_url_raw.unwrap_or_else(|| match provider {
-                VlmProvider::Gemini => DEFAULT_GEMINI_API_BASE_URL.to_string(),
-                VlmProvider::OpenAiCompatible => DEFAULT_OPENAI_API_BASE_URL.to_string(),
-            });
-
-            let api_key = match provider {
-                VlmProvider::Gemini => vlm_api_key_raw.or_else(|| Some(gemini_api_key.clone())),
-                VlmProvider::OpenAiCompatible => vlm_api_key_raw,
-            };
-
-            let coord_mode = match vlm_coord_mode_raw {
-                Some(raw) => CoordMode::parse(&raw).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "invalid VLM_COORD_MODE value '{raw}': expected normalized_1000 or pixels"
-                    )
-                })?,
-                None => CoordMode::Normalized1000,
-            };
+            let base_url =
+                vlm_base_url_raw.context("missing or empty required env var VLM_BASE_URL")?;
 
             let timeout = match vlm_timeout_ms_raw {
                 Some(raw) => {
@@ -239,11 +215,10 @@ impl AppConfig {
             };
 
             let vlm_cfg = VlmClientConfig {
-                provider,
+                profile,
                 base_url,
-                api_key,
-                model,
-                coord_mode,
+                model: vlm_model_raw,
+                api_key: vlm_api_key_raw,
                 timeout,
             };
             let _ = VlmClient::new(vlm_cfg.clone())?;
@@ -551,11 +526,10 @@ mod tests {
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROVIDER", "  "),
-            ("VLM_MODEL", ""),
+            ("VLM_PROFILE", "  "),
             ("VLM_BASE_URL", "\t"),
+            ("VLM_MODEL", ""),
             ("VLM_API_KEY", " "),
-            ("VLM_COORD_MODE", " "),
             ("VLM_TIMEOUT_MS", " "),
         ]))
         .unwrap();
@@ -621,51 +595,49 @@ mod tests {
     }
 
     #[test]
-    fn parses_vlm_gemini_defaults_and_key_fallback() {
+    fn parses_vlm_lfm3_defaults_without_key_or_model_override() {
         let cfg = AppConfig::from_lookup(map_lookup(&[
-            ("GEMINI_API_KEY", "gemini-fallback-key"),
+            ("GEMINI_API_KEY", "gemini-should-not-fallback"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROVIDER", "gemini"),
-            ("VLM_MODEL", "gemini-2.5-flash"),
+            ("VLM_PROFILE", "lfm3-vl-2b"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
         ]))
         .unwrap();
 
         let vlm = cfg.vlm.expect("expected vlm config");
-        assert_eq!(vlm.provider, VlmProvider::Gemini);
-        assert_eq!(vlm.model, "gemini-2.5-flash");
-        assert_eq!(vlm.base_url, DEFAULT_GEMINI_API_BASE_URL);
-        assert_eq!(vlm.api_key.as_deref(), Some("gemini-fallback-key"));
-        assert_eq!(vlm.coord_mode, CoordMode::Normalized1000);
+        assert_eq!(vlm.profile, GroundingProfile::Lfm3Vl2b);
+        assert_eq!(vlm.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(vlm.model, None);
+        assert_eq!(vlm.api_key, None);
         assert_eq!(vlm.timeout, DEFAULT_VLM_TIMEOUT);
     }
 
     #[test]
-    fn parses_vlm_local_without_api_key_and_custom_options() {
+    fn parses_vlm_holo2_with_api_key_and_custom_options() {
         let cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "gemini-key"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROVIDER", "local"),
+            ("VLM_PROFILE", "holo2-4b"),
             ("VLM_BASE_URL", "http://127.0.0.1:11434/v1"),
-            ("VLM_MODEL", "qwen2.5-vl"),
-            ("VLM_COORD_MODE", "pixels"),
+            ("VLM_MODEL", "my-local-holo2"),
+            ("VLM_API_KEY", "holo-key"),
             ("VLM_TIMEOUT_MS", "2500"),
         ]))
         .unwrap();
 
         let vlm = cfg.vlm.as_ref().expect("expected vlm config");
-        assert_eq!(vlm.provider, VlmProvider::OpenAiCompatible);
+        assert_eq!(vlm.profile, GroundingProfile::Holo2_4b);
         assert_eq!(vlm.base_url, "http://127.0.0.1:11434/v1");
-        assert_eq!(vlm.model, "qwen2.5-vl");
-        assert_eq!(vlm.api_key, None);
-        assert_eq!(vlm.coord_mode, CoordMode::Pixels);
+        assert_eq!(vlm.model.as_deref(), Some("my-local-holo2"));
+        assert_eq!(vlm.api_key.as_deref(), Some("holo-key"));
         assert_eq!(vlm.timeout, Duration::from_millis(2500));
 
         let builtin = cfg.to_builtin_tools_config(Vec::new());
         assert_eq!(
-            builtin.vlm.as_ref().map(|v| v.model.as_str()),
-            Some("qwen2.5-vl")
+            builtin.vlm.as_ref().and_then(|v| v.model.as_deref()),
+            Some("my-local-holo2")
         );
     }
 
@@ -675,47 +647,38 @@ mod tests {
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_MODEL", "qwen2.5-vl"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
         ]))
         .unwrap_err();
-        assert!(err.to_string().contains("VLM_PROVIDER"));
+        assert!(err.to_string().contains("VLM_PROFILE"));
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROVIDER", "gemini"),
+            ("VLM_PROFILE", "lfm3-vl-2b"),
         ]))
         .unwrap_err();
-        assert!(err.to_string().contains("VLM_MODEL"));
+        assert!(err.to_string().contains("VLM_BASE_URL"));
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROVIDER", "unknown"),
-            ("VLM_MODEL", "m"),
+            ("VLM_PROFILE", "qwen"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
         ]))
         .unwrap_err();
-        assert!(err.to_string().contains("VLM_PROVIDER"));
+        assert!(err.to_string().contains("VLM_PROFILE"));
+        assert!(err.to_string().contains("lfm3-vl-2b"));
+        assert!(err.to_string().contains("holo2-4b"));
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROVIDER", "gemini"),
-            ("VLM_MODEL", "m"),
-            ("VLM_COORD_MODE", "percent"),
-        ]))
-        .unwrap_err();
-        assert!(err.to_string().contains("VLM_COORD_MODE"));
-
-        let err = AppConfig::from_lookup(map_lookup(&[
-            ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
-            ("GEMINI_VOICE", "v"),
-            ("VLM_PROVIDER", "gemini"),
-            ("VLM_MODEL", "m"),
+            ("VLM_PROFILE", "holo2-4b"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
             ("VLM_TIMEOUT_MS", "0"),
         ]))
         .unwrap_err();
@@ -725,8 +688,8 @@ mod tests {
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROVIDER", "gemini"),
-            ("VLM_MODEL", "m"),
+            ("VLM_PROFILE", "holo2-4b"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
             ("VLM_TIMEOUT_MS", "abc"),
         ]))
         .unwrap_err();
@@ -736,8 +699,7 @@ mod tests {
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROVIDER", "gemini"),
-            ("VLM_MODEL", "m"),
+            ("VLM_PROFILE", "holo2-4b"),
             ("VLM_BASE_URL", "not-a-url"),
         ]))
         .unwrap_err();
@@ -751,8 +713,8 @@ mod tests {
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("TAVILY_API_KEY", "super-secret-tavily-key"),
-            ("VLM_PROVIDER", "gemini"),
-            ("VLM_MODEL", "gemini-2.5-flash"),
+            ("VLM_PROFILE", "holo2-4b"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
             ("VLM_API_KEY", "super-secret-vlm-key"),
         ]))
         .unwrap();
