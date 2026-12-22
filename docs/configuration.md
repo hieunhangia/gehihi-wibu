@@ -37,10 +37,13 @@ Tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/ge
 | `TOOL_CLICK_SCREEN_ENABLED` | Không | `true` | Bật/tắt tool `click_screen` (vẫn yêu cầu `VLM_PROFILE` + `VLM_BASE_URL`). |
 | `TOOL_SCROLL_SCREEN_ENABLED` | Không | `true` | Bật/tắt tool `scroll_screen`. |
 | `TOOL_DRAG_SCREEN_ENABLED` | Không | `true` | Bật/tắt tool `drag_screen` (vẫn yêu cầu `VLM_PROFILE` + `VLM_BASE_URL`). |
-| `TOOL_OPEN_TARGET_ENABLED` | Không | `true` | Bật/tắt tool `open_target`. |
+| `TOOL_OPEN_TARGET_ENABLED` | Không | `true` | Bật/tắt tool `open_target` (hỗ trợ URL `http/https`, app, và allowlist `ms-settings:*` trên Windows). |
 | `TOOL_WINDOW_CONTROL_ENABLED` | Không | `true` | Bật/tắt tool `window_control`. |
-| `TOOL_RUN_SHELL_ENABLED` | Không | `false` | Bật/tắt tool `run_shell` (mặc định tắt để an toàn). |
-| `TOOL_FILE_OPS_ENABLED` | Không | `false` | Bật/tắt tool `file_ops` (mặc định tắt để an toàn). |
+| `TOOL_SYSTEM_CONTROL_ENABLED` | Không | `true` | Bật/tắt tool `system_control` (độ sáng, âm lượng, mute, media, trạng thái pin/hệ thống). |
+| `TOOL_RUN_SHELL_ENABLED` | Không | `true` | Bật/tắt tool `run_shell` (mặc định bật, được bảo vệ bởi `PolicyEngine` 4 cấp và thẻ xác nhận trên HUD). |
+| `TOOL_FILE_OPS_ENABLED` | Không | `true` | Bật/tắt tool `file_ops` (mặc định bật, được bảo vệ bởi `PolicyEngine` 4 cấp và thẻ xác nhận trên HUD). |
+| `AGENT_APPROVAL_TIMEOUT_SECS` | Không | `20` | Thời gian chờ tự động từ chối (giây) cho thẻ xác nhận thao tác nhạy cảm trên HUD (`5..=120`). |
+| `AGENT_FILE_ALLOWED_ROOTS` | Không | *(trống)* | Danh sách thư mục cho phép đọc tự động với `file_ops` (ngăn cách theo `PATH`); đọc ngoài danh sách này sẽ hỏi xác nhận trên HUD. |
 | `AGENT_MAX_TOOL_CALLS_PER_TURN` | Không | `50` | Giới hạn cứng số lượt gọi tool cho mỗi tác vụ/lượt trả lời (`1..=500`), hoạt động cùng các cơ chế chống lặp và trì trệ tích hợp sẵn. |
 | `GEHIHI_WINDOW_MODE` | Không | `auto` | Chế độ cửa sổ: `auto` (tự động), `standard` / `window` (cửa sổ chuẩn `AlwaysOnTop`), hoặc `layershell` / `layer` (ưu tiên `wlr-layer-shell` trên Wayland). |
 | `GEHIHI_HIDE_FROM_CAPTURE` | Không | `false` | *(Chỉ Windows)* Ẩn cửa sổ trợ lý khỏi ảnh chụp màn hình, quay màn hình và chia sẻ màn hình (`true`/`false`). |

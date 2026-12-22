@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,17 +16,30 @@ use desktop_io::cursor::{
 };
 use live_session::ui_state::{ConnectionPhase, DesktopUiState, UiStatusKind};
 use crate::ui::controller::{
-    ControllerCommand, NoticeBanner, NoticeKind, RuntimeConfig, UiRuntimeEvent,
+    ControllerCommand, NoticeBanner, NoticeKind, PendingApprovalView, RuntimeConfig, UiRuntimeEvent,
 };
-use crate::ui::hud::HudViewState;
+use crate::ui::hud::{HudApprovalView, HudViewState};
 use crate::ui::renderer::AvatarRenderInput;
 use crate::ui::theme;
+
+struct PendingApprovalUi {
+    view: PendingApprovalView,
+    received_at: Instant,
+}
+
+impl PendingApprovalUi {
+    fn remaining_secs(&self) -> u64 {
+        let elapsed = self.received_at.elapsed().as_secs();
+        self.view.timeout_secs.saturating_sub(elapsed)
+    }
+}
 
 pub struct AvatarAppState {
     controller_tx: Option<mpsc::UnboundedSender<ControllerCommand>>,
     current_run_id: u64,
     ui_state: DesktopUiState,
     notice: Option<NoticeBanner>,
+    pending_approvals: VecDeque<PendingApprovalUi>,
     avatar_animator: AvatarAnimator,
     avatar_pose: AvatarPose,
     avatar_anchor: AvatarAnchor,
@@ -162,6 +176,7 @@ impl AvatarAppState {
             current_run_id: 0,
             ui_state: DesktopUiState::default(),
             notice,
+            pending_approvals: VecDeque::new(),
             avatar_animator,
             avatar_pose,
             avatar_anchor: AvatarAnchor::TopRight,
@@ -247,6 +262,13 @@ impl AvatarAppState {
         ime_preedit_active: bool,
     ) -> (HudViewState<'_>, &mut String) {
         let status = self.ui_state.derive_status();
+        let pending_approval = self.pending_approvals.front().map(|p| HudApprovalView {
+            request_id: p.view.request_id,
+            title: &p.view.title,
+            summary: &p.view.summary,
+            detail: &p.view.detail,
+            remaining_secs: p.remaining_secs(),
+        });
         let hud_state = HudViewState {
             status_kind: status.kind,
             status_tone: status.tone,
@@ -255,6 +277,7 @@ impl AvatarAppState {
             connection: self.ui_state.connection,
             mic_muted: self.ui_state.mic_muted,
             notice: self.notice.as_ref(),
+            pending_approval,
             window_scale: self.window_scale,
             show_corner_button,
             text_input_open: self.text_input_open,
@@ -295,6 +318,7 @@ impl AvatarAppState {
     pub fn target_frame_interval(&self) -> Duration {
         let active = self.ui_state.connection != ConnectionPhase::Idle
             || self.text_input_open
+            || !self.pending_approvals.is_empty()
             || self.avatar_pose.gesture != AvatarGesture::None
             || self.avatar_pose.prev_gesture != AvatarGesture::None
             || self.avatar_pose.emotion != AvatarEmotion::Neutral
@@ -324,6 +348,7 @@ impl AvatarAppState {
                 self.current_run_id = self.current_run_id.wrapping_add(1);
                 let run_id = self.current_run_id;
                 self.notice = None;
+                self.pending_approvals.clear();
                 self.ui_state.on_connect_started();
 
                 if tx
@@ -368,6 +393,39 @@ impl AvatarAppState {
 
     pub fn dismiss_notice(&mut self) {
         self.notice = None;
+    }
+
+    pub fn approve_pending(&mut self, request_id: u64) {
+        self.pending_approvals
+            .retain(|p| p.view.request_id != request_id);
+        if let Some(tx) = self.controller_tx.as_ref() {
+            let _ = tx.send(ControllerCommand::ApprovalDecision {
+                run_id: self.current_run_id,
+                request_id,
+                approved: true,
+            });
+        }
+    }
+
+    pub fn deny_pending(&mut self, request_id: u64) {
+        self.pending_approvals
+            .retain(|p| p.view.request_id != request_id);
+        if let Some(tx) = self.controller_tx.as_ref() {
+            let _ = tx.send(ControllerCommand::ApprovalDecision {
+                run_id: self.current_run_id,
+                request_id,
+                approved: false,
+            });
+        }
+    }
+
+    pub fn cancel_active_tools(&mut self) {
+        self.pending_approvals.clear();
+        if let Some(tx) = self.controller_tx.as_ref() {
+            let _ = tx.send(ControllerCommand::CancelActiveTools {
+                run_id: self.current_run_id,
+            });
+        }
     }
 
     pub fn is_text_input_open(&self) -> bool {
@@ -512,6 +570,22 @@ impl AvatarAppState {
                 self.ui_state.on_server_activity(activity);
                 self.sync_animator_activity();
             }
+            UiRuntimeEvent::ApprovalRequired { run_id, approval } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.pending_approvals.push_back(PendingApprovalUi {
+                    view: approval,
+                    received_at: Instant::now(),
+                });
+            }
+            UiRuntimeEvent::ApprovalResolved { run_id, request_id } => {
+                if run_id != self.current_run_id {
+                    return;
+                }
+                self.pending_approvals
+                    .retain(|p| p.view.request_id != request_id);
+            }
             UiRuntimeEvent::Interrupted { run_id } => {
                 if run_id != self.current_run_id {
                     return;
@@ -586,6 +660,7 @@ impl AvatarAppState {
                 }
                 self.last_global_cursor_at = None;
                 self.last_global_cursor_sample = None;
+                self.pending_approvals.clear();
                 self.ui_state.on_stopped();
                 self.avatar_animator.set_lip_sync(LipSyncSample::silent());
                 self.sync_animator_activity();
@@ -722,6 +797,7 @@ mod tests {
             tools: Arc::new(ToolRegistry::new()),
             avatar_state_tx: None,
             preloaded_vrma: None,
+            self_window_region: desktop_io::control::new_self_window_region(),
         }
     }
 

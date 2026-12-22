@@ -31,33 +31,41 @@ fn main() -> anyhow::Result<()> {
     let preloaded_vrma = Some((anim_dir, Arc::clone(&vrma_library)));
     let voice_fx_config = VoiceFxConfig::from_env();
 
+    let self_window_region = desktop_io::control::new_self_window_region();
+
     let runtime_cfg = match AppConfig::from_env() {
-        Ok(cfg) => match agent_tools::build_builtin_tools(&cfg.to_builtin_tools_config(action_clips)) {
-            Ok(bundle) => RuntimeConfig {
-                app_config: Some(cfg),
-                avatar_config,
-                voice_fx_config,
-                startup_error: None,
-                tools: Arc::new(bundle.registry),
-                avatar_state_tx: Some(bundle.avatar_state_tx),
-                preloaded_vrma,
-            },
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed to initialize tool registry");
-                RuntimeConfig {
+        Ok(cfg) => {
+            let mut builtin_cfg = cfg.to_builtin_tools_config(action_clips);
+            builtin_cfg.self_window_region = Some(Arc::clone(&self_window_region));
+            match agent_tools::build_builtin_tools(&builtin_cfg) {
+                Ok(bundle) => RuntimeConfig {
                     app_config: Some(cfg),
                     avatar_config,
                     voice_fx_config,
-                    startup_error: Some(
-                        "Không thể khởi tạo một số công cụ. Trợ lý vẫn hoạt động bình thường."
-                            .to_string(),
-                    ),
-                    tools: Arc::new(ToolRegistry::new()),
-                    avatar_state_tx: None,
+                    startup_error: None,
+                    tools: Arc::new(bundle.registry),
+                    avatar_state_tx: Some(bundle.avatar_state_tx),
                     preloaded_vrma,
+                    self_window_region: Arc::clone(&self_window_region),
+                },
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to initialize tool registry");
+                    RuntimeConfig {
+                        app_config: Some(cfg),
+                        avatar_config,
+                        voice_fx_config,
+                        startup_error: Some(
+                            "Không thể khởi tạo một số công cụ. Trợ lý vẫn hoạt động bình thường."
+                                .to_string(),
+                        ),
+                        tools: Arc::new(ToolRegistry::new()),
+                        avatar_state_tx: None,
+                        preloaded_vrma,
+                        self_window_region: Arc::clone(&self_window_region),
+                    }
                 }
             }
-        },
+        }
         Err(err) => {
             tracing::warn!(error = %err, "Startup configuration missing or invalid");
             RuntimeConfig {
@@ -71,6 +79,7 @@ fn main() -> anyhow::Result<()> {
                 tools: Arc::new(ToolRegistry::new()),
                 avatar_state_tx: None,
                 preloaded_vrma,
+                self_window_region: Arc::clone(&self_window_region),
             }
         }
     };

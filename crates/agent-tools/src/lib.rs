@@ -74,8 +74,8 @@ impl Default for ToolEnableConfig {
             open_target: true,
             window_control: true,
             system_control: true,
-            run_shell: false,
-            file_ops: false,
+            run_shell: true,
+            file_ops: true,
         }
     }
 }
@@ -320,7 +320,7 @@ mod tests {
     fn build_builtin_tools_with_and_without_tavily_key() {
         let without_search = build_builtin_tools(&BuiltinToolsConfig::default()).unwrap();
         assert!(!without_search.registry.is_empty());
-        assert_eq!(without_search.registry.len(), 9);
+        assert_eq!(without_search.registry.len(), 11);
         assert!(without_search.registry.contains(TYPE_TEXT_TOOL_NAME));
         assert!(without_search.registry.contains(PRESS_HOTKEY_TOOL_NAME));
         assert!(without_search.registry.contains(CLIPBOARD_TOOL_NAME));
@@ -328,6 +328,8 @@ mod tests {
         assert!(without_search.registry.contains(OPEN_TARGET_TOOL_NAME));
         assert!(without_search.registry.contains(WINDOW_CONTROL_TOOL_NAME));
         assert!(without_search.registry.contains(SYSTEM_CONTROL_TOOL_NAME));
+        assert!(without_search.registry.contains(RUN_SHELL_TOOL_NAME));
+        assert!(without_search.registry.contains(FILE_OPS_TOOL_NAME));
         assert!(!without_search.registry.contains(CLICK_SCREEN_TOOL_NAME));
         assert!(!without_search.registry.contains(DRAG_SCREEN_TOOL_NAME));
         assert!(without_search.registry.contains(WAIT_TOOL_NAME));
@@ -360,6 +362,8 @@ mod tests {
                 OPEN_TARGET_TOOL_NAME,
                 WINDOW_CONTROL_TOOL_NAME,
                 SYSTEM_CONTROL_TOOL_NAME,
+                RUN_SHELL_TOOL_NAME,
+                FILE_OPS_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -371,7 +375,7 @@ mod tests {
         })
         .unwrap();
         assert!(!with_search.registry.is_empty());
-        assert_eq!(with_search.registry.len(), 10);
+        assert_eq!(with_search.registry.len(), 12);
         assert!(with_search.registry.contains(WEB_SEARCH_TOOL_NAME));
         assert!(with_search.registry.contains(TYPE_TEXT_TOOL_NAME));
         assert!(with_search.registry.contains(PRESS_HOTKEY_TOOL_NAME));
@@ -380,6 +384,8 @@ mod tests {
         assert!(with_search.registry.contains(OPEN_TARGET_TOOL_NAME));
         assert!(with_search.registry.contains(WINDOW_CONTROL_TOOL_NAME));
         assert!(with_search.registry.contains(SYSTEM_CONTROL_TOOL_NAME));
+        assert!(with_search.registry.contains(RUN_SHELL_TOOL_NAME));
+        assert!(with_search.registry.contains(FILE_OPS_TOOL_NAME));
         assert!(with_search.registry.contains(WAIT_TOOL_NAME));
         assert!(with_search.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
         let _rx = with_search.subscribe_avatar_state();
@@ -394,6 +400,8 @@ mod tests {
                 OPEN_TARGET_TOOL_NAME,
                 WINDOW_CONTROL_TOOL_NAME,
                 SYSTEM_CONTROL_TOOL_NAME,
+                RUN_SHELL_TOOL_NAME,
+                FILE_OPS_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -449,8 +457,8 @@ mod tests {
         assert!(cfg.open_target);
         assert!(cfg.window_control);
         assert!(cfg.system_control);
-        assert!(!cfg.run_shell);
-        assert!(!cfg.file_ops);
+        assert!(cfg.run_shell);
+        assert!(cfg.file_ops);
     }
 
     #[test]
@@ -470,7 +478,8 @@ mod tests {
                 open_target: false,
                 window_control: false,
                 system_control: false,
-                ..Default::default()
+                run_shell: false,
+                file_ops: false,
             },
             ..Default::default()
         };
@@ -488,6 +497,8 @@ mod tests {
         assert!(!bundle.registry.contains(OPEN_TARGET_TOOL_NAME));
         assert!(!bundle.registry.contains(WINDOW_CONTROL_TOOL_NAME));
         assert!(!bundle.registry.contains(SYSTEM_CONTROL_TOOL_NAME));
+        assert!(!bundle.registry.contains(RUN_SHELL_TOOL_NAME));
+        assert!(!bundle.registry.contains(FILE_OPS_TOOL_NAME));
         assert!(!bundle.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
 
         let mut rx = bundle.subscribe_avatar_state();
@@ -521,6 +532,8 @@ mod tests {
                 OPEN_TARGET_TOOL_NAME,
                 WINDOW_CONTROL_TOOL_NAME,
                 SYSTEM_CONTROL_TOOL_NAME,
+                RUN_SHELL_TOOL_NAME,
+                FILE_OPS_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -537,6 +550,8 @@ mod tests {
                 open_target: false,
                 window_control: false,
                 system_control: false,
+                run_shell: false,
+                file_ops: false,
                 ..Default::default()
             },
             ..Default::default()
@@ -570,6 +585,8 @@ mod tests {
                 OPEN_TARGET_TOOL_NAME,
                 WINDOW_CONTROL_TOOL_NAME,
                 SYSTEM_CONTROL_TOOL_NAME,
+                RUN_SHELL_TOOL_NAME,
+                FILE_OPS_TOOL_NAME,
             ]
         );
     }
@@ -601,6 +618,8 @@ mod tests {
                 OPEN_TARGET_TOOL_NAME,
                 WINDOW_CONTROL_TOOL_NAME,
                 SYSTEM_CONTROL_TOOL_NAME,
+                RUN_SHELL_TOOL_NAME,
+                FILE_OPS_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -640,20 +659,20 @@ mod tests {
     #[test]
     fn build_builtin_tools_opt_in_shell_and_file_ops() {
         let default_bundle = build_builtin_tools(&BuiltinToolsConfig::default()).unwrap();
-        assert!(!default_bundle.registry.contains(RUN_SHELL_TOOL_NAME));
-        assert!(!default_bundle.registry.contains(FILE_OPS_TOOL_NAME));
+        assert!(default_bundle.registry.contains(RUN_SHELL_TOOL_NAME));
+        assert!(default_bundle.registry.contains(FILE_OPS_TOOL_NAME));
 
-        let enabled_bundle = build_builtin_tools(&BuiltinToolsConfig {
+        let disabled_bundle = build_builtin_tools(&BuiltinToolsConfig {
             enabled_tools: ToolEnableConfig {
-                run_shell: true,
-                file_ops: true,
+                run_shell: false,
+                file_ops: false,
                 ..Default::default()
             },
             ..Default::default()
         })
         .unwrap();
-        assert!(enabled_bundle.registry.contains(RUN_SHELL_TOOL_NAME));
-        assert!(enabled_bundle.registry.contains(FILE_OPS_TOOL_NAME));
+        assert!(!disabled_bundle.registry.contains(RUN_SHELL_TOOL_NAME));
+        assert!(!disabled_bundle.registry.contains(FILE_OPS_TOOL_NAME));
     }
 
     #[test]
