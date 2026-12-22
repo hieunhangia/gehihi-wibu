@@ -124,7 +124,6 @@ pub struct RuntimeConfig {
     pub tools: Arc<ToolRegistry>,
     pub avatar_state_tx: Option<broadcast::Sender<AvatarStateCommand>>,
     pub preloaded_vrma: Option<(PathBuf, Arc<VrmaLibrary>)>,
-    pub self_window_region: desktop_io::control::SelfWindowRegion,
 }
 
 /// Format a polite Vietnamese notice when Gemini sends a `GoAway` pre-refresh warning.
@@ -1192,7 +1191,6 @@ mod tests {
             tools: Arc::new(ToolRegistry::new()),
             avatar_state_tx: None,
             preloaded_vrma: None,
-            self_window_region: desktop_io::control::new_self_window_region(),
         };
 
         let mut bridge = RuntimeBridge::start(runtime_cfg, Some(wake)).expect("start bridge");
@@ -1247,7 +1245,6 @@ mod tests {
             tools: Arc::new(ToolRegistry::new()),
             avatar_state_tx: None,
             preloaded_vrma: None,
-            self_window_region: desktop_io::control::new_self_window_region(),
         };
 
         let mut bridge = RuntimeBridge::start(runtime_cfg, None).expect("start bridge");

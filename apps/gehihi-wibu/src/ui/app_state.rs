@@ -797,7 +797,6 @@ mod tests {
             tools: Arc::new(ToolRegistry::new()),
             avatar_state_tx: None,
             preloaded_vrma: None,
-            self_window_region: desktop_io::control::new_self_window_region(),
         }
     }
 

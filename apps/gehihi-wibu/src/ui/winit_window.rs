@@ -225,7 +225,6 @@ enum UserEvent {
 struct WinitDesktopRunner {
     state: AvatarAppState,
     bridge: RuntimeBridge,
-    self_window_region: desktop_io::control::SelfWindowRegion,
     window: Option<Arc<Window>>,
     egui_ctx: Option<egui::Context>,
     egui_state: Option<egui_winit::State>,
@@ -244,27 +243,6 @@ struct WinitDesktopRunner {
 }
 
 impl WinitDesktopRunner {
-    fn sync_self_window_region(&self, window: &Window) {
-        if let (Ok(pos), Some(monitor)) = (window.outer_position(), window.primary_monitor()) {
-            let mon_pos = monitor.position();
-            let mon_size = monitor.size();
-            let win_size = window.outer_size();
-            if mon_size.width > 0 && mon_size.height > 0 {
-                let mw = mon_size.width as f64;
-                let mh = mon_size.height as f64;
-                let rect = desktop_io::control::NormalizedRect {
-                    x: (pos.x - mon_pos.x) as f64 / mw,
-                    y: (pos.y - mon_pos.y) as f64 / mh,
-                    width: win_size.width as f64 / mw,
-                    height: win_size.height as f64 / mh,
-                };
-                if let Ok(mut guard) = self.self_window_region.write() {
-                    *guard = Some(rect);
-                }
-            }
-        }
-    }
-
     fn drain_runtime_events(&mut self) {
         for ev in self.bridge.drain_events() {
             self.state.handle_runtime_event(ev);
@@ -656,7 +634,6 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                         tracing::warn!("wgpu surface error: Other");
                     }
                 }
-                self.sync_self_window_region(&window);
                 self.sync_cursor_hittest(&window);
             }
             _ => {
@@ -702,7 +679,6 @@ pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
         let _ = proxy.send_event(UserEvent::RuntimeWake);
     });
 
-    let self_window_region = Arc::clone(&runtime_cfg.self_window_region);
     let bridge = RuntimeBridge::start(runtime_cfg.clone(), Some(wake))?;
     let mut state = AvatarAppState::new(runtime_cfg);
     if let Some(tx) = bridge.command_sender() {
@@ -713,7 +689,6 @@ pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
     let mut runner = WinitDesktopRunner {
         state,
         bridge,
-        self_window_region,
         window: None,
         egui_ctx: None,
         egui_state: None,

@@ -357,42 +357,12 @@ struct WaylandLayerRunner {
     click_through: bool,
     last_input_rects: Option<Vec<(i32, i32, i32, i32)>>,
     urgent_redraw: bool,
-    self_window_region: desktop_io::control::SelfWindowRegion,
     needs_redraw: bool,
     should_exit: bool,
     fatal_error: Option<anyhow::Error>,
 }
 
 impl WaylandLayerRunner {
-    fn sync_self_window_region(&self) {
-        let output_dims = self.output_state.outputs().find_map(|out| {
-            let info = self.output_state.info(&out)?;
-            let (w, h) = info.logical_size?;
-            (w > 0 && h > 0).then_some((w as f64, h as f64))
-        });
-        let Some((ow, oh)) = output_dims else {
-            return;
-        };
-        let (ww, wh) = self.state.window_scale().window_size_px();
-        let ww = ww as f64;
-        let wh = wh as f64;
-        let m = LAYER_MARGIN as f64;
-        let (x, y) = match self.corner {
-            OverlayCorner::TopLeft => (m, m),
-            OverlayCorner::TopRight => ((ow - ww - m).max(0.0), m),
-            OverlayCorner::BottomLeft => (m, (oh - wh - m).max(0.0)),
-            OverlayCorner::BottomRight => ((ow - ww - m).max(0.0), (oh - wh - m).max(0.0)),
-        };
-        if let Ok(mut guard) = self.self_window_region.write() {
-            *guard = Some(desktop_io::control::NormalizedRect {
-                x: x / ow,
-                y: y / oh,
-                width: ww / ow,
-                height: wh / oh,
-            });
-        }
-    }
-
     fn drain_runtime_events(&mut self) {
         for ev in self.bridge.drain_events() {
             self.state.handle_runtime_event(ev);
@@ -708,8 +678,6 @@ impl WaylandLayerRunner {
                 }
             }
         }
-
-        self.sync_self_window_region();
 
         self.needs_redraw = false;
         self.sync_input_region(&hud_output.interactive_rects);
@@ -1453,7 +1421,6 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
         let _ = wake_tx.send(());
     });
 
-    let self_window_region = Arc::clone(&runtime_cfg.self_window_region);
     let bridge = RuntimeBridge::start(runtime_cfg.clone(), Some(wake))?;
     let mut state = AvatarAppState::new(runtime_cfg);
     if let Some(tx) = bridge.command_sender() {
@@ -1548,7 +1515,6 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
         click_through,
         last_input_rects: None,
         urgent_redraw: false,
-        self_window_region,
         needs_redraw: false,
         should_exit: false,
         fatal_error: None,
@@ -1664,7 +1630,6 @@ mod tests {
             tools: std::sync::Arc::new(live_session::ToolRegistry::new()),
             avatar_state_tx: None,
             preloaded_vrma: None,
-            self_window_region: desktop_io::control::new_self_window_region(),
         };
 
         let mut state = AvatarAppState::new(runtime_cfg);

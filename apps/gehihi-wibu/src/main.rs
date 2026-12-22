@@ -32,12 +32,9 @@ fn main() -> anyhow::Result<()> {
     let preloaded_vrma = Some((anim_dir, Arc::clone(&vrma_library)));
     let voice_fx_config = VoiceFxConfig::from_env();
 
-    let self_window_region = desktop_io::control::new_self_window_region();
-
     let runtime_cfg = match AppConfig::from_env() {
         Ok(cfg) => {
-            let mut builtin_cfg = cfg.to_builtin_tools_config(action_clips);
-            builtin_cfg.self_window_region = Some(Arc::clone(&self_window_region));
+            let builtin_cfg = cfg.to_builtin_tools_config(action_clips);
             match agent_tools::build_builtin_tools(&builtin_cfg) {
                 Ok(bundle) => RuntimeConfig {
                     app_config: Some(cfg),
@@ -47,7 +44,6 @@ fn main() -> anyhow::Result<()> {
                     tools: Arc::new(bundle.registry),
                     avatar_state_tx: Some(bundle.avatar_state_tx),
                     preloaded_vrma,
-                    self_window_region: Arc::clone(&self_window_region),
                 },
                 Err(err) => {
                     tracing::warn!(error = %err, "Failed to initialize tool registry");
@@ -62,7 +58,6 @@ fn main() -> anyhow::Result<()> {
                         tools: Arc::new(ToolRegistry::new()),
                         avatar_state_tx: None,
                         preloaded_vrma,
-                        self_window_region: Arc::clone(&self_window_region),
                     }
                 }
             }
@@ -80,7 +75,6 @@ fn main() -> anyhow::Result<()> {
                 tools: Arc::new(ToolRegistry::new()),
                 avatar_state_tx: None,
                 preloaded_vrma,
-                self_window_region: Arc::clone(&self_window_region),
             }
         }
     };

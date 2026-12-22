@@ -131,43 +131,6 @@ impl NormalizedPoint {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NormalizedRect {
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-impl NormalizedRect {
-    /// Returns `true` when `point` lies inside this rectangle expanded by `pad` on each side.
-    pub fn contains_with_padding(self, point: NormalizedPoint, pad: f64) -> bool {
-        if !self.x.is_finite()
-            || !self.y.is_finite()
-            || !self.width.is_finite()
-            || !self.height.is_finite()
-            || self.width <= 0.0
-            || self.height <= 0.0
-        {
-            return false;
-        }
-        let safe_pad = if pad.is_finite() { pad.max(0.0) } else { 0.0 };
-        let x0 = self.x - safe_pad;
-        let y0 = self.y - safe_pad;
-        let x1 = self.x + self.width + safe_pad;
-        let y1 = self.y + self.height + safe_pad;
-        point.x >= x0 && point.x <= x1 && point.y >= y0 && point.y <= y1
-    }
-}
-
-/// Shared normalized bounding rectangle of the assistant's own HUD overlay window,
-/// used to prevent pointer tools from clicking inside the assistant's approval UI.
-pub type SelfWindowRegion = Arc<std::sync::RwLock<Option<NormalizedRect>>>;
-
-pub fn new_self_window_region() -> SelfWindowRegion {
-    Arc::new(std::sync::RwLock::new(None))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenRect {
     pub x: i32,
@@ -568,20 +531,6 @@ mod tests {
         assert!(NormalizedPoint::new(f64::NAN, 0.5).is_err());
         assert!(NormalizedPoint::new(0.5, f64::INFINITY).is_err());
         assert!(NormalizedPoint::new(f64::NEG_INFINITY, 0.5).is_err());
-    }
-
-    #[test]
-    fn normalized_rect_contains_with_padding() {
-        let rect = NormalizedRect {
-            x: 0.7,
-            y: 0.6,
-            width: 0.25,
-            height: 0.3,
-        };
-        assert!(rect.contains_with_padding(NormalizedPoint::new(0.8, 0.75).unwrap(), 0.0));
-        assert!(!rect.contains_with_padding(NormalizedPoint::new(0.69, 0.75).unwrap(), 0.0));
-        assert!(rect.contains_with_padding(NormalizedPoint::new(0.695, 0.75).unwrap(), 0.01));
-        assert!(!rect.contains_with_padding(NormalizedPoint::new(0.1, 0.1).unwrap(), 0.05));
     }
 
     #[test]

@@ -87,7 +87,6 @@ pub struct BuiltinToolsConfig {
     pub available_animation_clips: Vec<String>,
     pub vlm: Option<vlm_client::VlmClientConfig>,
     pub enabled_tools: ToolEnableConfig,
-    pub self_window_region: Option<desktop_io::control::SelfWindowRegion>,
 }
 
 impl Default for BuiltinToolsConfig {
@@ -98,63 +97,7 @@ impl Default for BuiltinToolsConfig {
             available_animation_clips: Vec::new(),
             vlm: None,
             enabled_tools: ToolEnableConfig::default(),
-            self_window_region: None,
         }
-    }
-}
-
-const SELF_CLICK_GUARD_PAD: f64 = 0.008;
-
-/// Pointer adapter wrapper that refuses pointer actions targeting the assistant's own HUD window.
-struct SelfClickGuardedPointer {
-    inner: Arc<dyn desktop_io::control::PointerPort>,
-    region: desktop_io::control::SelfWindowRegion,
-}
-
-impl SelfClickGuardedPointer {
-    fn check_point(&self, point: desktop_io::control::NormalizedPoint) -> Result<()> {
-        let guard = self.region.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(rect) = *guard
-            && rect.contains_with_padding(point, SELF_CLICK_GUARD_PAD)
-        {
-            anyhow::bail!("Blocked pointer action inside assistant's own HUD window.");
-        }
-        Ok(())
-    }
-}
-
-impl desktop_io::control::PointerPort for SelfClickGuardedPointer {
-    fn click(
-        &self,
-        point: desktop_io::control::NormalizedPoint,
-        button: desktop_io::control::MouseButton,
-        double_click: bool,
-    ) -> Result<()> {
-        self.check_point(point)?;
-        self.inner.click(point, button, double_click)
-    }
-
-    fn scroll(
-        &self,
-        point: Option<desktop_io::control::NormalizedPoint>,
-        direction: desktop_io::control::ScrollDirection,
-        ticks: u32,
-    ) -> Result<()> {
-        if let Some(pt) = point {
-            self.check_point(pt)?;
-        }
-        self.inner.scroll(point, direction, ticks)
-    }
-
-    fn drag(
-        &self,
-        from: desktop_io::control::NormalizedPoint,
-        to: desktop_io::control::NormalizedPoint,
-        button: desktop_io::control::MouseButton,
-    ) -> Result<()> {
-        self.check_point(from)?;
-        self.check_point(to)?;
-        self.inner.drag(from, to, button)
     }
 }
 
@@ -210,14 +153,6 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
         || config.enabled_tools.window_control;
     if needs_control {
         let control_ports = desktop_io::control::create_platform_control_ports();
-        let guarded_pointer: Arc<dyn desktop_io::control::PointerPort> =
-            match &config.self_window_region {
-                Some(region) => Arc::new(SelfClickGuardedPointer {
-                    inner: Arc::clone(&control_ports.pointer),
-                    region: Arc::clone(region),
-                }),
-                None => Arc::clone(&control_ports.pointer),
-            };
 
         if config.enabled_tools.type_text {
             registry.register(
@@ -247,7 +182,7 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
             registry.register(ClickScreenTool::with_exec_lock(
                 Arc::clone(grounder),
                 Arc::clone(&control_ports.snapshot),
-                Arc::clone(&guarded_pointer),
+                Arc::clone(&control_ports.pointer),
                 Arc::clone(&input_lock),
             ))?;
         }
@@ -255,7 +190,7 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
             registry.register(ScrollScreenTool::with_exec_lock(
                 vlm_grounder.clone(),
                 Arc::clone(&control_ports.snapshot),
-                Arc::clone(&guarded_pointer),
+                Arc::clone(&control_ports.pointer),
                 Arc::clone(&input_lock),
             ))?;
         }
@@ -263,7 +198,7 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
             registry.register(DragScreenTool::with_exec_lock(
                 Arc::clone(grounder),
                 Arc::clone(&control_ports.snapshot),
-                Arc::clone(&guarded_pointer),
+                Arc::clone(&control_ports.pointer),
                 Arc::clone(&input_lock),
             ))?;
         }
@@ -675,55 +610,6 @@ mod tests {
         .unwrap();
         assert!(!disabled_bundle.registry.contains(RUN_SHELL_TOOL_NAME));
         assert!(!disabled_bundle.registry.contains(FILE_OPS_TOOL_NAME));
-    }
-
-    #[test]
-    fn self_click_guarded_pointer_blocks_hud_rect_and_allows_outside() {
-        use desktop_io::control::{
-            MouseButton, NormalizedPoint, NormalizedRect, PointerPort, ScrollDirection,
-            new_self_window_region,
-        };
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        struct CountingPointer(AtomicUsize);
-        impl PointerPort for CountingPointer {
-            fn click(&self, _: NormalizedPoint, _: MouseButton, _: bool) -> Result<()> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-            fn scroll(&self, _: Option<NormalizedPoint>, _: ScrollDirection, _: u32) -> Result<()> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-            fn drag(&self, _: NormalizedPoint, _: NormalizedPoint, _: MouseButton) -> Result<()> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }
-        }
-
-        let region = new_self_window_region();
-        *region.write().unwrap() = Some(NormalizedRect {
-            x: 0.8,
-            y: 0.7,
-            width: 0.2,
-            height: 0.3,
-        });
-        let inner = Arc::new(CountingPointer(AtomicUsize::new(0)));
-        let guarded = SelfClickGuardedPointer {
-            inner: Arc::clone(&inner) as Arc<dyn PointerPort>,
-            region,
-        };
-
-        let inside = NormalizedPoint::new(0.9, 0.85).unwrap();
-        let outside = NormalizedPoint::new(0.2, 0.2).unwrap();
-        assert!(guarded.click(inside, MouseButton::Left, false).is_err());
-        assert!(guarded.drag(outside, inside, MouseButton::Left).is_err());
-        assert!(guarded.scroll(Some(inside), ScrollDirection::Down, 2).is_err());
-        assert_eq!(inner.0.load(Ordering::SeqCst), 0);
-
-        guarded.click(outside, MouseButton::Left, false).unwrap();
-        guarded.scroll(None, ScrollDirection::Down, 2).unwrap();
-        assert_eq!(inner.0.load(Ordering::SeqCst), 2);
     }
 
     #[test]
