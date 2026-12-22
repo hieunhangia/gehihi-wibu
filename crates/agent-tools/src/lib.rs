@@ -8,6 +8,7 @@ pub mod open_target;
 pub mod press_hotkey;
 pub mod run_shell;
 pub mod scroll_screen;
+pub mod system_control;
 pub mod type_text;
 pub mod verification;
 pub mod wait;
@@ -32,6 +33,7 @@ pub use open_target::{OPEN_TARGET_TOOL_NAME, OpenTargetTool};
 pub use press_hotkey::{PRESS_HOTKEY_TOOL_NAME, PressHotkeyTool};
 pub use run_shell::{RUN_SHELL_TOOL_NAME, RunShellTool};
 pub use scroll_screen::{SCROLL_SCREEN_TOOL_NAME, ScrollScreenTool};
+pub use system_control::{SYSTEM_CONTROL_TOOL_NAME, SystemControlTool};
 pub use type_text::{TYPE_TEXT_BUSY_STATUS_TEXT, TYPE_TEXT_TOOL_NAME, TypeTextTool};
 pub use wait::{WAIT_TOOL_NAME, WaitTool};
 pub use web_search::{WEB_SEARCH_TOOL_NAME, WebSearchTool};
@@ -50,6 +52,7 @@ pub struct ToolEnableConfig {
     pub drag_screen: bool,
     pub open_target: bool,
     pub window_control: bool,
+    pub system_control: bool,
     pub run_shell: bool,
     pub file_ops: bool,
 }
@@ -68,6 +71,7 @@ impl Default for ToolEnableConfig {
             drag_screen: true,
             open_target: true,
             window_control: true,
+            system_control: true,
             run_shell: false,
             file_ops: false,
         }
@@ -209,6 +213,9 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
             )?;
         }
     }
+    if config.enabled_tools.system_control {
+        registry.register(SystemControlTool::platform_default())?;
+    }
     if config.enabled_tools.run_shell {
         registry.register(RunShellTool::new())?;
     }
@@ -246,13 +253,14 @@ mod tests {
     fn build_builtin_tools_with_and_without_tavily_key() {
         let without_search = build_builtin_tools(&BuiltinToolsConfig::default()).unwrap();
         assert!(!without_search.registry.is_empty());
-        assert_eq!(without_search.registry.len(), 8);
+        assert_eq!(without_search.registry.len(), 9);
         assert!(without_search.registry.contains(TYPE_TEXT_TOOL_NAME));
         assert!(without_search.registry.contains(PRESS_HOTKEY_TOOL_NAME));
         assert!(without_search.registry.contains(CLIPBOARD_TOOL_NAME));
         assert!(without_search.registry.contains(SCROLL_SCREEN_TOOL_NAME));
         assert!(without_search.registry.contains(OPEN_TARGET_TOOL_NAME));
         assert!(without_search.registry.contains(WINDOW_CONTROL_TOOL_NAME));
+        assert!(without_search.registry.contains(SYSTEM_CONTROL_TOOL_NAME));
         assert!(!without_search.registry.contains(CLICK_SCREEN_TOOL_NAME));
         assert!(!without_search.registry.contains(DRAG_SCREEN_TOOL_NAME));
         assert!(without_search.registry.contains(WAIT_TOOL_NAME));
@@ -284,6 +292,7 @@ mod tests {
                 SCROLL_SCREEN_TOOL_NAME,
                 OPEN_TARGET_TOOL_NAME,
                 WINDOW_CONTROL_TOOL_NAME,
+                SYSTEM_CONTROL_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -295,7 +304,7 @@ mod tests {
         })
         .unwrap();
         assert!(!with_search.registry.is_empty());
-        assert_eq!(with_search.registry.len(), 9);
+        assert_eq!(with_search.registry.len(), 10);
         assert!(with_search.registry.contains(WEB_SEARCH_TOOL_NAME));
         assert!(with_search.registry.contains(TYPE_TEXT_TOOL_NAME));
         assert!(with_search.registry.contains(PRESS_HOTKEY_TOOL_NAME));
@@ -303,6 +312,7 @@ mod tests {
         assert!(with_search.registry.contains(SCROLL_SCREEN_TOOL_NAME));
         assert!(with_search.registry.contains(OPEN_TARGET_TOOL_NAME));
         assert!(with_search.registry.contains(WINDOW_CONTROL_TOOL_NAME));
+        assert!(with_search.registry.contains(SYSTEM_CONTROL_TOOL_NAME));
         assert!(with_search.registry.contains(WAIT_TOOL_NAME));
         assert!(with_search.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
         let _rx = with_search.subscribe_avatar_state();
@@ -316,6 +326,7 @@ mod tests {
                 SCROLL_SCREEN_TOOL_NAME,
                 OPEN_TARGET_TOOL_NAME,
                 WINDOW_CONTROL_TOOL_NAME,
+                SYSTEM_CONTROL_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -370,6 +381,7 @@ mod tests {
         assert!(cfg.drag_screen);
         assert!(cfg.open_target);
         assert!(cfg.window_control);
+        assert!(cfg.system_control);
         assert!(!cfg.run_shell);
         assert!(!cfg.file_ops);
     }
@@ -390,6 +402,7 @@ mod tests {
                 drag_screen: false,
                 open_target: false,
                 window_control: false,
+                system_control: false,
                 ..Default::default()
             },
             ..Default::default()
@@ -407,6 +420,7 @@ mod tests {
         assert!(!bundle.registry.contains(WAIT_TOOL_NAME));
         assert!(!bundle.registry.contains(OPEN_TARGET_TOOL_NAME));
         assert!(!bundle.registry.contains(WINDOW_CONTROL_TOOL_NAME));
+        assert!(!bundle.registry.contains(SYSTEM_CONTROL_TOOL_NAME));
         assert!(!bundle.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
 
         let mut rx = bundle.subscribe_avatar_state();
@@ -439,6 +453,7 @@ mod tests {
                 SCROLL_SCREEN_TOOL_NAME,
                 OPEN_TARGET_TOOL_NAME,
                 WINDOW_CONTROL_TOOL_NAME,
+                SYSTEM_CONTROL_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -454,6 +469,7 @@ mod tests {
                 scroll_screen: false,
                 open_target: false,
                 window_control: false,
+                system_control: false,
                 ..Default::default()
             },
             ..Default::default()
@@ -486,6 +502,7 @@ mod tests {
                 SCROLL_SCREEN_TOOL_NAME,
                 OPEN_TARGET_TOOL_NAME,
                 WINDOW_CONTROL_TOOL_NAME,
+                SYSTEM_CONTROL_TOOL_NAME,
             ]
         );
     }
@@ -516,6 +533,7 @@ mod tests {
                 DRAG_SCREEN_TOOL_NAME,
                 OPEN_TARGET_TOOL_NAME,
                 WINDOW_CONTROL_TOOL_NAME,
+                SYSTEM_CONTROL_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]

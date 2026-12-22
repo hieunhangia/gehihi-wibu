@@ -1,5 +1,6 @@
 //! OS-independent pointer control, on-demand screen snapshots, and unified desktop control ports.
 
+pub mod sys_ctrl;
 pub mod system;
 pub mod verify;
 #[cfg(target_os = "linux")]
@@ -7,10 +8,14 @@ pub mod wayland_pw;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+pub use sys_ctrl::{
+    BatteryInfo, BrightnessInfo, MediaAction, SystemControlPort, SystemStatus, VolumeInfo,
+    clamp_delta_percent, create_platform_system_control,
+};
 pub use system::{
     MAX_APP_ARG_CHARS, MAX_APP_ARGS, MAX_APP_CHARS, MAX_URL_CHARS, TargetOpenerPort,
     WindowControlPort, WindowInfo, create_platform_target_opener, create_platform_window_control,
-    validate_http_url, validate_launch_app,
+    validate_http_url, validate_launch_app, validate_open_url, validate_windows_settings_uri,
 };
 pub use verify::{
     DEFAULT_GLOBAL_CHANGE_THRESHOLD, DEFAULT_LOCAL_CHANGE_THRESHOLD, DEFAULT_PIXEL_CHANNEL_DELTA,

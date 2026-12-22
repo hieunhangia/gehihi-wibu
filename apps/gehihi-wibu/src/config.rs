@@ -171,6 +171,11 @@ impl AppConfig {
                 get_trimmed("TOOL_WINDOW_CONTROL_ENABLED"),
                 true,
             )?,
+            system_control: parse_bool_var(
+                "TOOL_SYSTEM_CONTROL_ENABLED",
+                get_trimmed("TOOL_SYSTEM_CONTROL_ENABLED"),
+                true,
+            )?,
             run_shell: parse_bool_var(
                 "TOOL_RUN_SHELL_ENABLED",
                 get_trimmed("TOOL_RUN_SHELL_ENABLED"),
@@ -588,6 +593,7 @@ mod tests {
             ("TOOL_DRAG_SCREEN_ENABLED", "false"),
             ("TOOL_OPEN_TARGET_ENABLED", "0"),
             ("TOOL_WINDOW_CONTROL_ENABLED", "off"),
+            ("TOOL_SYSTEM_CONTROL_ENABLED", "0"),
             ("TOOL_RUN_SHELL_ENABLED", "true"),
             ("TOOL_FILE_OPS_ENABLED", "yes"),
         ]))
@@ -607,6 +613,7 @@ mod tests {
                 drag_screen: false,
                 open_target: false,
                 window_control: false,
+                system_control: false,
                 run_shell: true,
                 file_ops: true,
             }

@@ -301,12 +301,22 @@ pub struct WindowsKeyboard;
 
 impl KeyboardPort for WindowsKeyboard {
     fn press_combo(&self, combo: &KeyCombo) -> Result<()> {
-        let modifiers: Vec<(u16, bool)> = combo
-            .modifiers
-            .iter()
-            .map(|k| k.to_win32_vk())
-            .collect();
-        let key = combo.key.to_win32_vk();
+        let mut modifiers = Vec::with_capacity(combo.modifiers.len());
+        for &m in &combo.modifiers {
+            let vk = m.to_win32_vk().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Key '{}' is not supported via Windows keyboard injection; use system_control instead",
+                    m.canonical_name()
+                )
+            })?;
+            modifiers.push(vk);
+        }
+        let key = combo.key.to_win32_vk().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Key '{}' is not supported via Windows keyboard injection; use system_control instead",
+                combo.key.canonical_name()
+            )
+        })?;
         send_key_combo_with(&modifiers, key, KEY_HOLD_DELAY, |(vk, extended), down| {
             send_single_key(vk, extended, down)
         })

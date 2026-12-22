@@ -8,8 +8,8 @@ use crate::verification::{
     apply_verification, capture_snapshot_best_effort, verify_post_action,
 };
 use desktop_io::control::{
-    ScreenSnapshotPort, TargetOpenerPort, create_platform_target_opener, validate_http_url,
-    validate_launch_app,
+    ScreenSnapshotPort, TargetOpenerPort, create_platform_target_opener, validate_launch_app,
+    validate_open_url,
 };
 use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
 use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
@@ -88,7 +88,7 @@ impl Tool for OpenTargetTool {
     fn declaration(&self) -> FunctionDeclaration {
         FunctionDeclaration {
             name: OPEN_TARGET_TOOL_NAME.to_string(),
-            description: "Open an HTTP/HTTPS URL in the default browser or launch an application."
+            description: "Open an HTTP/HTTPS URL (or allowlisted Windows ms-settings:* page) in the default browser/OS handler, or launch an application."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -96,11 +96,11 @@ impl Tool for OpenTargetTool {
                     "target_type": {
                         "type": "string",
                         "enum": ["url", "app"],
-                        "description": "Whether to open an HTTP/HTTPS 'url' in the default browser or launch an 'app'."
+                        "description": "Whether to open an HTTP/HTTPS URL / allowlisted ms-settings:* URI ('url') or launch an 'app'."
                     },
                     "target": {
                         "type": "string",
-                        "description": "HTTP/HTTPS URL (when target_type='url') or executable/desktop app name (when target_type='app')."
+                        "description": "HTTP/HTTPS URL or allowlisted ms-settings:* page (when target_type='url'), or executable/desktop app name (when target_type='app')."
                     },
                     "args": {
                         "type": "array",
@@ -169,7 +169,7 @@ impl Tool for OpenTargetTool {
                             "Invalid 'args' argument: arguments are not allowed when target_type is 'url'.",
                         );
                     }
-                    match validate_http_url(target_raw) {
+                    match validate_open_url(target_raw) {
                         Ok(url) => (url, Vec::new()),
                         Err(err) => return ToolOutcome::err(format!("Invalid URL: {err:#}")),
                     }

@@ -143,6 +143,18 @@ pub enum KeyCode {
     Comma,
     Period,
     Slash,
+
+    // Hardware / Media
+    VolumeMute,
+    VolumeDown,
+    VolumeUp,
+    MediaNext,
+    MediaPrev,
+    MediaStop,
+    MediaPlayPause,
+    PrintScreen,
+    BrightnessDown,
+    BrightnessUp,
 }
 
 impl KeyCode {
@@ -244,6 +256,18 @@ impl KeyCode {
             "." | "period" => Self::Period,
             "/" | "slash" => Self::Slash,
 
+            // Hardware / Media
+            "volumemute" | "mute" => Self::VolumeMute,
+            "volumedown" | "voldown" => Self::VolumeDown,
+            "volumeup" | "volup" => Self::VolumeUp,
+            "medianext" | "nexttrack" => Self::MediaNext,
+            "mediaprev" | "prevtrack" => Self::MediaPrev,
+            "mediastop" => Self::MediaStop,
+            "mediaplaypause" | "playpause" => Self::MediaPlayPause,
+            "printscreen" | "prtsc" | "sysrq" => Self::PrintScreen,
+            "brightnessdown" => Self::BrightnessDown,
+            "brightnessup" => Self::BrightnessUp,
+
             _ => return None,
         };
         Some(key)
@@ -330,6 +354,16 @@ impl KeyCode {
             Self::Comma => ",",
             Self::Period => ".",
             Self::Slash => "/",
+            Self::VolumeMute => "VolumeMute",
+            Self::VolumeDown => "VolumeDown",
+            Self::VolumeUp => "VolumeUp",
+            Self::MediaNext => "MediaNext",
+            Self::MediaPrev => "MediaPrev",
+            Self::MediaStop => "MediaStop",
+            Self::MediaPlayPause => "MediaPlayPause",
+            Self::PrintScreen => "PrintScreen",
+            Self::BrightnessDown => "BrightnessDown",
+            Self::BrightnessUp => "BrightnessUp",
         }
     }
 
@@ -413,13 +447,24 @@ impl KeyCode {
             Self::PageDown => 109,
             Self::Insert => 110,
             Self::Delete => 111,
+            Self::PrintScreen => 99,
+            Self::VolumeMute => 113,
+            Self::VolumeDown => 114,
+            Self::VolumeUp => 115,
             Self::Super => 125,
+            Self::MediaNext => 163,
+            Self::MediaPlayPause => 164,
+            Self::MediaPrev => 165,
+            Self::MediaStop => 166,
+            Self::BrightnessDown => 224,
+            Self::BrightnessUp => 225,
         }
     }
 
-    /// Return the OS-independent Win32 virtual-key code and `is_extended` flag.
-    pub fn to_win32_vk(self) -> (u16, bool) {
-        match self {
+    /// Return the OS-independent Win32 virtual-key code and `is_extended` flag, or `None` if
+    /// the key has no standard Win32 `SendInput` virtual-key mapping.
+    pub fn to_win32_vk(self) -> Option<(u16, bool)> {
+        let vk = match self {
             Self::Backspace => (0x08, false),
             Self::Tab => (0x09, false),
             Self::Enter => (0x0D, false),
@@ -436,6 +481,7 @@ impl KeyCode {
             Self::Up => (0x26, true),
             Self::Right => (0x27, true),
             Self::Down => (0x28, true),
+            Self::PrintScreen => (0x2C, true),
             Self::Insert => (0x2D, true),
             Self::Delete => (0x2E, true),
             Self::Digit0 => (0x30, false),
@@ -487,6 +533,13 @@ impl KeyCode {
             Self::F10 => (0x79, false),
             Self::F11 => (0x7A, false),
             Self::F12 => (0x7B, false),
+            Self::VolumeMute => (0xAD, false),
+            Self::VolumeDown => (0xAE, false),
+            Self::VolumeUp => (0xAF, false),
+            Self::MediaNext => (0xB0, false),
+            Self::MediaPrev => (0xB1, false),
+            Self::MediaStop => (0xB2, false),
+            Self::MediaPlayPause => (0xB3, false),
             Self::Semicolon => (0xBA, false),
             Self::Equal => (0xBB, false),
             Self::Comma => (0xBC, false),
@@ -498,7 +551,9 @@ impl KeyCode {
             Self::Backslash => (0xDC, false),
             Self::RightBracket => (0xDD, false),
             Self::Apostrophe => (0xDE, false),
-        }
+            Self::BrightnessDown | Self::BrightnessUp => return None,
+        };
+        Some(vk)
     }
 }
 
@@ -747,13 +802,37 @@ mod tests {
         assert_eq!(KeyCode::F12.to_evdev_keycode(), 88);
         assert_eq!(KeyCode::Delete.to_evdev_keycode(), 111);
 
-        assert_eq!(KeyCode::Insert.to_win32_vk(), (0x2D, true));
-        assert_eq!(KeyCode::Up.to_win32_vk(), (0x26, true));
-        assert_eq!(KeyCode::Super.to_win32_vk(), (0x5B, true));
-        assert_eq!(KeyCode::A.to_win32_vk(), (0x41, false));
-        assert_eq!(KeyCode::Ctrl.to_win32_vk(), (0x11, false));
-        assert_eq!(KeyCode::Enter.to_win32_vk(), (0x0D, false));
-        assert_eq!(KeyCode::Slash.to_win32_vk(), (0xBF, false));
+        assert_eq!(KeyCode::Insert.to_win32_vk(), Some((0x2D, true)));
+        assert_eq!(KeyCode::Up.to_win32_vk(), Some((0x26, true)));
+        assert_eq!(KeyCode::Super.to_win32_vk(), Some((0x5B, true)));
+        assert_eq!(KeyCode::A.to_win32_vk(), Some((0x41, false)));
+        assert_eq!(KeyCode::Ctrl.to_win32_vk(), Some((0x11, false)));
+        assert_eq!(KeyCode::Enter.to_win32_vk(), Some((0x0D, false)));
+        assert_eq!(KeyCode::Slash.to_win32_vk(), Some((0xBF, false)));
+    }
+
+    #[test]
+    fn hardware_and_media_keys_parse_and_map() {
+        let cases = [
+            ("mute", KeyCode::VolumeMute, "VolumeMute", 113, Some((0xAD, false))),
+            ("VolumeMute", KeyCode::VolumeMute, "VolumeMute", 113, Some((0xAD, false))),
+            ("voldown", KeyCode::VolumeDown, "VolumeDown", 114, Some((0xAE, false))),
+            ("volup", KeyCode::VolumeUp, "VolumeUp", 115, Some((0xAF, false))),
+            ("nexttrack", KeyCode::MediaNext, "MediaNext", 163, Some((0xB0, false))),
+            ("prevtrack", KeyCode::MediaPrev, "MediaPrev", 165, Some((0xB1, false))),
+            ("mediastop", KeyCode::MediaStop, "MediaStop", 166, Some((0xB2, false))),
+            ("playpause", KeyCode::MediaPlayPause, "MediaPlayPause", 164, Some((0xB3, false))),
+            ("prtsc", KeyCode::PrintScreen, "PrintScreen", 99, Some((0x2C, true))),
+            ("brightnessdown", KeyCode::BrightnessDown, "BrightnessDown", 224, None),
+            ("brightnessup", KeyCode::BrightnessUp, "BrightnessUp", 225, None),
+        ];
+        for (alias, expected_code, canonical, evdev, win32) in cases {
+            let parsed = KeyCode::parse(alias).unwrap();
+            assert_eq!(parsed, expected_code, "alias={alias}");
+            assert_eq!(parsed.canonical_name(), canonical);
+            assert_eq!(parsed.to_evdev_keycode(), evdev);
+            assert_eq!(parsed.to_win32_vk(), win32);
+        }
     }
 
     #[test]

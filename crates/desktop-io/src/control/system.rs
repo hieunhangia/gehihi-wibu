@@ -59,6 +59,69 @@ pub fn validate_http_url(raw: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
+const ALLOWED_WINDOWS_SETTINGS_PAGES: &[&str] = &[
+    "display",
+    "sound",
+    "network",
+    "network-wifi",
+    "bluetooth",
+    "batterysaver",
+    "powersleep",
+    "personalization",
+    "colors",
+    "appsfeatures",
+    "dateandtime",
+    "regionlanguage",
+    "privacy",
+    "windowsupdate",
+    "about",
+    "notifications",
+    "storage",
+    "devices",
+    "mousetouchpad",
+    "typing",
+    "defaultapps",
+    "multitasking",
+];
+
+/// Validates a safe allowlisted `ms-settings:<page>` Windows Settings URI.
+pub fn validate_windows_settings_uri(raw: &str) -> Result<String> {
+    if raw.chars().any(|c| c.is_ascii_control()) {
+        bail!("Settings URI must not contain control characters or whitespace");
+    }
+    let uri = raw.trim();
+    if uri.is_empty() {
+        bail!("Settings URI must not be empty");
+    }
+    if uri.chars().any(char::is_whitespace) {
+        bail!("Settings URI must not contain control characters or whitespace");
+    }
+    let Some(prefix) = uri.get(..12) else {
+        bail!("Settings URI must start with ms-settings:");
+    };
+    if !prefix.eq_ignore_ascii_case("ms-settings:") {
+        bail!("Settings URI must start with ms-settings:");
+    }
+    let page = uri[12..].to_ascii_lowercase();
+    if ALLOWED_WINDOWS_SETTINGS_PAGES.contains(&page.as_str()) {
+        Ok(format!("ms-settings:{page}"))
+    } else {
+        bail!("Settings URI page '{page}' is not in the allowed ms-settings list");
+    }
+}
+
+/// Validates either an `http://`/`https://` URL or an allowlisted `ms-settings:*` URI.
+pub fn validate_open_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed
+        .get(..12)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ms-settings:"))
+    {
+        return validate_windows_settings_uri(raw);
+    }
+    validate_http_url(raw)
+}
+
 /// Validates and normalizes an application name/path and its argument list.
 pub fn validate_launch_app(app: &str, args: &[String]) -> Result<(String, Vec<String>)> {
     if app.chars().any(|c| c.is_control() || c == '\0') {
@@ -403,6 +466,9 @@ mod linux_impl {
 
     impl TargetOpenerPort for LinuxTargetOpener {
         fn open_url(&self, url: &str) -> Result<()> {
+            if super::validate_windows_settings_uri(url).is_ok() {
+                bail!("ms-settings: URIs are only supported on Windows");
+            }
             let url = validate_http_url(url)?;
             spawn_detached("xdg-open", &[url])
                 .context("Failed to launch URL via xdg-open")
@@ -525,8 +591,7 @@ mod windows_impl {
 
     use super::{
         REDACTED_CHILD_ENV_VARS, TargetOpenerPort, WindowControlPort, WindowInfo,
-        is_safe_launcher_fallback_name, parse_win32_hwnd_id, validate_http_url,
-        validate_launch_app,
+        is_safe_launcher_fallback_name, parse_win32_hwnd_id, validate_launch_app,
     };
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -592,7 +657,7 @@ mod windows_impl {
 
     impl TargetOpenerPort for WindowsTargetOpener {
         fn open_url(&self, url: &str) -> Result<()> {
-            let url = validate_http_url(url)?;
+            let url = super::validate_open_url(url)?;
             shell_execute_open(&url)
         }
 
@@ -774,6 +839,39 @@ mod tests {
             too_long.as_str(),
         ] {
             assert!(validate_http_url(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn validate_windows_settings_uri_and_open_url_enforce_allowlist() {
+        assert_eq!(
+            validate_windows_settings_uri("  MS-SETTINGS:Display  ").unwrap(),
+            "ms-settings:display"
+        );
+        assert_eq!(
+            validate_open_url("ms-settings:sound").unwrap(),
+            "ms-settings:sound"
+        );
+        assert_eq!(
+            validate_open_url("https://example.com").unwrap(),
+            "https://example.com"
+        );
+
+        for bad in [
+            "ms-settings:",
+            "ms-settings:developers",
+            "ms-settings:../../bad",
+            "ms-settings:display?foo=1",
+            "ms-settings:display\n",
+            "ms-msdt:/id PCWDiagnostic",
+            "search-ms:query=secret",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_open_url(bad).is_err(),
+                "expected validate_open_url error for {bad:?}"
+            );
         }
     }
 
