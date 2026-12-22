@@ -576,17 +576,24 @@ mod windows_impl {
     use std::ffi::OsStr;
     use std::io::ErrorKind;
     use std::iter::once;
+    use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
     use std::process::{Command, Stdio};
-    use std::ptr::null_mut;
+    use std::ptr::{null, null_mut};
 
     use anyhow::{Context, Result, bail};
-    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowTextW, IsIconic, IsWindow,
+        BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow,
+        GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
         IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
-        WM_CLOSE,
+        WM_CLOSE, WS_EX_TOOLWINDOW,
     };
 
     use super::{
@@ -594,20 +601,93 @@ mod windows_impl {
         is_safe_launcher_fallback_name, parse_win32_hwnd_id, validate_launch_app,
     };
 
+    struct ComInitGuard {
+        should_uninit: bool,
+    }
+
+    impl ComInitGuard {
+        fn init_sta() -> Result<Self> {
+            // SAFETY: `CoInitializeEx` with a NULL reserved pointer initializes COM on the
+            // calling thread as single-threaded apartment (STA) with OLE1 DDE disabled.
+            let hr = unsafe {
+                CoInitializeEx(
+                    null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            if hr == S_OK || hr == S_FALSE {
+                Ok(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                Ok(Self {
+                    should_uninit: false,
+                })
+            } else {
+                bail!("CoInitializeEx failed with HRESULT {hr:#010X}");
+            }
+        }
+    }
+
+    impl Drop for ComInitGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: `should_uninit` is only true when `CoInitializeEx` returned
+                // `S_OK` or `S_FALSE` on this thread, so it must be balanced once.
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    struct ThreadInputAttachGuard {
+        cur_tid: u32,
+        fg_tid: u32,
+        attached: bool,
+    }
+
+    impl ThreadInputAttachGuard {
+        fn attach(cur_tid: u32, fg_tid: u32) -> Self {
+            // SAFETY: Attaches the calling thread's input queue to the foreground thread
+            // for the duration of this guard; `Drop` unconditionally detaches if attached.
+            let attached = unsafe { AttachThreadInput(cur_tid, fg_tid, 1) } != 0;
+            Self {
+                cur_tid,
+                fg_tid,
+                attached,
+            }
+        }
+    }
+
+    impl Drop for ThreadInputAttachGuard {
+        fn drop(&mut self) {
+            if self.attached {
+                // SAFETY: Balances the successful `AttachThreadInput(..., 1)` call in `attach`.
+                unsafe {
+                    AttachThreadInput(self.cur_tid, self.fg_tid, 0);
+                }
+            }
+        }
+    }
+
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(once(0)).collect()
     }
 
     fn shell_execute_open(target: &str) -> Result<()> {
+        let _com = ComInitGuard::init_sta()?;
         let verb = to_wide_null("open");
         let file = to_wide_null(target);
+        // SAFETY: `verb` and `file` are NUL-terminated UTF-16 buffers that outlive the call;
+        // COM is initialized on the calling thread by `_com`.
         let ret = unsafe {
             ShellExecuteW(
                 null_mut(),
                 verb.as_ptr(),
                 file.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
+                null(),
+                null(),
                 SW_SHOWNORMAL,
             )
         };
@@ -623,11 +703,33 @@ mod windows_impl {
     }
 
     unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to the stack-allocated `EnumState` in `list_windows`.
         let state = unsafe { &mut *(lparam as *mut EnumState) };
+        // SAFETY: `hwnd` is provided by `EnumWindows` during enumeration.
         if unsafe { IsWindowVisible(hwnd) } == 0 {
             return 1;
         }
+        let mut cloaked: u32 = 0;
+        // SAFETY: `cloaked` is a valid `u32` buffer matching `size_of::<u32>()`.
+        // Non-zero HRESULT is treated as not cloaked so valid windows are not hidden.
+        let dwm_hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&mut cloaked as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            )
+        };
+        if dwm_hr == 0 && cloaked != 0 {
+            return 1;
+        }
+        // SAFETY: Queries extended window style flags for the enumerated `hwnd`.
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+        if (ex_style & WS_EX_TOOLWINDOW) != 0 {
+            return 1;
+        }
         let mut title_buf = [0u16; 512];
+        // SAFETY: `title_buf` has capacity for `title_buf.len()` UTF-16 code units.
         let title_len =
             unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
         if title_len <= 0 {
@@ -636,6 +738,7 @@ mod windows_impl {
         let title_len = (title_len as usize).min(title_buf.len());
         let title = String::from_utf16_lossy(&title_buf[..title_len]);
         let mut class_buf = [0u16; 256];
+        // SAFETY: `class_buf` has capacity for `class_buf.len()` UTF-16 code units.
         let class_len =
             unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
         let app_id = if class_len > 0 {
@@ -692,9 +795,11 @@ mod windows_impl {
     impl WindowControlPort for WindowsWindowControl {
         fn list_windows(&self) -> Result<Vec<WindowInfo>> {
             let mut state = EnumState {
+                // SAFETY: `GetForegroundWindow` takes no arguments and returns an `HWND` or NULL.
                 foreground: unsafe { GetForegroundWindow() },
                 windows: Vec::new(),
             };
+            // SAFETY: `state` remains on the stack for the synchronous `EnumWindows` call.
             unsafe {
                 EnumWindows(
                     Some(enum_windows_proc),
@@ -706,25 +811,68 @@ mod windows_impl {
 
         fn focus_window(&self, id: &str) -> Result<()> {
             let hwnd = parse_win32_hwnd_id(id)? as HWND;
+            // SAFETY: `IsWindow` validates whether `hwnd` currently identifies a window.
             if unsafe { IsWindow(hwnd) } == 0 {
                 bail!("Window '{id}' does not exist");
             }
-            unsafe {
-                if IsIconic(hwnd) != 0 {
+            // SAFETY: `hwnd` was validated by `IsWindow` above.
+            if unsafe { GetForegroundWindow() } == hwnd {
+                if unsafe { IsIconic(hwnd) } != 0 {
+                    unsafe {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                }
+                return Ok(());
+            }
+            // SAFETY: Restore minimized window before requesting foreground activation.
+            if unsafe { IsIconic(hwnd) } != 0 {
+                unsafe {
                     ShowWindow(hwnd, SW_RESTORE);
                 }
-                if SetForegroundWindow(hwnd) == 0 {
-                    bail!("Failed to focus window '{id}'");
+            }
+            // SAFETY: `hwnd` is a valid window handle; attempt direct foreground activation first.
+            if unsafe { SetForegroundWindow(hwnd) } != 0 {
+                return Ok(());
+            }
+
+            // SAFETY: Query foreground and current thread IDs to attempt a guarded input attach.
+            let fg = unsafe { GetForegroundWindow() };
+            let fg_tid = if !fg.is_null() {
+                unsafe { GetWindowThreadProcessId(fg, null_mut()) }
+            } else {
+                0
+            };
+            let cur_tid = unsafe { GetCurrentThreadId() };
+            let set_ok = if fg_tid != 0 && fg_tid != cur_tid {
+                let _attach = ThreadInputAttachGuard::attach(cur_tid, fg_tid);
+                // SAFETY: `hwnd` is validated; input attach is reverted when `_attach` drops.
+                unsafe {
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd)
                 }
+            } else {
+                // SAFETY: `hwnd` is validated; retry activation without attaching to self.
+                unsafe {
+                    BringWindowToTop(hwnd);
+                    SetForegroundWindow(hwnd)
+                }
+            };
+            // SAFETY: Verify whether `hwnd` actually became the foreground window.
+            if set_ok == 0 && unsafe { GetForegroundWindow() } != hwnd {
+                bail!(
+                    "Failed to focus window '{id}' (Windows focus-stealing restriction or target window may be elevated/UIPI-protected)"
+                );
             }
             Ok(())
         }
 
         fn close_window(&self, id: &str) -> Result<()> {
             let hwnd = parse_win32_hwnd_id(id)? as HWND;
+            // SAFETY: `IsWindow` validates whether `hwnd` currently identifies a window.
             if unsafe { IsWindow(hwnd) } == 0 {
                 bail!("Window '{id}' does not exist");
             }
+            // SAFETY: Posts `WM_CLOSE` asynchronously to the validated window handle.
             if unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) } == 0 {
                 bail!("Failed to send WM_CLOSE to window '{id}'");
             }

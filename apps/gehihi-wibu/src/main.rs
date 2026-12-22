@@ -17,6 +17,7 @@ const DEFAULT_LOG_FILTER: &str = "info,gehihi_wibu=debug,agent_tools=debug,avata
 const DEFAULT_LOG_FILTER: &str = "info";
 
 fn main() -> anyhow::Result<()> {
+    desktop_io::init_windows_dpi_awareness();
     dotenvy::dotenv().ok();
 
     let filter = EnvFilter::try_from_default_env()

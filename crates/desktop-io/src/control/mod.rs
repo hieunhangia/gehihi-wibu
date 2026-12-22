@@ -25,7 +25,7 @@ pub use verify::{
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 
 use crate::typing::{ClipboardPort, KeyboardPort, TextTyper};
@@ -213,6 +213,61 @@ pub fn normalized_to_stream_coords(
         point.x * (width - 1) as f64,
         point.y * (height - 1) as f64,
     ))
+}
+
+/// Compute the exact bounding union of one or more non-empty monitor rectangles
+/// using checked `i64` arithmetic.
+pub fn compute_virtual_desktop_bounds(rects: &[ScreenRect]) -> Result<ScreenRect> {
+    if rects.is_empty() {
+        bail!("at least one monitor rectangle is required");
+    }
+
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_right = i64::MIN;
+    let mut max_bottom = i64::MIN;
+
+    for r in rects {
+        if r.width == 0 || r.height == 0 {
+            bail!(
+                "monitor rectangle dimensions must be non-zero (got {}x{})",
+                r.width,
+                r.height
+            );
+        }
+        let left = i64::from(r.x);
+        let top = i64::from(r.y);
+        let right = left
+            .checked_add(i64::from(r.width))
+            .context("monitor rectangle right edge overflow")?;
+        let bottom = top
+            .checked_add(i64::from(r.height))
+            .context("monitor rectangle bottom edge overflow")?;
+
+        min_x = min_x.min(left);
+        min_y = min_y.min(top);
+        max_right = max_right.max(right);
+        max_bottom = max_bottom.max(bottom);
+    }
+
+    let width_i64 = max_right
+        .checked_sub(min_x)
+        .context("virtual desktop width overflow")?;
+    let height_i64 = max_bottom
+        .checked_sub(min_y)
+        .context("virtual desktop height overflow")?;
+
+    let x = i32::try_from(min_x).context("virtual desktop origin x out of i32 range")?;
+    let y = i32::try_from(min_y).context("virtual desktop origin y out of i32 range")?;
+    let width = u32::try_from(width_i64).context("virtual desktop width out of u32 range")?;
+    let height = u32::try_from(height_i64).context("virtual desktop height out of u32 range")?;
+
+    Ok(ScreenRect {
+        x,
+        y,
+        width,
+        height,
+    })
 }
 
 pub fn normalized_to_win32_virtual_desktop(
@@ -581,6 +636,51 @@ mod tests {
         );
         assert!(normalized_to_stream_coords(p0, 0, 1080).is_err());
         assert!(normalized_to_stream_coords(p0, 1920, 0).is_err());
+    }
+
+    #[test]
+    fn compute_virtual_desktop_bounds_handles_single_multi_negative_and_errors() {
+        let single = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(compute_virtual_desktop_bounds(&[single]).unwrap(), single);
+
+        let left_monitor = ScreenRect {
+            x: -1920,
+            y: -200,
+            width: 1920,
+            height: 1200,
+        };
+        let bounds = compute_virtual_desktop_bounds(&[single, left_monitor]).unwrap();
+        assert_eq!(
+            bounds,
+            ScreenRect {
+                x: -1920,
+                y: -200,
+                width: 3840,
+                height: 1280,
+            }
+        );
+
+        assert!(compute_virtual_desktop_bounds(&[]).is_err());
+
+        let zero_w = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 1080,
+        };
+        let zero_h = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 0,
+        };
+        assert!(compute_virtual_desktop_bounds(&[zero_w]).is_err());
+        assert!(compute_virtual_desktop_bounds(&[single, zero_h]).is_err());
     }
 
     #[test]

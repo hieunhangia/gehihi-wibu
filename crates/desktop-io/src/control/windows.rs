@@ -4,22 +4,22 @@ use std::mem::size_of;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use windows_sys::Win32::Foundation::GetLastError;
+use windows_sys::Win32::Foundation::{BOOL, GetLastError, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, SendInput,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-};
 use xcap::Monitor;
 
 use crate::control::{
     DEFAULT_DRAG_STEPS, MouseButton, NormalizedPoint, PointerPort, ScreenRect, ScreenSnapshot,
-    ScreenSnapshotPort, ScrollDirection, normalized_to_win32_virtual_desktop, run_click_with,
-    run_drag_with, validate_scroll_ticks,
+    ScreenSnapshotPort, ScrollDirection, compute_virtual_desktop_bounds,
+    normalized_to_win32_virtual_desktop, run_click_with, run_drag_with, validate_scroll_ticks,
 };
 use crate::screen::frame::{PixelFormat, RawFrame, encode_frame_jpeg};
 
@@ -39,6 +39,7 @@ fn primary_monitor() -> Result<Monitor> {
 }
 
 fn primary_monitor_rect() -> Result<ScreenRect> {
+    crate::init_windows_dpi_awareness();
     let monitor = primary_monitor()?;
     let x = monitor.x().context("failed to read monitor x")?;
     let y = monitor.y().context("failed to read monitor y")?;
@@ -52,16 +53,70 @@ fn primary_monitor_rect() -> Result<ScreenRect> {
     })
 }
 
-fn virtual_desktop_rect() -> ScreenRect {
-    // SAFETY: `GetSystemMetrics` is safe to call with these `SM_*VIRTUALSCREEN` constants.
-    unsafe {
-        ScreenRect {
-            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
-            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
-            width: GetSystemMetrics(SM_CXVIRTUALSCREEN).max(0) as u32,
-            height: GetSystemMetrics(SM_CYVIRTUALSCREEN).max(0) as u32,
+unsafe extern "system" fn enum_monitors_proc(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _clip_rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    // SAFETY: `lparam` points to the stack-allocated `Vec<ScreenRect>` created in
+    // `virtual_desktop_rect` for the synchronous duration of `EnumDisplayMonitors`.
+    let rects = unsafe { &mut *(lparam as *mut Vec<ScreenRect>) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    // SAFETY: `hmonitor` is valid during the callback and `info.cbSize` is initialized.
+    if unsafe { GetMonitorInfoW(hmonitor, &mut info) } != 0 {
+        let r = info.rcMonitor;
+        let width = i64::from(r.right) - i64::from(r.left);
+        let height = i64::from(r.bottom) - i64::from(r.top);
+        if width > 0
+            && height > 0
+            && let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height))
+        {
+            rects.push(ScreenRect {
+                x: r.left,
+                y: r.top,
+                width: w,
+                height: h,
+            });
         }
     }
+    1
+}
+
+fn virtual_desktop_rect() -> Result<ScreenRect> {
+    crate::init_windows_dpi_awareness();
+    let mut rects: Vec<ScreenRect> = Vec::new();
+    // SAFETY: Passing NULL for HDC and clip rect enumerates all display monitors.
+    // `rects` lives on the stack for the entire synchronous `EnumDisplayMonitors` call.
+    let ok = unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(enum_monitors_proc),
+            (&mut rects as *mut Vec<ScreenRect>) as LPARAM,
+        )
+    };
+    if ok == 0 {
+        // SAFETY: `GetLastError` reads the calling thread's last-error code.
+        let err = unsafe { GetLastError() };
+        bail!("EnumDisplayMonitors failed with Win32 error {err}");
+    }
+    compute_virtual_desktop_bounds(&rects)
 }
 
 fn send_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> Result<()> {
@@ -83,6 +138,11 @@ fn send_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> Result<()>
     if sent != 1 {
         // SAFETY: `GetLastError` reads the calling thread's last-error code.
         let err = unsafe { GetLastError() };
+        if err == 0 || err == 5 {
+            bail!(
+                "SendInput mouse event failed (flags={flags:#X}, Win32 error {err}; possible UIPI block: target window may be elevated/Administrator)"
+            );
+        }
         bail!("SendInput mouse event failed (flags={flags:#X}, Win32 error {err})");
     }
     Ok(())
@@ -90,7 +150,7 @@ fn send_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> Result<()>
 
 fn move_to_normalized(point: NormalizedPoint) -> Result<()> {
     let monitor = primary_monitor_rect()?;
-    let virtual_desktop = virtual_desktop_rect();
+    let virtual_desktop = virtual_desktop_rect()?;
     let (dx, dy) = normalized_to_win32_virtual_desktop(point, monitor, virtual_desktop)?;
     send_mouse_input(
         dx,
