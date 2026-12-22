@@ -98,6 +98,9 @@ pub fn point_in_interactive_rects(pos: Pos2, rects: &[Rect], pad: f32) -> bool {
 pub enum HudAction {
     ToggleSession,
     ToggleMic,
+    ToggleTextInput,
+    CloseTextInput,
+    SendText,
     DismissNotice,
     CycleCorner,
     CycleWindowScale,
@@ -112,6 +115,9 @@ pub struct HudViewState<'a> {
     pub notice: Option<&'a NoticeBanner>,
     pub window_scale: theme::WindowScalePreset,
     pub show_corner_button: bool,
+    pub text_input_open: bool,
+    pub focus_text_input: bool,
+    pub ime_preedit_active: bool,
 }
 
 pub fn compact_status_label(kind: UiStatusKind) -> &'static str {
@@ -347,6 +353,56 @@ fn paint_move_corner_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     );
 }
 
+fn paint_chat_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let side = rect.width().min(rect.height());
+    let stroke_w = (side * 0.12).clamp(1.1, 1.8);
+    let stroke = Stroke::new(stroke_w, color);
+
+    let bubble = Rect::from_min_max(
+        Pos2::new(rect.left() + side * 0.08, rect.top() + side * 0.12),
+        Pos2::new(rect.right() - side * 0.08, rect.bottom() - side * 0.28),
+    );
+    painter.rect_stroke(bubble, CornerRadius::same(3), stroke, egui::StrokeKind::Inside);
+
+    // Small tail at bottom-left of bubble
+    let tail_start = Pos2::new(bubble.left() + bubble.width() * 0.22, bubble.bottom());
+    let tail_tip = Pos2::new(bubble.left() + bubble.width() * 0.14, rect.bottom() - side * 0.06);
+    let tail_end = Pos2::new(bubble.left() + bubble.width() * 0.44, bubble.bottom());
+    painter.line_segment([tail_start, tail_tip], stroke);
+    painter.line_segment([tail_tip, tail_end], stroke);
+
+    // Two subtle text lines inside bubble
+    let y1 = bubble.top() + bubble.height() * 0.36;
+    let y2 = bubble.top() + bubble.height() * 0.66;
+    painter.line_segment(
+        [
+            Pos2::new(bubble.left() + bubble.width() * 0.22, y1),
+            Pos2::new(bubble.right() - bubble.width() * 0.22, y1),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(bubble.left() + bubble.width() * 0.22, y2),
+            Pos2::new(bubble.right() - bubble.width() * 0.38, y2),
+        ],
+        stroke,
+    );
+}
+
+fn paint_send_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let r = rect.shrink(rect.width().min(rect.height()) * 0.14);
+    let tip = Pos2::new(r.right(), r.top() + r.height() * 0.08);
+    let tail_top = Pos2::new(r.left(), r.top() + r.height() * 0.44);
+    let tail_bottom = Pos2::new(r.left() + r.width() * 0.54, r.bottom());
+    let notch = Pos2::new(r.left() + r.width() * 0.46, r.top() + r.height() * 0.54);
+    let stroke_w = (rect.width().min(rect.height()) * 0.12).clamp(1.2, 1.8);
+    let stroke = Stroke::new(stroke_w, color);
+
+    painter.add(Shape::line(vec![tail_top, tip, tail_bottom, notch, tail_top], stroke));
+    painter.line_segment([notch, tip], stroke);
+}
+
 fn pill_frame(pad_h: i8, pad_v: i8) -> Frame {
     Frame::NONE
         .fill(Color32::from_rgba_unmultiplied(28, 26, 33, 199))
@@ -409,9 +465,13 @@ fn measure_text_width(ui: &egui::Ui, text: &str, font_size: f32) -> f32 {
     })
 }
 
-pub fn draw_hud(ctx: &egui::Context, state: &HudViewState<'_>) -> HudOutput {
+pub fn draw_hud(
+    ctx: &egui::Context,
+    state: &HudViewState<'_>,
+    text_draft: &mut String,
+) -> HudOutput {
     let mut actions = Vec::new();
-    let mut interactive_rects = Vec::with_capacity(4);
+    let mut interactive_rects = Vec::with_capacity(5);
     let compact = state.window_scale.is_compact();
     let margin = if compact { 4.0 } else { 8.0 };
     let screen_rect = ctx.content_rect();
@@ -757,10 +817,209 @@ pub fn draw_hud(ctx: &egui::Context, state: &HudViewState<'_>) -> HudOutput {
                             actions.push(HudAction::ToggleMic);
                         }
                     }
+                    // Text-input toggle button next to Mic
+                    let chat_btn_size = if compact {
+                        Vec2::new(26.0, 22.0)
+                    } else {
+                        Vec2::new(28.0, 26.0)
+                    };
+                    let chat_icon_color = if state.text_input_open {
+                        Color32::from_rgb(0x93, 0xC5, 0xFD)
+                    } else {
+                        Color32::WHITE
+                    };
+                    let (chat_rect, chat_resp) =
+                        ui.allocate_exact_size(chat_btn_size, Sense::click());
+                    let chat_bg = if state.text_input_open {
+                        if chat_resp.is_pointer_button_down_on() {
+                            Color32::from_rgba_unmultiplied(147, 197, 253, 88)
+                        } else if chat_resp.hovered() {
+                            Color32::from_rgba_unmultiplied(147, 197, 253, 72)
+                        } else {
+                            Color32::from_rgba_unmultiplied(147, 197, 253, 56)
+                        }
+                    } else if chat_resp.is_pointer_button_down_on() {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 66)
+                    } else if chat_resp.hovered() {
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 41)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    if chat_bg != Color32::TRANSPARENT {
+                        ui.painter()
+                            .rect_filled(chat_rect, CornerRadius::same(255), chat_bg);
+                    }
+                    let chat_icon_rect = Rect::from_center_size(
+                        chat_rect.center(),
+                        Vec2::splat(if compact { 12.0 } else { 14.0 }),
+                    );
+                    paint_chat_icon(ui.painter(), chat_icon_rect, chat_icon_color);
+                    if chat_resp.clicked() {
+                        actions.push(HudAction::ToggleTextInput);
+                    }
                 });
             });
         });
     interactive_rects.push(bottom_resp.response.rect);
+
+    // 5. Optional collapsible multiline text composer above bottom pill
+    if state.text_input_open {
+        let composer_offset_y = -(bottom_resp.response.rect.height() + margin + 6.0);
+        let composer_w = (screen_rect.width() - margin * 2.0).clamp(116.0, 360.0);
+        let pad_h: i8 = if compact { 5 } else { 8 };
+        let pad_v: i8 = if compact { 4 } else { 6 };
+        let inner_w = (composer_w - (pad_h as f32) * 2.0).max(80.0);
+
+        let composer_resp = egui::Area::new(Id::new("hud_text_composer"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, composer_offset_y))
+            .order(Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_max_width(composer_w);
+                Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(24, 22, 30, 226))
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 62),
+                    ))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(pad_h, pad_v))
+                    .show(ui, |ui| {
+                        // Force dark visuals so Windows Light Mode never renders dark text on dark glass.
+                        let mut visuals = egui::Visuals::dark();
+                        visuals.override_text_color = Some(Color32::WHITE);
+                        visuals.selection.bg_fill = Color32::from_rgb(0x25, 0x63, 0xEB);
+                        visuals.text_cursor.stroke = Stroke::new(1.5_f32, Color32::WHITE);
+                        ui.style_mut().visuals = visuals;
+                        ui.set_width(inner_w);
+
+                        let scroll_out = egui::ScrollArea::vertical()
+                            .id_salt("hud_text_scroll")
+                            .max_height(if compact { 46.0 } else { 78.0 })
+                            .show(ui, |ui| {
+                                let edit = egui::TextEdit::multiline(text_draft)
+                                    .id(Id::new("hud_text_input"))
+                                    .char_limit(4000)
+                                    .desired_rows(if compact { 2 } else { 3 })
+                                    .desired_width(f32::INFINITY)
+                                    .frame(false)
+                                    .font(egui::FontId::proportional(if compact {
+                                        10.5
+                                    } else {
+                                        12.5
+                                    }))
+                                    .text_color(Color32::WHITE)
+                                    .hint_text(
+                                        RichText::new(if compact {
+                                            "Nhập lệnh..."
+                                        } else {
+                                            "Nhập lệnh cho Gemini..."
+                                        })
+                                        .color(Color32::from_rgba_unmultiplied(255, 255, 255, 115)),
+                                    )
+                                    .return_key(Some(egui::KeyboardShortcut::new(
+                                        egui::Modifiers::SHIFT,
+                                        egui::Key::Enter,
+                                    )));
+                                ui.add(edit)
+                            });
+
+                        let text_resp = scroll_out.inner;
+                        if state.focus_text_input {
+                            text_resp.request_focus();
+                        }
+
+                        let has_ime_event_this_frame = ctx.input(|i| {
+                            i.events
+                                .iter()
+                                .any(|ev| matches!(ev, egui::Event::Ime(_)))
+                        });
+                        if !state.ime_preedit_active && !has_ime_event_this_frame {
+                            if text_resp.has_focus() {
+                                let enter_pressed = ctx.input(|i| {
+                                    i.events.iter().any(|ev| {
+                                        matches!(
+                                            ev,
+                                            egui::Event::Key {
+                                                key: egui::Key::Enter,
+                                                pressed: true,
+                                                modifiers,
+                                                ..
+                                            } if !modifiers.shift
+                                                && !modifiers.ctrl
+                                                && !modifiers.alt
+                                                && !modifiers.command
+                                        )
+                                    })
+                                });
+                                if enter_pressed {
+                                    actions.push(HudAction::SendText);
+                                }
+                            }
+                            let escape_pressed = ctx.input(|i| {
+                                i.events.iter().any(|ev| {
+                                    matches!(
+                                        ev,
+                                        egui::Event::Key {
+                                            key: egui::Key::Escape,
+                                            pressed: true,
+                                            ..
+                                        }
+                                    )
+                                })
+                            });
+                            if escape_pressed {
+                                actions.push(HudAction::CloseTextInput);
+                            }
+                        }
+
+                        ui.add_space(if compact { 2.0 } else { 4.0 });
+                        let can_send = !text_draft.trim().is_empty()
+                            && state.connection != ConnectionPhase::Stopping;
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let send_size = if compact {
+                                Vec2::new(24.0, 20.0)
+                            } else {
+                                Vec2::new(26.0, 22.0)
+                            };
+                            let send_color = if can_send {
+                                Color32::from_rgb(0x60, 0xA5, 0xFA)
+                            } else {
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 115)
+                            };
+                            if pill_button(
+                                ui,
+                                "send",
+                                send_size,
+                                can_send,
+                                |painter, rect, ink| {
+                                    let icon_rect = Rect::from_center_size(
+                                        rect.center(),
+                                        Vec2::splat(if compact { 12.0 } else { 13.0 }),
+                                    );
+                                    paint_send_icon(painter, icon_rect, ink);
+                                },
+                                send_color,
+                            ) {
+                                actions.push(HudAction::SendText);
+                            }
+
+                            if !compact {
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new("Enter gửi · Shift+Enter xuống dòng")
+                                            .size(9.5)
+                                            .color(Color32::from_rgba_unmultiplied(
+                                                255, 255, 255, 130,
+                                            )),
+                                    );
+                                });
+                            }
+                        });
+                    });
+            });
+        interactive_rects.push(composer_resp.response.rect);
+    }
 
     HudOutput {
         actions,
@@ -849,11 +1108,15 @@ mod tests {
                 notice: notice_opt,
                 window_scale: scale,
                 show_corner_button: show_corner,
+                text_input_open: false,
+                focus_text_input: false,
+                ime_preedit_active: false,
             };
 
+            let mut draft = String::new();
             let mut hud_output = HudOutput::default();
             let output = ctx.run(raw_input, |ctx| {
-                hud_output = draw_hud(ctx, &state);
+                hud_output = draw_hud(ctx, &state, &mut draft);
             });
 
             assert!(hud_output.actions.is_empty());
@@ -909,5 +1172,189 @@ mod tests {
             &rects,
             4.0
         ));
+    }
+
+    #[test]
+    fn draw_hud_composer_rect_does_not_overlap_bottom_pill() {
+        let ctx = egui::Context::default();
+        configure_hud_fonts(&ctx);
+
+        for scale in [
+            theme::WindowScalePreset::Half,
+            theme::WindowScalePreset::OneX,
+            theme::WindowScalePreset::TwoX,
+        ] {
+            let (w, h) = scale.window_size_px();
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(w as f32, h as f32),
+                )),
+                ..Default::default()
+            };
+            let state = HudViewState {
+                status_kind: UiStatusKind::Idle,
+                status_tone: UiStatusTone::Idle,
+                connection: ConnectionPhase::Idle,
+                mic_muted: false,
+                notice: None,
+                window_scale: scale,
+                show_corner_button: false,
+                text_input_open: true,
+                focus_text_input: true,
+                ime_preedit_active: false,
+            };
+            let mut draft = "Xin chào".to_string();
+            let mut hud_output = HudOutput::default();
+            // Run two frames so egui anchors settle from initial (0, 0) sizing pass.
+            for _ in 0..2 {
+                let frame_input = egui::RawInput {
+                    screen_rect: raw_input.screen_rect,
+                    ..Default::default()
+                };
+                let _ = ctx.run(frame_input, |ctx| {
+                    hud_output = draw_hud(ctx, &state, &mut draft);
+                });
+            }
+            assert_eq!(hud_output.interactive_rects.len(), 4);
+            let bottom_rect = hud_output.interactive_rects[2];
+            let composer_rect = hud_output.interactive_rects[3];
+            assert!(
+                composer_rect.bottom() <= bottom_rect.top(),
+                "composer {composer_rect:?} must sit above bottom pill {bottom_rect:?} for scale {scale:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn draw_hud_composer_enter_shift_enter_escape_and_ime_guard() {
+        let make_state = |focus: bool, ime_preedit: bool| HudViewState {
+            status_kind: UiStatusKind::Listening,
+            status_tone: UiStatusTone::Listening,
+            connection: ConnectionPhase::Active,
+            mic_muted: false,
+            notice: None,
+            window_scale: theme::WindowScalePreset::OneX,
+            show_corner_button: false,
+            text_input_open: true,
+            focus_text_input: focus,
+            ime_preedit_active: ime_preedit,
+        };
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 320.0)));
+        let run_frame =
+            |ctx: &egui::Context, state: &HudViewState<'_>, draft: &mut String, events: Vec<egui::Event>| {
+                let raw_input = egui::RawInput {
+                    screen_rect: screen,
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let mut hud_output = HudOutput::default();
+                let _ = ctx.run(raw_input, |ctx| {
+                    hud_output = draw_hud(ctx, state, draft);
+                });
+                hud_output.actions
+            };
+
+        let ctx = egui::Context::default();
+        configure_hud_fonts(&ctx);
+        let mut draft = "Chào".to_string();
+        // Establish focus on the text input
+        let _ = run_frame(&ctx, &make_state(true, false), &mut draft, vec![]);
+
+        // Plain Enter -> SendText (without inserting newline)
+        let actions = run_frame(
+            &ctx,
+            &make_state(false, false),
+            &mut draft,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(actions, vec![HudAction::SendText]);
+        assert!(!draft.contains('\n'));
+
+        // Shift+Enter -> inserts newline, does NOT send
+        let actions = run_frame(
+            &ctx,
+            &make_state(false, false),
+            &mut draft,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::SHIFT,
+            }],
+        );
+        assert!(actions.is_empty());
+        assert!(draft.contains('\n'));
+
+        // Enter during IME preedit -> must NOT emit SendText
+        let actions = run_frame(
+            &ctx,
+            &make_state(false, true),
+            &mut draft,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: Some(egui::Key::Enter),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!actions.contains(&HudAction::SendText));
+
+        // Same-frame IME Commit + Enter -> must NOT emit SendText
+        let actions = run_frame(
+            &ctx,
+            &make_state(false, false),
+            &mut draft,
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Commit("tiếng".to_string())),
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: Some(egui::Key::Enter),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!actions.contains(&HudAction::SendText));
+
+        // Escape during IME preedit -> must NOT close composer
+        let actions = run_frame(
+            &ctx,
+            &make_state(false, true),
+            &mut draft,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!actions.contains(&HudAction::CloseTextInput));
+
+        // Escape outside IME preedit -> CloseTextInput
+        let actions = run_frame(
+            &ctx,
+            &make_state(false, false),
+            &mut draft,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(actions, vec![HudAction::CloseTextInput]);
     }
 }

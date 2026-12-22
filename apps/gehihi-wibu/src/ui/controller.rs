@@ -48,6 +48,7 @@ pub enum ControllerCommand {
     Start { run_id: u64, mic_muted: bool },
     Stop { run_id: u64 },
     SetMicMuted(bool),
+    SendText { run_id: u64, text: String },
 }
 
 #[derive(Debug, Clone)]
@@ -384,7 +385,8 @@ pub async fn run_controller_loop(
                         break;
                     }
                 }
-                Some(ControllerCommand::SetMicMuted(_)) => {}
+                Some(ControllerCommand::SetMicMuted(_))
+                | Some(ControllerCommand::SendText { .. }) => {}
             }
             continue;
         };
@@ -405,6 +407,49 @@ pub async fn run_controller_loop(
                         let _ = rt.session.send_audio_stream_end().await;
                     }
                     RuntimeStep::Continue
+                }
+                Some(ControllerCommand::SendText { run_id, text }) => {
+                    if run_id != rt.run_id {
+                        RuntimeStep::Continue
+                    } else {
+                        let trimmed = text.trim();
+                        if trimmed.is_empty() {
+                            RuntimeStep::Continue
+                        } else if rt.ready && !rt.is_reconnecting {
+                            if let Err(err) = rt.session.send_text(trimmed.to_string()).await {
+                                tracing::warn!(
+                                    error = %err,
+                                    run_id,
+                                    "Failed to send text command to Gemini session"
+                                );
+                                emit_ui_event(
+                                    &event_tx,
+                                    wake.as_ref(),
+                                    UiRuntimeEvent::Notice {
+                                        run_id: Some(rt.run_id),
+                                        notice: NoticeBanner {
+                                            kind: NoticeKind::Error,
+                                            message: "Không thể gửi tin nhắn tới trợ lý. Vui lòng thử lại.".to_string(),
+                                        },
+                                    },
+                                )
+                            } else {
+                                RuntimeStep::Continue
+                            }
+                        } else {
+                            emit_ui_event(
+                                &event_tx,
+                                wake.as_ref(),
+                                UiRuntimeEvent::Notice {
+                                    run_id: Some(rt.run_id),
+                                    notice: NoticeBanner {
+                                        kind: NoticeKind::Info,
+                                        message: "Đang kết nối tới trợ lý, bạn vui lòng chờ một chút rồi gửi lại.".to_string(),
+                                    },
+                                },
+                            )
+                        }
+                    }
                 }
                 Some(ControllerCommand::Start { run_id, mic_muted }) => {
                     RuntimeStep::Restart(run_id, mic_muted)

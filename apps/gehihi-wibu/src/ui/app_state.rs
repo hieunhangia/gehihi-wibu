@@ -35,6 +35,9 @@ pub struct AvatarAppState {
     vrma_library: Arc<VrmaLibrary>,
     window_scale: theme::WindowScalePreset,
     display_scale: f32,
+    text_input_open: bool,
+    text_draft: String,
+    focus_text_input_requested: bool,
     last_tick: Option<Instant>,
     last_global_cursor_at: Option<Instant>,
     last_global_cursor_sample: Option<GlobalCursorSample>,
@@ -163,6 +166,9 @@ impl AvatarAppState {
             vrma_library,
             window_scale: theme::WindowScalePreset::OneX,
             display_scale: 1.0,
+            text_input_open: false,
+            text_draft: String::new(),
+            focus_text_input_requested: false,
             last_tick: None,
             last_global_cursor_at: None,
             last_global_cursor_sample: None,
@@ -244,7 +250,12 @@ impl AvatarAppState {
         self.avatar_pose
     }
 
-    pub fn hud_view_state(&self, show_corner_button: bool) -> HudViewState<'_> {
+    pub fn hud_view_state(
+        &self,
+        show_corner_button: bool,
+        focus_text_input: bool,
+        ime_preedit_active: bool,
+    ) -> HudViewState<'_> {
         let status = self.ui_state.derive_status();
         HudViewState {
             status_kind: status.kind,
@@ -254,7 +265,32 @@ impl AvatarAppState {
             notice: self.notice.as_ref(),
             window_scale: self.window_scale,
             show_corner_button,
+            text_input_open: self.text_input_open,
+            focus_text_input,
+            ime_preedit_active,
         }
+    }
+
+    pub fn hud_view_state_and_draft_mut(
+        &mut self,
+        show_corner_button: bool,
+        focus_text_input: bool,
+        ime_preedit_active: bool,
+    ) -> (HudViewState<'_>, &mut String) {
+        let status = self.ui_state.derive_status();
+        let hud_state = HudViewState {
+            status_kind: status.kind,
+            status_tone: status.tone,
+            connection: self.ui_state.connection,
+            mic_muted: self.ui_state.mic_muted,
+            notice: self.notice.as_ref(),
+            window_scale: self.window_scale,
+            show_corner_button,
+            text_input_open: self.text_input_open,
+            focus_text_input,
+            ime_preedit_active,
+        };
+        (hud_state, &mut self.text_draft)
     }
 
     pub fn render_input(&self) -> Option<AvatarRenderInput<'_>> {
@@ -287,6 +323,7 @@ impl AvatarAppState {
     /// Adaptive frame interval: 60 FPS when active/animating, 30 FPS when completely idle.
     pub fn target_frame_interval(&self) -> Duration {
         let active = self.ui_state.connection != ConnectionPhase::Idle
+            || self.text_input_open
             || self.avatar_pose.gesture != AvatarGesture::None
             || self.avatar_pose.prev_gesture != AvatarGesture::None
             || self.avatar_pose.emotion != AvatarEmotion::Neutral
@@ -365,6 +402,85 @@ impl AvatarAppState {
 
     pub fn dismiss_notice(&mut self) {
         self.notice = None;
+    }
+
+    pub fn is_text_input_open(&self) -> bool {
+        self.text_input_open
+    }
+
+    pub fn toggle_text_input(&mut self) {
+        self.text_input_open = !self.text_input_open;
+        self.focus_text_input_requested = self.text_input_open;
+    }
+
+    pub fn close_text_input(&mut self) {
+        self.text_input_open = false;
+        self.focus_text_input_requested = false;
+    }
+
+    pub fn take_focus_text_input_request(&mut self) -> bool {
+        std::mem::take(&mut self.focus_text_input_requested)
+    }
+
+    pub fn text_draft(&self) -> &str {
+        &self.text_draft
+    }
+
+    pub fn text_draft_mut(&mut self) -> &mut String {
+        &mut self.text_draft
+    }
+
+    pub fn submit_text_draft(&mut self) {
+        let trimmed = self.text_draft.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        match self.ui_state.connection {
+            ConnectionPhase::Idle => {
+                self.notice = Some(NoticeBanner {
+                    kind: NoticeKind::Info,
+                    message: "Hãy bấm Bắt đầu để kết nối trước khi gửi tin nhắn.".to_string(),
+                });
+            }
+            ConnectionPhase::Connecting => {
+                self.notice = Some(NoticeBanner {
+                    kind: NoticeKind::Info,
+                    message: "Đang kết nối tới trợ lý, bạn vui lòng chờ một chút...".to_string(),
+                });
+            }
+            ConnectionPhase::Stopping => {}
+            ConnectionPhase::Active => {
+                let Some(tx) = self.controller_tx.as_ref() else {
+                    self.notice = Some(NoticeBanner {
+                        kind: NoticeKind::Error,
+                        message: "Không thể gửi tin nhắn tới bộ điều khiển nền.".to_string(),
+                    });
+                    return;
+                };
+                if tx
+                    .send(ControllerCommand::SendText {
+                        run_id: self.current_run_id,
+                        text: trimmed,
+                    })
+                    .is_ok()
+                {
+                    self.text_draft.clear();
+                    if self
+                        .notice
+                        .as_ref()
+                        .is_some_and(|n| n.kind == NoticeKind::Info)
+                    {
+                        self.notice = None;
+                    }
+                    self.focus_text_input_requested = true;
+                } else {
+                    self.notice = Some(NoticeBanner {
+                        kind: NoticeKind::Error,
+                        message: "Không thể gửi tin nhắn tới bộ điều khiển nền.".to_string(),
+                    });
+                }
+            }
+        }
     }
 
     pub fn request_stop_if_active(&mut self) {
@@ -1740,5 +1856,74 @@ mod tests {
         assert!(after.textures.is_empty());
         assert!(after.primitives.is_empty());
         assert!(!after.gpu_mesh.base_vertices.is_empty());
+    }
+
+    #[test]
+    fn text_input_toggle_focus_and_frame_interval() {
+        let tmp = TempDirGuard::new("text_input_toggle");
+        let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        assert!(!app.is_text_input_open());
+        assert!(!app.take_focus_text_input_request());
+        assert_eq!(app.target_frame_interval(), Duration::from_millis(33));
+
+        app.toggle_text_input();
+        assert!(app.is_text_input_open());
+        assert!(app.take_focus_text_input_request());
+        assert!(!app.take_focus_text_input_request());
+        assert_eq!(app.target_frame_interval(), Duration::from_millis(16));
+
+        app.close_text_input();
+        assert!(!app.is_text_input_open());
+        assert!(!app.take_focus_text_input_request());
+        assert_eq!(app.target_frame_interval(), Duration::from_millis(33));
+    }
+
+    #[test]
+    fn submit_text_draft_validates_phase_and_sends_trimmed_text() {
+        let tmp = TempDirGuard::new("submit_text_draft");
+        let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
+        app.notice = None;
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        app.handle_runtime_event(UiRuntimeEvent::ControllerReady(cmd_tx));
+
+        // Blank draft is a no-op
+        *app.text_draft_mut() = "   \n\t  ".to_string();
+        app.submit_text_draft();
+        assert!(app.notice.is_none());
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Idle preserves draft and displays Info notice
+        *app.text_draft_mut() = "  Xin chào Gemini  ".to_string();
+        app.submit_text_draft();
+        assert_eq!(app.text_draft(), "  Xin chào Gemini  ");
+        assert_eq!(app.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Info));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Connecting preserves draft and displays Info notice
+        app.toggle_session();
+        let _ = cmd_rx.try_recv(); // Start
+        app.submit_text_draft();
+        assert_eq!(app.text_draft(), "  Xin chào Gemini  ");
+        assert_eq!(app.notice.as_ref().map(|n| n.kind), Some(NoticeKind::Info));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Active sends trimmed text, clears draft, clears Info notice, requests focus
+        app.handle_runtime_event(UiRuntimeEvent::SessionReady {
+            run_id: 1,
+            model: "m".to_string(),
+            voice: "v".to_string(),
+            web_search_enabled: false,
+        });
+        app.submit_text_draft();
+        assert!(app.text_draft().is_empty());
+        assert!(app.notice.is_none());
+        assert!(app.take_focus_text_input_request());
+        match cmd_rx.try_recv().expect("expected SendText command") {
+            ControllerCommand::SendText { run_id, text } => {
+                assert_eq!(run_id, 1);
+                assert_eq!(text, "Xin chào Gemini");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

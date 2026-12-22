@@ -91,6 +91,151 @@ fn apply_windows_capture_exclusion(window: &Window) {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod win_clipboard {
+    use std::mem::size_of;
+    use std::ptr;
+    use std::slice;
+
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+        OpenClipboard, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    };
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+
+    const MAX_CLIPBOARD_UTF8_BYTES: usize = 1024 * 1024;
+
+    struct OpenGuard;
+    impl Drop for OpenGuard {
+        fn drop(&mut self) {
+            // SAFETY: Constructed only after OpenClipboard succeeds.
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    struct AllocGuard {
+        handle: HGLOBAL,
+        armed: bool,
+    }
+    impl Drop for AllocGuard {
+        fn drop(&mut self) {
+            if self.armed && !self.handle.is_null() {
+                // SAFETY: Handle was not transferred to the clipboard.
+                unsafe {
+                    let _ = GlobalFree(self.handle);
+                }
+            }
+        }
+    }
+
+    struct LockGuard {
+        handle: HGLOBAL,
+        ptr: *mut u8,
+    }
+    impl LockGuard {
+        fn lock(handle: HGLOBAL) -> Option<Self> {
+            // SAFETY: Caller supplies a valid HGLOBAL.
+            let ptr = unsafe { GlobalLock(handle) } as *mut u8;
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self { handle, ptr })
+            }
+        }
+    }
+    impl Drop for LockGuard {
+        fn drop(&mut self) {
+            // SAFETY: Paired with successful GlobalLock.
+            unsafe {
+                let _ = GlobalUnlock(self.handle);
+            }
+        }
+    }
+
+    fn open_clipboard() -> Option<OpenGuard> {
+        for _ in 0..5 {
+            // SAFETY: Null hwnd associates the open clipboard with the current task.
+            if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+                return Some(OpenGuard);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
+    }
+
+    pub fn read_text() -> Option<String> {
+        let _open = open_clipboard()?;
+        // SAFETY: Clipboard is open on the current thread.
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT as u32) } == 0 {
+            return None;
+        }
+        // SAFETY: Format verified above.
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT as u32) } as HGLOBAL;
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: Handle returned by GetClipboardData while clipboard is open.
+        let size_bytes = unsafe { GlobalSize(handle) };
+        if size_bytes < size_of::<u16>() {
+            return None;
+        }
+        let max_bytes = (MAX_CLIPBOARD_UTF8_BYTES + 1).saturating_mul(4);
+        let bounded_bytes = size_bytes.min(max_bytes);
+        let unit_count = bounded_bytes / size_of::<u16>();
+        let lock = LockGuard::lock(handle)?;
+        // SAFETY: Locked memory region is valid for at least `unit_count * 2` bytes.
+        let units = unsafe { slice::from_raw_parts(lock.ptr as *const u16, unit_count) };
+        let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+        let text = String::from_utf16_lossy(&units[..end]);
+        (text.len() <= MAX_CLIPBOARD_UTF8_BYTES).then_some(text)
+    }
+
+    pub fn write_text(text: &str) {
+        if text.contains('\0') {
+            return;
+        }
+        let mut encoded: Vec<u16> = text.encode_utf16().collect();
+        encoded.push(0);
+        let byte_len = encoded.len().saturating_mul(size_of::<u16>());
+
+        // SAFETY: Allocating movable memory for SetClipboardData.
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) };
+        if handle.is_null() {
+            return;
+        }
+        let mut alloc_guard = AllocGuard {
+            handle,
+            armed: true,
+        };
+        {
+            let Some(lock) = LockGuard::lock(handle) else {
+                return;
+            };
+            // SAFETY: Allocated `byte_len` bytes, copying `byte_len` bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(encoded.as_ptr() as *const u8, lock.ptr, byte_len);
+            }
+        }
+        let Some(_open) = open_clipboard() else {
+            return;
+        };
+        // SAFETY: Clipboard is open on the current thread.
+        if unsafe { EmptyClipboard() } == 0 {
+            return;
+        }
+        // SAFETY: Ownership of `handle` transfers to OS on non-null return.
+        if !unsafe { SetClipboardData(CF_UNICODETEXT as u32, handle as HANDLE) }.is_null() {
+            alloc_guard.armed = false;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum UserEvent {
     RuntimeWake,
@@ -112,6 +257,7 @@ struct WinitDesktopRunner {
     hud_drag_handle_rect: Option<egui::Rect>,
     last_cursor_logical: Option<egui::Pos2>,
     last_hittest_poll: Instant,
+    ime_preedit_active: bool,
     startup_error: Option<anyhow::Error>,
 }
 
@@ -270,6 +416,54 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
         if window_id != window.id() {
             return;
         }
+        // Pre-sync IME state and Windows Unicode clipboard BEFORE egui_winit consumes the event.
+        match &event {
+            WindowEvent::Ime(ime) => match ime {
+                winit::event::Ime::Preedit(text, Some(_)) => {
+                    self.ime_preedit_active = !text.is_empty();
+                }
+                winit::event::Ime::Commit(_) => {
+                    if !self.ime_preedit_active
+                        && let Some(egui_state) = self.egui_state.as_mut()
+                    {
+                        egui_state.ime_event_enable();
+                    }
+                    self.ime_preedit_active = false;
+                }
+                winit::event::Ime::Preedit(_, None) | winit::event::Ime::Disabled => {
+                    self.ime_preedit_active = false;
+                }
+                winit::event::Ime::Enabled => {}
+            },
+            WindowEvent::Focused(false) => {
+                self.ime_preedit_active = false;
+            }
+            #[cfg(target_os = "windows")]
+            WindowEvent::KeyboardInput {
+                event: key_ev,
+                is_synthetic: false,
+                ..
+            } if key_ev.state == ElementState::Pressed => {
+                if let Some(egui_state) = self.egui_state.as_mut() {
+                    let mods = egui_state.egui_input().modifiers;
+                    let is_paste = matches!(
+                        key_ev.physical_key,
+                        winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::KeyV)
+                    ) && (mods.ctrl || mods.command)
+                        && !mods.alt
+                        || matches!(
+                            key_ev.physical_key,
+                            winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Insert)
+                        ) && mods.shift;
+                    if is_paste {
+                        // Always overwrite fallback clipboard so an empty OS clipboard never pastes stale text.
+                        egui_state.set_clipboard_text(win_clipboard::read_text().unwrap_or_default());
+                    }
+                }
+            }
+            _ => {}
+        }
+
         let Some(egui_resp) = self
             .egui_state
             .as_mut()
@@ -324,11 +518,16 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                     .last_cursor_logical
                     .zip(self.hud_drag_handle_rect)
                     .is_some_and(|(pos, rect)| rect.expand(2.0).contains(pos));
+                let in_interactive_rect = self.last_cursor_logical.is_some_and(|pos| {
+                    point_in_interactive_rects(pos, &self.hud_interactive_rects, 2.0)
+                });
                 let egui_wants_pointer = self
                     .egui_ctx
                     .as_ref()
                     .is_some_and(|ctx| ctx.is_pointer_over_area() || ctx.wants_pointer_input());
-                if on_drag_handle || (!egui_resp.consumed && !egui_wants_pointer) {
+                if on_drag_handle
+                    || (!egui_resp.consumed && !egui_wants_pointer && !in_interactive_rect)
+                {
                     let _ = window.drag_window();
                 }
             }
@@ -358,14 +557,30 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                 };
 
                 let raw_input = egui_state.take_egui_input(&window);
+                let focus_requested = self.state.take_focus_text_input_request();
+                let ime_preedit_active = self.ime_preedit_active;
                 let mut hud_output = HudOutput::default();
                 let full_output = egui_ctx.run(raw_input, |ctx| {
-                    let hud_state = self.state.hud_view_state(false);
-                    hud_output = draw_hud(ctx, &hud_state);
+                    let (hud_state, draft) = self.state.hud_view_state_and_draft_mut(
+                        false,
+                        focus_requested,
+                        ime_preedit_active,
+                    );
+                    hud_output = draw_hud(ctx, &hud_state, draft);
                 });
 
                 self.hud_interactive_rects = hud_output.interactive_rects;
                 self.hud_drag_handle_rect = hud_output.drag_handle_rect;
+                if full_output.platform_output.ime.is_none() {
+                    self.ime_preedit_active = false;
+                }
+
+                #[cfg(target_os = "windows")]
+                for cmd in &full_output.platform_output.commands {
+                    if let egui::OutputCommand::CopyText(text) = cmd {
+                        win_clipboard::write_text(text);
+                    }
+                }
 
                 egui_state.handle_platform_output(&window, full_output.platform_output.clone());
 
@@ -373,6 +588,18 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                     match action {
                         HudAction::ToggleSession => self.state.toggle_session(),
                         HudAction::ToggleMic => self.state.toggle_mic(),
+                        HudAction::ToggleTextInput => {
+                            self.state.toggle_text_input();
+                            window.request_redraw();
+                        }
+                        HudAction::CloseTextInput => {
+                            self.state.close_text_input();
+                            window.request_redraw();
+                        }
+                        HudAction::SendText => {
+                            self.state.submit_text_draft();
+                            window.request_redraw();
+                        }
                         HudAction::DismissNotice => self.state.dismiss_notice(),
                         HudAction::CycleWindowScale => {
                             self.state.cycle_window_scale();
@@ -478,6 +705,7 @@ pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
         hud_drag_handle_rect: None,
         last_cursor_logical: None,
         last_hittest_poll: Instant::now(),
+        ime_preedit_active: false,
         startup_error: None,
     };
 
