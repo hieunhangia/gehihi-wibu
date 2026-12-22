@@ -1,9 +1,15 @@
 use std::fmt;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 
+use agent_tools::ToolEnableConfig;
 use gemini_live::client::GeminiSessionConfig;
 use gemini_live::protocol::ThinkingLevel;
+use vlm_client::{
+    CoordMode, DEFAULT_GEMINI_API_BASE_URL, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_VLM_TIMEOUT,
+    VlmClient, VlmClientConfig, VlmProvider,
+};
 
 pub use gemini_live::DEFAULT_GEMINI_WS_URL;
 pub use tavily_client::DEFAULT_TAVILY_API_URL;
@@ -21,6 +27,8 @@ pub struct AppConfig {
     pub gemini_proactive_video: bool,
     pub gemini_session_resumption: bool,
     pub gemini_greet_on_connect: bool,
+    pub vlm: Option<VlmClientConfig>,
+    pub enabled_tools: ToolEnableConfig,
 }
 
 impl fmt::Debug for AppConfig {
@@ -40,6 +48,8 @@ impl fmt::Debug for AppConfig {
             .field("gemini_proactive_video", &self.gemini_proactive_video)
             .field("gemini_session_resumption", &self.gemini_session_resumption)
             .field("gemini_greet_on_connect", &self.gemini_greet_on_connect)
+            .field("vlm", &self.vlm)
+            .field("enabled_tools", &self.enabled_tools)
             .finish()
     }
 }
@@ -106,6 +116,142 @@ impl AppConfig {
             true,
         )?;
 
+        let enabled_tools = ToolEnableConfig {
+            web_search: parse_bool_var(
+                "TOOL_WEB_SEARCH_ENABLED",
+                get_trimmed("TOOL_WEB_SEARCH_ENABLED"),
+                true,
+            )?,
+            type_text: parse_bool_var(
+                "TOOL_TYPE_TEXT_ENABLED",
+                get_trimmed("TOOL_TYPE_TEXT_ENABLED"),
+                true,
+            )?,
+            set_avatar_state: parse_bool_var(
+                "TOOL_SET_AVATAR_STATE_ENABLED",
+                get_trimmed("TOOL_SET_AVATAR_STATE_ENABLED"),
+                true,
+            )?,
+            press_hotkey: parse_bool_var(
+                "TOOL_PRESS_HOTKEY_ENABLED",
+                get_trimmed("TOOL_PRESS_HOTKEY_ENABLED"),
+                true,
+            )?,
+            clipboard: parse_bool_var(
+                "TOOL_CLIPBOARD_ENABLED",
+                get_trimmed("TOOL_CLIPBOARD_ENABLED"),
+                true,
+            )?,
+            wait: parse_bool_var("TOOL_WAIT_ENABLED", get_trimmed("TOOL_WAIT_ENABLED"), true)?,
+            click_screen: parse_bool_var(
+                "TOOL_CLICK_SCREEN_ENABLED",
+                get_trimmed("TOOL_CLICK_SCREEN_ENABLED"),
+                true,
+            )?,
+            scroll_screen: parse_bool_var(
+                "TOOL_SCROLL_SCREEN_ENABLED",
+                get_trimmed("TOOL_SCROLL_SCREEN_ENABLED"),
+                true,
+            )?,
+            drag_screen: parse_bool_var(
+                "TOOL_DRAG_SCREEN_ENABLED",
+                get_trimmed("TOOL_DRAG_SCREEN_ENABLED"),
+                true,
+            )?,
+            open_target: parse_bool_var(
+                "TOOL_OPEN_TARGET_ENABLED",
+                get_trimmed("TOOL_OPEN_TARGET_ENABLED"),
+                true,
+            )?,
+            window_control: parse_bool_var(
+                "TOOL_WINDOW_CONTROL_ENABLED",
+                get_trimmed("TOOL_WINDOW_CONTROL_ENABLED"),
+                true,
+            )?,
+            run_shell: parse_bool_var(
+                "TOOL_RUN_SHELL_ENABLED",
+                get_trimmed("TOOL_RUN_SHELL_ENABLED"),
+                false,
+            )?,
+            file_ops: parse_bool_var(
+                "TOOL_FILE_OPS_ENABLED",
+                get_trimmed("TOOL_FILE_OPS_ENABLED"),
+                false,
+            )?,
+        };
+
+        let vlm_provider_raw = get_trimmed("VLM_PROVIDER");
+        let vlm_model_raw = get_trimmed("VLM_MODEL");
+        let vlm_base_url_raw = get_trimmed("VLM_BASE_URL");
+        let vlm_api_key_raw = get_trimmed("VLM_API_KEY");
+        let vlm_coord_mode_raw = get_trimmed("VLM_COORD_MODE");
+        let vlm_timeout_ms_raw = get_trimmed("VLM_TIMEOUT_MS");
+
+        let any_vlm_set = vlm_provider_raw.is_some()
+            || vlm_model_raw.is_some()
+            || vlm_base_url_raw.is_some()
+            || vlm_api_key_raw.is_some()
+            || vlm_coord_mode_raw.is_some()
+            || vlm_timeout_ms_raw.is_some();
+
+        let vlm = if any_vlm_set {
+            let provider_str = vlm_provider_raw
+                .context("missing or empty required env var VLM_PROVIDER")?;
+            let provider = VlmProvider::parse(&provider_str).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid VLM_PROVIDER value '{provider_str}': expected gemini, google, openai, openai_compatible, or local"
+                )
+            })?;
+
+            let model =
+                vlm_model_raw.context("missing or empty required env var VLM_MODEL")?;
+
+            let base_url = vlm_base_url_raw.unwrap_or_else(|| match provider {
+                VlmProvider::Gemini => DEFAULT_GEMINI_API_BASE_URL.to_string(),
+                VlmProvider::OpenAiCompatible => DEFAULT_OPENAI_API_BASE_URL.to_string(),
+            });
+
+            let api_key = match provider {
+                VlmProvider::Gemini => vlm_api_key_raw.or_else(|| Some(gemini_api_key.clone())),
+                VlmProvider::OpenAiCompatible => vlm_api_key_raw,
+            };
+
+            let coord_mode = match vlm_coord_mode_raw {
+                Some(raw) => CoordMode::parse(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid VLM_COORD_MODE value '{raw}': expected normalized_1000 or pixels"
+                    )
+                })?,
+                None => CoordMode::Normalized1000,
+            };
+
+            let timeout = match vlm_timeout_ms_raw {
+                Some(raw) => {
+                    let ms: u64 = raw.parse().with_context(|| {
+                        format!("invalid VLM_TIMEOUT_MS value '{raw}': expected positive integer")
+                    })?;
+                    if ms == 0 {
+                        anyhow::bail!("invalid VLM_TIMEOUT_MS value '0': must be greater than zero");
+                    }
+                    Duration::from_millis(ms)
+                }
+                None => DEFAULT_VLM_TIMEOUT,
+            };
+
+            let vlm_cfg = VlmClientConfig {
+                provider,
+                base_url,
+                api_key,
+                model,
+                coord_mode,
+                timeout,
+            };
+            let _ = VlmClient::new(vlm_cfg.clone())?;
+            Some(vlm_cfg)
+        } else {
+            None
+        };
+
         Ok(Self {
             gemini_api_key,
             gemini_model,
@@ -118,6 +264,8 @@ impl AppConfig {
             gemini_proactive_video,
             gemini_session_resumption,
             gemini_greet_on_connect,
+            vlm,
+            enabled_tools,
         })
     }
 
@@ -130,6 +278,8 @@ impl AppConfig {
             tavily_api_key: self.tavily_api_key.clone(),
             tavily_api_url: self.tavily_api_url.clone(),
             available_animation_clips,
+            vlm: self.vlm.clone(),
+            enabled_tools: self.enabled_tools.clone(),
         }
     }
 }
@@ -393,5 +543,224 @@ mod tests {
         assert!(!dbg.contains("secret-handle-value"));
         assert!(dbg.contains("[REDACTED]"));
         assert!(dbg.contains("search_web"));
+    }
+
+    #[test]
+    fn default_enabled_tools_and_no_vlm() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROVIDER", "  "),
+            ("VLM_MODEL", ""),
+            ("VLM_BASE_URL", "\t"),
+            ("VLM_API_KEY", " "),
+            ("VLM_COORD_MODE", " "),
+            ("VLM_TIMEOUT_MS", " "),
+        ]))
+        .unwrap();
+
+        assert!(cfg.vlm.is_none());
+        assert_eq!(cfg.enabled_tools, ToolEnableConfig::default());
+
+        let builtin = cfg.to_builtin_tools_config(vec!["wave".to_string()]);
+        assert!(builtin.vlm.is_none());
+        assert_eq!(builtin.enabled_tools, ToolEnableConfig::default());
+        assert_eq!(builtin.available_animation_clips, vec!["wave"]);
+    }
+
+    #[test]
+    fn parses_all_tool_enable_toggles_and_rejects_invalid() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("TOOL_WEB_SEARCH_ENABLED", "false"),
+            ("TOOL_TYPE_TEXT_ENABLED", "0"),
+            ("TOOL_SET_AVATAR_STATE_ENABLED", "off"),
+            ("TOOL_PRESS_HOTKEY_ENABLED", "no"),
+            ("TOOL_CLIPBOARD_ENABLED", "FALSE"),
+            ("TOOL_WAIT_ENABLED", "0"),
+            ("TOOL_CLICK_SCREEN_ENABLED", "off"),
+            ("TOOL_SCROLL_SCREEN_ENABLED", "no"),
+            ("TOOL_DRAG_SCREEN_ENABLED", "false"),
+            ("TOOL_OPEN_TARGET_ENABLED", "0"),
+            ("TOOL_WINDOW_CONTROL_ENABLED", "off"),
+            ("TOOL_RUN_SHELL_ENABLED", "true"),
+            ("TOOL_FILE_OPS_ENABLED", "yes"),
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            cfg.enabled_tools,
+            ToolEnableConfig {
+                web_search: false,
+                type_text: false,
+                set_avatar_state: false,
+                press_hotkey: false,
+                clipboard: false,
+                wait: false,
+                click_screen: false,
+                scroll_screen: false,
+                drag_screen: false,
+                open_target: false,
+                window_control: false,
+                run_shell: true,
+                file_ops: true,
+            }
+        );
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("TOOL_RUN_SHELL_ENABLED", "maybe"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("TOOL_RUN_SHELL_ENABLED"));
+    }
+
+    #[test]
+    fn parses_vlm_gemini_defaults_and_key_fallback() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "gemini-fallback-key"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROVIDER", "gemini"),
+            ("VLM_MODEL", "gemini-2.5-flash"),
+        ]))
+        .unwrap();
+
+        let vlm = cfg.vlm.expect("expected vlm config");
+        assert_eq!(vlm.provider, VlmProvider::Gemini);
+        assert_eq!(vlm.model, "gemini-2.5-flash");
+        assert_eq!(vlm.base_url, DEFAULT_GEMINI_API_BASE_URL);
+        assert_eq!(vlm.api_key.as_deref(), Some("gemini-fallback-key"));
+        assert_eq!(vlm.coord_mode, CoordMode::Normalized1000);
+        assert_eq!(vlm.timeout, DEFAULT_VLM_TIMEOUT);
+    }
+
+    #[test]
+    fn parses_vlm_local_without_api_key_and_custom_options() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "gemini-key"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROVIDER", "local"),
+            ("VLM_BASE_URL", "http://127.0.0.1:11434/v1"),
+            ("VLM_MODEL", "qwen2.5-vl"),
+            ("VLM_COORD_MODE", "pixels"),
+            ("VLM_TIMEOUT_MS", "2500"),
+        ]))
+        .unwrap();
+
+        let vlm = cfg.vlm.as_ref().expect("expected vlm config");
+        assert_eq!(vlm.provider, VlmProvider::OpenAiCompatible);
+        assert_eq!(vlm.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(vlm.model, "qwen2.5-vl");
+        assert_eq!(vlm.api_key, None);
+        assert_eq!(vlm.coord_mode, CoordMode::Pixels);
+        assert_eq!(vlm.timeout, Duration::from_millis(2500));
+
+        let builtin = cfg.to_builtin_tools_config(Vec::new());
+        assert_eq!(
+            builtin.vlm.as_ref().map(|v| v.model.as_str()),
+            Some("qwen2.5-vl")
+        );
+    }
+
+    #[test]
+    fn partial_or_invalid_vlm_config_errors() {
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_MODEL", "qwen2.5-vl"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("VLM_PROVIDER"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROVIDER", "gemini"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("VLM_MODEL"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROVIDER", "unknown"),
+            ("VLM_MODEL", "m"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("VLM_PROVIDER"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROVIDER", "gemini"),
+            ("VLM_MODEL", "m"),
+            ("VLM_COORD_MODE", "percent"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("VLM_COORD_MODE"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROVIDER", "gemini"),
+            ("VLM_MODEL", "m"),
+            ("VLM_TIMEOUT_MS", "0"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("VLM_TIMEOUT_MS"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROVIDER", "gemini"),
+            ("VLM_MODEL", "m"),
+            ("VLM_TIMEOUT_MS", "abc"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("VLM_TIMEOUT_MS"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROVIDER", "gemini"),
+            ("VLM_MODEL", "m"),
+            ("VLM_BASE_URL", "not-a-url"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("base_url"));
+    }
+
+    #[test]
+    fn debug_redacts_vlm_api_key() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "super-secret-gemini-key"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("TAVILY_API_KEY", "super-secret-tavily-key"),
+            ("VLM_PROVIDER", "gemini"),
+            ("VLM_MODEL", "gemini-2.5-flash"),
+            ("VLM_API_KEY", "super-secret-vlm-key"),
+        ]))
+        .unwrap();
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-gemini-key"));
+        assert!(!dbg.contains("super-secret-tavily-key"));
+        assert!(!dbg.contains("super-secret-vlm-key"));
+        assert!(dbg.contains("[REDACTED]"));
     }
 }

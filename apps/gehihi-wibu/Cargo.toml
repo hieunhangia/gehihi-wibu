@@ -21,6 +21,7 @@ tavily-client.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+vlm-client.workspace = true
 voice-audio.workspace = true
 wgpu.workspace = true
 winit.workspace = true

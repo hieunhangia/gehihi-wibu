@@ -12,7 +12,7 @@ use gehihi_wibu::ui::shell::run_adaptive_desktop;
 use live_session::ToolRegistry;
 
 #[cfg(debug_assertions)]
-const DEFAULT_LOG_FILTER: &str = "info,gehihi_wibu=debug,agent_tools=debug,avatar_core=debug,avatar_wgpu=debug,desktop_io=debug,gemini_live=debug,live_session=debug,tavily_client=debug,voice_audio=debug";
+const DEFAULT_LOG_FILTER: &str = "info,gehihi_wibu=debug,agent_tools=debug,avatar_core=debug,avatar_wgpu=debug,desktop_io=debug,gemini_live=debug,live_session=debug,tavily_client=debug,vlm_client=debug,voice_audio=debug";
 #[cfg(not(debug_assertions))]
 const DEFAULT_LOG_FILTER: &str = "info";
 
@@ -49,7 +49,7 @@ fn main() -> anyhow::Result<()> {
                     avatar_config,
                     voice_fx_config,
                     startup_error: Some(
-                        "Không thể khởi tạo công cụ tra cứu web. Trợ lý vẫn hoạt động bình thường."
+                        "Không thể khởi tạo một số công cụ. Trợ lý vẫn hoạt động bình thường."
                             .to_string(),
                     ),
                     tools: Arc::new(ToolRegistry::new()),
