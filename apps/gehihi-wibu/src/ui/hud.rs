@@ -92,6 +92,7 @@ pub enum HudAction {
 pub struct HudViewState<'a> {
     pub status_kind: UiStatusKind,
     pub status_tone: UiStatusTone,
+    pub tool_status_label: Option<&'a str>,
     pub connection: ConnectionPhase,
     pub mic_muted: bool,
     pub notice: Option<&'a NoticeBanner>,
@@ -100,6 +101,15 @@ pub struct HudViewState<'a> {
     pub text_input_open: bool,
     pub focus_text_input: bool,
     pub ime_preedit_active: bool,
+}
+
+pub fn status_pill_label(kind: UiStatusKind, tool_status_label: Option<&str>) -> &str {
+    if kind == UiStatusKind::ToolRunning
+        && let Some(label) = tool_status_label.map(str::trim).filter(|s| !s.is_empty())
+    {
+        return label;
+    }
+    compact_status_label(kind)
 }
 
 pub fn compact_status_label(kind: UiStatusKind) -> &'static str {
@@ -456,42 +466,7 @@ pub fn draw_hud(
     let margin = if compact { 4.0 } else { 8.0 };
     let screen_rect = ctx.content_rect();
 
-    // 1. Top-left status pill
-    let top_left_resp = egui::Area::new(Id::new("hud_top_left"))
-        .anchor(Align2::LEFT_TOP, Vec2::new(margin, margin))
-        .order(Order::Foreground)
-        .show(ctx, |ui| {
-            let frame = if compact {
-                pill_frame(6, 5)
-            } else {
-                pill_frame(7, 4)
-            };
-            frame.show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
-                    ui.painter().circle_filled(
-                        dot_rect.center(),
-                        3.5,
-                        status_dot_color(state.status_tone),
-                    );
-                    if !compact {
-                        ui.label(
-                            RichText::new(compact_status_label(state.status_kind))
-                                .size(11.0)
-                                .color(Color32::WHITE),
-                        );
-                    }
-                });
-            });
-        });
-    if !state.show_corner_button && top_left_resp.response.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::Grab);
-    }
-    let drag_handle_rect = Some(top_left_resp.response.rect);
-    interactive_rects.push(top_left_resp.response.rect);
-
-    // 2. Top-right action pill (corner + scale + close)
+    // 1. Top-right action pill (rendered first so top-left knows the safe max width)
     let top_right_resp = egui::Area::new(Id::new("hud_top_right"))
         .anchor(Align2::RIGHT_TOP, Vec2::new(-margin, margin))
         .order(Order::Foreground)
@@ -599,6 +574,50 @@ pub fn draw_hud(
                 });
             });
         });
+
+    // 2. Top-left status pill (clamped so long tool labels never collide with top-right)
+    let max_left_pill_w =
+        (screen_rect.width() - top_right_resp.response.rect.width() - margin * 3.0).max(56.0);
+    let top_left_resp = egui::Area::new(Id::new("hud_top_left"))
+        .anchor(Align2::LEFT_TOP, Vec2::new(margin, margin))
+        .order(Order::Foreground)
+        .show(ctx, |ui| {
+            ui.set_max_width(max_left_pill_w);
+            let frame = if compact {
+                pill_frame(6, 5)
+            } else {
+                pill_frame(7, 4)
+            };
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        3.5,
+                        status_dot_color(state.status_tone),
+                    );
+                    if !compact {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(status_pill_label(
+                                    state.status_kind,
+                                    state.tool_status_label,
+                                ))
+                                .size(11.0)
+                                .color(Color32::WHITE),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+            });
+        });
+    if !state.show_corner_button && top_left_resp.response.hovered() {
+        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    let drag_handle_rect = Some(top_left_resp.response.rect);
+    interactive_rects.push(top_left_resp.response.rect);
     interactive_rects.push(top_right_resp.response.rect);
 
     // 3. Optional notice toast below top bar
@@ -1074,6 +1093,7 @@ mod tests {
             let state = HudViewState {
                 status_kind: UiStatusKind::Listening,
                 status_tone: UiStatusTone::Listening,
+                tool_status_label: None,
                 connection,
                 mic_muted,
                 notice: notice_opt,
@@ -1166,6 +1186,7 @@ mod tests {
             let state = HudViewState {
                 status_kind: UiStatusKind::Idle,
                 status_tone: UiStatusTone::Idle,
+                tool_status_label: None,
                 connection: ConnectionPhase::Idle,
                 mic_muted: false,
                 notice: None,
@@ -1202,6 +1223,7 @@ mod tests {
         let make_state = |focus: bool, ime_preedit: bool| HudViewState {
             status_kind: UiStatusKind::Listening,
             status_tone: UiStatusTone::Listening,
+            tool_status_label: None,
             connection: ConnectionPhase::Active,
             mic_muted: false,
             notice: None,
@@ -1327,5 +1349,75 @@ mod tests {
             }],
         );
         assert_eq!(actions, vec![HudAction::CloseTextInput]);
+    }
+
+    #[test]
+    fn status_pill_label_uses_tool_detail_only_for_tool_running() {
+        assert_eq!(
+            status_pill_label(
+                UiStatusKind::ToolRunning,
+                Some("  Đang tra cứu thông tin...  ")
+            ),
+            "Đang tra cứu thông tin..."
+        );
+        assert_eq!(
+            status_pill_label(UiStatusKind::ToolRunning, None),
+            "Đang xử lý"
+        );
+        assert_eq!(
+            status_pill_label(UiStatusKind::ToolRunning, Some("   ")),
+            "Đang xử lý"
+        );
+        assert_eq!(
+            status_pill_label(UiStatusKind::Listening, Some("Đang tra cứu thông tin...")),
+            "Đang nghe"
+        );
+    }
+
+    #[test]
+    fn draw_hud_tool_status_pill_never_overlaps_top_right_pill() {
+        let (w, h) = theme::WindowScalePreset::OneX.window_size_px();
+        let screen = Some(Rect::from_min_size(
+            Pos2::ZERO,
+            Vec2::new(w as f32, h as f32),
+        ));
+
+        for show_corner_button in [false, true] {
+            let ctx = egui::Context::default();
+            configure_hud_fonts(&ctx);
+
+            let state = HudViewState {
+                status_kind: UiStatusKind::ToolRunning,
+                status_tone: UiStatusTone::Busy,
+                tool_status_label: Some("Đang tra cứu thông tin..."),
+                connection: ConnectionPhase::Active,
+                mic_muted: false,
+                notice: None,
+                window_scale: theme::WindowScalePreset::OneX,
+                show_corner_button,
+                text_input_open: false,
+                focus_text_input: false,
+                ime_preedit_active: false,
+            };
+
+            let mut draft = String::new();
+            let mut hud_output = HudOutput::default();
+            for _ in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: screen,
+                    ..Default::default()
+                };
+                let _ = ctx.run(raw_input, |ctx| {
+                    hud_output = draw_hud(ctx, &state, &mut draft);
+                });
+            }
+
+            let top_left_rect = hud_output.interactive_rects[0];
+            let top_right_rect = hud_output.interactive_rects[1];
+            assert!(
+                top_left_rect.right() <= top_right_rect.left() + 1.0,
+                "top_left {top_left_rect:?} overlaps top_right {top_right_rect:?} (show_corner_button={show_corner_button})"
+            );
+        }
     }
 }

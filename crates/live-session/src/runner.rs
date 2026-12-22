@@ -69,15 +69,6 @@ pub enum SessionEvent {
         mime_type: String,
         pcm_data: Bytes,
     },
-    InputTranscript {
-        text: String,
-    },
-    OutputTranscript {
-        text: String,
-    },
-    TextDelta {
-        text: String,
-    },
     Activity(ServerActivity),
     ToolError {
         tool: String,
@@ -107,17 +98,6 @@ impl SessionHandle {
             return true;
         }
         self.cmd_tx.try_send(SessionCommand::AudioPcm(pcm)).is_ok()
-    }
-
-    /// Async audio PCM send; empty `Bytes` is a clean no-op.
-    pub async fn send_audio_pcm(&self, pcm: Bytes) -> Result<()> {
-        if pcm.is_empty() {
-            return Ok(());
-        }
-        self.cmd_tx
-            .send(SessionCommand::AudioPcm(pcm))
-            .await
-            .context("session command channel closed")
     }
 
     /// Non-blocking video frame send; drops frames cleanly under backpressure.
@@ -707,23 +687,10 @@ async fn handle_gemini_events(
                     return LoopStep::Break;
                 }
             }
-            GeminiEvent::OutputTranscript { text } => {
+            GeminiEvent::OutputTranscript { .. } | GeminiEvent::TextDelta { .. } => {
                 session_state.on_model_output();
-                if !emit_event(event_tx, SessionEvent::OutputTranscript { text }).await {
-                    return LoopStep::Break;
-                }
             }
-            GeminiEvent::TextDelta { text } => {
-                session_state.on_model_output();
-                if !emit_event(event_tx, SessionEvent::TextDelta { text }).await {
-                    return LoopStep::Break;
-                }
-            }
-            GeminiEvent::InputTranscript { text } => {
-                if !emit_event(event_tx, SessionEvent::InputTranscript { text }).await {
-                    return LoopStep::Break;
-                }
-            }
+            GeminiEvent::InputTranscript { .. } => {}
             GeminiEvent::Interrupted => {
                 session_state.on_interrupted();
                 if !emit_event(event_tx, SessionEvent::Interrupted).await {
@@ -1199,11 +1166,9 @@ mod tests {
 
         let mut saw_interrupted = false;
         let mut saw_audio = false;
-        let mut saw_input = false;
-        let mut saw_output = false;
         let mut saw_turn_complete = false;
 
-        for _ in 0..5 {
+        for _ in 0..3 {
             match recv_event(&mut rx).await {
                 SessionEvent::Interrupted => saw_interrupted = true,
                 SessionEvent::AudioOutput {
@@ -1214,19 +1179,11 @@ mod tests {
                     assert_eq!(pcm_data, Bytes::from_static(b"\x01\x02"));
                     saw_audio = true;
                 }
-                SessionEvent::InputTranscript { text } => {
-                    assert_eq!(text, "Xin chào");
-                    saw_input = true;
-                }
-                SessionEvent::OutputTranscript { text } => {
-                    assert_eq!(text, "Chào bạn");
-                    saw_output = true;
-                }
                 SessionEvent::TurnComplete => saw_turn_complete = true,
                 other => panic!("unexpected event: {other:?}"),
             }
         }
-        assert!(saw_interrupted && saw_audio && saw_input && saw_output && saw_turn_complete);
+        assert!(saw_interrupted && saw_audio && saw_turn_complete);
 
         handle.request_stop();
         assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
@@ -1915,9 +1872,8 @@ mod tests {
         assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
 
         let mut saw_audio = false;
-        let mut saw_output = false;
         let mut saw_turn_complete = false;
-        for _ in 0..3 {
+        for _ in 0..2 {
             match recv_event(&mut rx).await {
                 SessionEvent::AudioOutput {
                     mime_type,
@@ -1927,15 +1883,11 @@ mod tests {
                     assert_eq!(pcm_data, Bytes::from_static(b"\x03\x04"));
                     saw_audio = true;
                 }
-                SessionEvent::OutputTranscript { text } => {
-                    assert_eq!(text, "Chào buổi trưa bạn!");
-                    saw_output = true;
-                }
                 SessionEvent::TurnComplete => saw_turn_complete = true,
                 other => panic!("unexpected event: {other:?}"),
             }
         }
-        assert!(saw_audio && saw_output && saw_turn_complete);
+        assert!(saw_audio && saw_turn_complete);
 
         assert_eq!(
             recv_event(&mut rx).await,

@@ -17,6 +17,5 @@ pub use tool::{
     ToolRegistry,
 };
 pub use ui_state::{
-    ConnectionPhase, DesktopUiState, SubtitleSource, SubtitleState, UiStatusKind, UiStatusTone,
-    UiStatusView, push_transcript_chunk,
+    ConnectionPhase, DesktopUiState, UiStatusKind, UiStatusTone, UiStatusView,
 };

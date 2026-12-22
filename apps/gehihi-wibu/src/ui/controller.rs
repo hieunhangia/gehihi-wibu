@@ -58,14 +58,6 @@ pub enum UiRuntimeEvent {
         run_id: u64,
         activity: ServerActivity,
     },
-    OutputTranscript {
-        run_id: u64,
-        text: String,
-    },
-    TextDelta {
-        run_id: u64,
-        text: String,
-    },
     Interrupted {
         run_id: u64,
     },
@@ -459,26 +451,6 @@ pub async fn run_controller_loop(
                     rt.audio.enqueue_pcm24k(&pcm_data);
                     RuntimeStep::Continue
                 }
-                Some(SessionEvent::OutputTranscript { text }) => {
-                    emit_ui_event(
-                        &event_tx,
-                        wake.as_ref(),
-                        UiRuntimeEvent::OutputTranscript {
-                            run_id: rt.run_id,
-                            text,
-                        },
-                    )
-                }
-                Some(SessionEvent::TextDelta { text }) => {
-                    emit_ui_event(
-                        &event_tx,
-                        wake.as_ref(),
-                        UiRuntimeEvent::TextDelta {
-                            run_id: rt.run_id,
-                            text,
-                        },
-                    )
-                }
                 Some(SessionEvent::Activity(activity)) => {
                     let was_reconnecting = rt.is_reconnecting;
                     rt.is_reconnecting = activity.state == ServerActivityState::Reconnecting;
@@ -570,7 +542,6 @@ pub async fn run_controller_loop(
                     )
                 }
                 Some(SessionEvent::Stopped) | None => RuntimeStep::StopCurrent,
-                Some(SessionEvent::InputTranscript { .. }) => RuntimeStep::Continue,
             },
             avatar_cmd = recv_broadcast_opt(&mut rt.avatar_state_rx) => match avatar_cmd {
                 Ok(command) => {

@@ -34,72 +34,11 @@ pub enum UiStatusTone {
     Busy,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UiStatusView {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiStatusView<'a> {
     pub kind: UiStatusKind,
     pub tone: UiStatusTone,
-    pub status_text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SubtitleState {
-    pub assistant_turn_active: bool,
-    pub uses_output_transcript: bool,
-    pub text: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SubtitleSource {
-    OutputTranscript,
-    TextDelta,
-}
-
-/// Append a streaming transcript delta onto `target` in place without introducing double spaces.
-pub fn push_transcript_chunk(target: &mut String, delta: &str) {
-    if delta.is_empty() {
-        return;
-    }
-    if target.is_empty() {
-        target.push_str(delta.trim_start());
-        return;
-    }
-    let target_ends_ws = target.chars().last().is_some_and(char::is_whitespace);
-    let delta_starts_ws = delta.chars().next().is_some_and(char::is_whitespace);
-    if target_ends_ws && delta_starts_ws {
-        target.push_str(delta.trim_start());
-    } else {
-        target.push_str(delta);
-    }
-}
-
-impl SubtitleState {
-    /// Apply an incoming assistant subtitle delta, deduplicating `TextDelta` once `OutputTranscript` is active.
-    pub fn apply_delta(&mut self, delta: &str, source: SubtitleSource) {
-        if delta.is_empty() {
-            return;
-        }
-        if self.assistant_turn_active
-            && source == SubtitleSource::TextDelta
-            && self.uses_output_transcript
-        {
-            return;
-        }
-        if !self.assistant_turn_active {
-            self.text.clear();
-            self.uses_output_transcript = source == SubtitleSource::OutputTranscript;
-            self.assistant_turn_active = true;
-        } else if source == SubtitleSource::OutputTranscript {
-            self.uses_output_transcript = true;
-        }
-
-        push_transcript_chunk(&mut self.text, delta);
-    }
-
-    /// Mark the assistant turn finished while keeping the last subtitle text visible.
-    pub fn end_turn(&mut self) {
-        self.assistant_turn_active = false;
-        self.uses_output_transcript = false;
-    }
+    pub status_text: &'a str,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +49,6 @@ pub struct DesktopUiState {
     pub mic_muted: bool,
     pub screen_active: bool,
     pub server_activity: ServerActivity,
-    pub subtitle: SubtitleState,
 }
 
 impl Default for DesktopUiState {
@@ -122,7 +60,6 @@ impl Default for DesktopUiState {
             mic_muted: false,
             screen_active: true,
             server_activity: ServerActivity::idle(),
-            subtitle: SubtitleState::default(),
         }
     }
 }
@@ -149,7 +86,6 @@ impl DesktopUiState {
         self.is_playing = false;
         self.is_barge_in_active = false;
         self.server_activity = ServerActivity::idle();
-        self.subtitle.end_turn();
     }
 
     pub fn on_server_activity(&mut self, activity: ServerActivity) {
@@ -183,40 +119,38 @@ impl DesktopUiState {
 
     pub fn on_interrupted(&mut self) {
         self.is_barge_in_active = false;
-        self.subtitle.end_turn();
     }
 
     pub fn on_turn_complete(&mut self) {
         if !self.is_playing {
             self.is_barge_in_active = false;
         }
-        self.subtitle.end_turn();
     }
 
     /// Derive the deterministic UI status view according to the desktop priority hierarchy.
-    pub fn derive_status(&self) -> UiStatusView {
+    pub fn derive_status(&self) -> UiStatusView<'_> {
         match self.connection {
             ConnectionPhase::Connecting => UiStatusView {
                 kind: UiStatusKind::Connecting,
                 tone: UiStatusTone::Connecting,
-                status_text: "Đang kết nối...".to_string(),
+                status_text: "Đang kết nối...",
             },
             ConnectionPhase::Stopping => UiStatusView {
                 kind: UiStatusKind::Stopping,
                 tone: UiStatusTone::Stopping,
-                status_text: "Đang dừng...".to_string(),
+                status_text: "Đang dừng...",
             },
             ConnectionPhase::Idle => UiStatusView {
                 kind: UiStatusKind::Idle,
                 tone: UiStatusTone::Idle,
-                status_text: "Sẵn sàng nói chuyện".to_string(),
+                status_text: "Sẵn sàng nói chuyện",
             },
             ConnectionPhase::Active => {
                 if self.server_activity.state == ServerActivityState::Reconnecting {
                     return UiStatusView {
                         kind: UiStatusKind::Reconnecting,
                         tone: UiStatusTone::Connecting,
-                        status_text: "Đang giữ kết nối...".to_string(),
+                        status_text: "Đang giữ kết nối...",
                     };
                 }
 
@@ -232,7 +166,7 @@ impl DesktopUiState {
                     return UiStatusView {
                         kind: UiStatusKind::Speaking,
                         tone: UiStatusTone::Speaking,
-                        status_text: "Trợ lý đang trả lời...".to_string(),
+                        status_text: "Trợ lý đang trả lời...",
                     };
                 }
 
@@ -240,8 +174,8 @@ impl DesktopUiState {
                     let status_text = self
                         .server_activity
                         .label
-                        .clone()
-                        .unwrap_or_else(|| DEFAULT_TOOL_BUSY_STATUS_TEXT.to_string());
+                        .as_deref()
+                        .unwrap_or(DEFAULT_TOOL_BUSY_STATUS_TEXT);
                     return UiStatusView {
                         kind: UiStatusKind::ToolRunning,
                         tone: UiStatusTone::Busy,
@@ -253,7 +187,7 @@ impl DesktopUiState {
                     return UiStatusView {
                         kind: UiStatusKind::Thinking,
                         tone: UiStatusTone::Busy,
-                        status_text: "Trợ lý đang suy nghĩ...".to_string(),
+                        status_text: "Trợ lý đang suy nghĩ...",
                     };
                 }
 
@@ -266,7 +200,7 @@ impl DesktopUiState {
                     return UiStatusView {
                         kind: UiStatusKind::Muted,
                         tone: UiStatusTone::Muted,
-                        status_text: status_text.to_string(),
+                        status_text,
                     };
                 }
 
@@ -280,11 +214,11 @@ impl DesktopUiState {
     }
 }
 
-fn listening_status_text(screen_active: bool) -> String {
+fn listening_status_text(screen_active: bool) -> &'static str {
     if screen_active {
-        "Đang nghe và xem màn hình...".to_string()
+        "Đang nghe và xem màn hình..."
     } else {
-        "Đang nghe bạn nói...".to_string()
+        "Đang nghe bạn nói..."
     }
 }
 
@@ -406,58 +340,5 @@ mod tests {
         assert!(!ui.is_playing);
         assert!(!ui.is_barge_in_active);
         assert_eq!(ui.server_activity, ServerActivity::idle());
-    }
-
-    #[test]
-    fn push_transcript_chunk_handles_whitespace_and_fragments() {
-        let push = |a: &str, b: &str| {
-            let mut s = a.to_string();
-            push_transcript_chunk(&mut s, b);
-            s
-        };
-        assert_eq!(push("", ""), "");
-        assert_eq!(push("Xin chào", ""), "Xin chào");
-        assert_eq!(push("", "   Xin chào"), "Xin chào");
-        assert_eq!(push("Xin ", "  chào"), "Xin chào");
-        assert_eq!(push("Xin", " chào"), "Xin chào");
-        assert_eq!(push("tuyệt ", "vời"), "tuyệt vời");
-        assert_eq!(push("thành", " công"), "thành công");
-        assert_eq!(push("trợ", " lý"), "trợ lý");
-        assert_eq!(push("hel", "lo"), "hello");
-    }
-
-    #[test]
-    fn subtitle_state_deduplicates_and_resets_across_turns() {
-        let mut sub = SubtitleState::default();
-
-        // Empty delta is ignored
-        sub.apply_delta("", SubtitleSource::TextDelta);
-        assert!(!sub.assistant_turn_active);
-        assert_eq!(sub.text, "");
-
-        // TextDelta works when no OutputTranscript has arrived yet
-        sub.apply_delta("  Chào", SubtitleSource::TextDelta);
-        assert!(sub.assistant_turn_active);
-        assert!(!sub.uses_output_transcript);
-        assert_eq!(sub.text, "Chào");
-
-        // OutputTranscript switches mode and suppresses subsequent TextDelta in same turn
-        sub.apply_delta(" bạn!", SubtitleSource::OutputTranscript);
-        assert!(sub.uses_output_transcript);
-        assert_eq!(sub.text, "Chào bạn!");
-
-        sub.apply_delta(" (duplicate)", SubtitleSource::TextDelta);
-        assert_eq!(sub.text, "Chào bạn!");
-
-        // end_turn keeps text visible on screen until next assistant turn starts
-        sub.end_turn();
-        assert!(!sub.assistant_turn_active);
-        assert!(!sub.uses_output_transcript);
-        assert_eq!(sub.text, "Chào bạn!");
-
-        // New turn clears old text and accepts TextDelta again
-        sub.apply_delta("Lượt mới", SubtitleSource::TextDelta);
-        assert!(sub.assistant_turn_active);
-        assert_eq!(sub.text, "Lượt mới");
     }
 }

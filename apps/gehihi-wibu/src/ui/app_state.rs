@@ -250,6 +250,8 @@ impl AvatarAppState {
         let hud_state = HudViewState {
             status_kind: status.kind,
             status_tone: status.tone,
+            tool_status_label: (status.kind == UiStatusKind::ToolRunning)
+                .then_some(status.status_text),
             connection: self.ui_state.connection,
             mic_muted: self.ui_state.mic_muted,
             notice: self.notice.as_ref(),
@@ -509,24 +511,6 @@ impl AvatarAppState {
                 }
                 self.ui_state.on_server_activity(activity);
                 self.sync_animator_activity();
-            }
-            UiRuntimeEvent::OutputTranscript { run_id, text } => {
-                if run_id != self.current_run_id {
-                    return;
-                }
-                self.ui_state.subtitle.apply_delta(
-                    &text,
-                    live_session::ui_state::SubtitleSource::OutputTranscript,
-                );
-            }
-            UiRuntimeEvent::TextDelta { run_id, text } => {
-                if run_id != self.current_run_id {
-                    return;
-                }
-                self.ui_state.subtitle.apply_delta(
-                    &text,
-                    live_session::ui_state::SubtitleSource::TextDelta,
-                );
             }
             UiRuntimeEvent::Interrupted { run_id } => {
                 if run_id != self.current_run_id {
@@ -870,6 +854,10 @@ mod tests {
         app.handle_runtime_event(UiRuntimeEvent::SessionReady { run_id: 1 });
         assert_eq!(app.ui_state.connection, ConnectionPhase::Active);
         assert_eq!(app.ui_state.derive_status().kind, UiStatusKind::Listening);
+        {
+            let (hud_state, _) = app.hud_view_state_and_draft_mut(false, false, false);
+            assert_eq!(hud_state.tool_status_label, None);
+        }
 
         // ToolRunning activity displays tool label
         app.handle_runtime_event(UiRuntimeEvent::Activity {
@@ -879,6 +867,13 @@ mod tests {
         let status = app.ui_state.derive_status();
         assert_eq!(status.kind, UiStatusKind::ToolRunning);
         assert_eq!(status.status_text, "Đang tra cứu thông tin...");
+        {
+            let (hud_state, _) = app.hud_view_state_and_draft_mut(false, false, false);
+            assert_eq!(
+                hud_state.tool_status_label,
+                Some("Đang tra cứu thông tin...")
+            );
+        }
 
         // PlaybackChanged(true) -> Speaking
         app.handle_runtime_event(UiRuntimeEvent::PlaybackChanged {
@@ -886,6 +881,10 @@ mod tests {
             playing: true,
         });
         assert_eq!(app.ui_state.derive_status().kind, UiStatusKind::Speaking);
+        {
+            let (hud_state, _) = app.hud_view_state_and_draft_mut(false, false, false);
+            assert_eq!(hud_state.tool_status_label, None);
+        }
 
         // Clear playback & activity, then toggle_mic -> Muted and sends SetMicMuted(true)
         app.handle_runtime_event(UiRuntimeEvent::PlaybackChanged {
