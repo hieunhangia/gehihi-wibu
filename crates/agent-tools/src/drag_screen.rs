@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -14,6 +15,7 @@ use crate::grounding::{
     MAX_GROUNDING_CONTEXT_CHARS, ScreenGrounder, parse_optional_mouse_button, parse_optional_text,
     parse_required_target,
 };
+use crate::verification::{DEFAULT_INPUT_SETTLE_DELAY, apply_verification, verify_post_action};
 
 pub const DRAG_SCREEN_TOOL_NAME: &str = "drag_screen";
 pub const DRAG_SCREEN_BUSY_STATUS_TEXT: &str = "Đang kéo thả trên màn hình...";
@@ -22,13 +24,15 @@ pub const DRAG_SCREEN_ERROR_NOTICE_TEXT: &str =
 
 const DRAG_SCREEN_SYSTEM_INSTRUCTION: &str = "\
 Dùng công cụ drag_screen để kéo thả phần tử từ vị trí from_target đến to_target khi người dùng yêu cầu. \
-Hãy mô tả thật rõ điểm đầu và điểm cuối đang hiển thị trên màn hình.";
+Hãy mô tả thật rõ điểm đầu và điểm cuối đang hiển thị trên màn hình. \
+Sau khi kéo thả, luôn kiểm tra verification.screen_changed và ảnh màn hình mới nhất trước khi xác nhận đã hoàn tất.";
 
 pub struct DragScreenTool {
     grounder: Arc<dyn ScreenGrounder>,
     snapshot: Arc<dyn ScreenSnapshotPort>,
     pointer: Arc<dyn PointerPort>,
     exec_lock: Arc<tokio::sync::Mutex<()>>,
+    settle_delay: Duration,
 }
 
 impl DragScreenTool {
@@ -56,7 +60,14 @@ impl DragScreenTool {
             snapshot,
             pointer,
             exec_lock,
+            settle_delay: DEFAULT_INPUT_SETTLE_DELAY,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_settle_delay(mut self, delay: Duration) -> Self {
+        self.settle_delay = delay;
+        self
     }
 }
 
@@ -233,19 +244,30 @@ impl Tool for DragScreenTool {
 
             let pointer = Arc::clone(&self.pointer);
             let drag_res = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                pointer.drag(from_pt, to_pt, button)
+                let res = pointer.drag(from_pt, to_pt, button);
+                (guard, res)
             })
             .await;
 
             match drag_res {
-                Ok(Ok(())) => ToolOutcome::ok(json!({
-                    "ok": true,
-                    "button": button.canonical_name(),
-                    "from": { "target": from_target, "x": from_pt.x, "y": from_pt.y },
-                    "to": { "target": to_target, "x": to_pt.x, "y": to_pt.y }
-                })),
-                Ok(Err(err)) => {
+                Ok((guard, Ok(()))) => {
+                    let verification = verify_post_action(
+                        &self.snapshot,
+                        Some(snap),
+                        Some(to_pt),
+                        self.settle_delay,
+                    )
+                    .await;
+                    drop(guard);
+                    let outcome = ToolOutcome::ok(json!({
+                        "ok": true,
+                        "button": button.canonical_name(),
+                        "from": { "target": from_target, "x": from_pt.x, "y": from_pt.y },
+                        "to": { "target": to_target, "x": to_pt.x, "y": to_pt.y }
+                    }));
+                    apply_verification(outcome, verification)
+                }
+                Ok((_guard, Err(err))) => {
                     tracing::warn!(error = %err, "drag_screen pointer drag failed");
                     ToolOutcome::err(format!("Failed to drag on screen: {err:#}"))
                 }
@@ -437,7 +459,8 @@ mod tests {
             Arc::clone(&grounder) as Arc<dyn ScreenGrounder>,
             Arc::clone(&snapshot) as Arc<dyn ScreenSnapshotPort>,
             Arc::clone(&pointer) as Arc<dyn PointerPort>,
-        );
+        )
+        .with_settle_delay(Duration::ZERO);
 
         let res = tool
             .execute(&json!({
@@ -450,16 +473,20 @@ mod tests {
             .await;
 
         assert!(!res.failed);
+        assert_eq!(res.response["ok"], true);
+        assert_eq!(res.response["button"], "middle");
         assert_eq!(
-            res.response,
-            json!({
-                "ok": true,
-                "button": "middle",
-                "from": { "target": "card A", "x": 0.1, "y": 0.2 },
-                "to": { "target": "Done column", "x": 0.8, "y": 0.9 }
-            })
+            res.response["from"],
+            json!({ "target": "card A", "x": 0.1, "y": 0.2 })
         );
-        assert_eq!(snapshot.call_count(), 1);
+        assert_eq!(
+            res.response["to"],
+            json!({ "target": "Done column", "x": 0.8, "y": 0.9 })
+        );
+        assert_eq!(res.response["verification"]["status"], "unavailable");
+        assert!(res.post_action_frame.is_some());
+        assert!(res.observation.unwrap().mutates_desktop);
+        assert_eq!(snapshot.call_count(), 2);
         assert_eq!(
             grounder.calls(),
             vec![
@@ -475,6 +502,80 @@ mod tests {
                 MouseButton::Middle
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn real_jpeg_verification_changed_and_unchanged() {
+        use crate::verification::make_test_jpeg_snapshot;
+
+        struct SequenceSnapshot {
+            results: Mutex<VecDeque<ScreenSnapshot>>,
+        }
+
+        impl ScreenSnapshotPort for SequenceSnapshot {
+            fn capture_snapshot(
+                &self,
+                _max_dimension: u32,
+                _jpeg_quality: u8,
+            ) -> anyhow::Result<ScreenSnapshot> {
+                Ok(self.results.lock().unwrap().pop_front().expect("snapshot"))
+            }
+        }
+
+        let before = make_test_jpeg_snapshot(320, 180, [40, 40, 40], None);
+        let after_changed = make_test_jpeg_snapshot(
+            320,
+            180,
+            [40, 40, 40],
+            Some((240, 130, 30, 30, [250, 200, 100])),
+        );
+
+        let make_grounder = || {
+            Arc::new(SequenceGrounder::new(vec![
+                GroundingResult {
+                    found: true,
+                    point: Some(GroundingPoint { x: 0.2, y: 0.2 }),
+                    reason: None,
+                },
+                GroundingResult {
+                    found: true,
+                    point: Some(GroundingPoint { x: 0.8, y: 0.8 }),
+                    reason: None,
+                },
+            ])) as Arc<dyn ScreenGrounder>
+        };
+
+        let changed_tool = DragScreenTool::new(
+            make_grounder(),
+            Arc::new(SequenceSnapshot {
+                results: Mutex::new(VecDeque::from([before.clone(), after_changed])),
+            }),
+            Arc::new(MockPointer::ok()),
+        )
+        .with_settle_delay(Duration::ZERO);
+        let changed = changed_tool
+            .execute(&json!({ "from_target": "A", "to_target": "B" }))
+            .await;
+        assert!(!changed.failed);
+        assert_eq!(changed.response["verification"]["status"], "changed");
+        assert!(changed.post_action_frame.is_some());
+        assert_eq!(changed.observation.unwrap().screen_changed, Some(true));
+
+        let unchanged_tool = DragScreenTool::new(
+            make_grounder(),
+            Arc::new(SequenceSnapshot {
+                results: Mutex::new(VecDeque::from([before.clone(), before])),
+            }),
+            Arc::new(MockPointer::ok()),
+        )
+        .with_settle_delay(Duration::ZERO);
+        let unchanged = unchanged_tool
+            .execute(&json!({ "from_target": "A", "to_target": "B" }))
+            .await;
+        assert!(!unchanged.failed);
+        assert_eq!(unchanged.response["verification"]["status"], "unchanged");
+        assert!(unchanged.post_action_frame.is_some());
+        assert_eq!(unchanged.observation.unwrap().screen_changed, Some(false));
     }
 
     #[tokio::test]

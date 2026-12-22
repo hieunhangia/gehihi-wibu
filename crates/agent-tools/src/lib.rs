@@ -9,6 +9,7 @@ pub mod press_hotkey;
 pub mod run_shell;
 pub mod scroll_screen;
 pub mod type_text;
+pub mod verification;
 pub mod wait;
 pub mod web_search;
 pub mod window_control;

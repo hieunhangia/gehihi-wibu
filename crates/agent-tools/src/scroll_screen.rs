@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -13,6 +14,10 @@ use vlm_client::GroundingPoint;
 use crate::grounding::{
     MAX_GROUNDING_CONTEXT_CHARS, MAX_GROUNDING_TARGET_CHARS, ScreenGrounder, parse_optional_text,
 };
+use crate::verification::{
+    DEFAULT_INPUT_SETTLE_DELAY, POST_ACTION_FRAME_JPEG_QUALITY, POST_ACTION_FRAME_MAX_DIMENSION,
+    apply_verification, capture_snapshot_best_effort, verify_post_action,
+};
 
 pub const SCROLL_SCREEN_TOOL_NAME: &str = "scroll_screen";
 pub const SCROLL_SCREEN_BUSY_STATUS_TEXT: &str = "Đang cuộn màn hình...";
@@ -22,13 +27,15 @@ pub const DEFAULT_SCROLL_AMOUNT: u32 = 3;
 
 const SCROLL_SCREEN_SYSTEM_INSTRUCTION: &str = "\
 Dùng công cụ scroll_screen để cuộn trang hoặc khung nội dung lên, xuống, trái hoặc phải khi người dùng yêu cầu. \
-Nếu cần cuộn một vùng cụ thể (và công cụ có tham số target), hãy truyền target để di chuột tới vùng đó trước khi cuộn.";
+Nếu cần cuộn một vùng cụ thể (và công cụ có tham số target), hãy truyền target để di chuột tới vùng đó trước khi cuộn. \
+Sau khi cuộn, hãy kiểm tra verification.screen_changed để phát hiện khi đã tới cuối trang hoặc cuộn nhầm vùng.";
 
 pub struct ScrollScreenTool {
     grounder: Option<Arc<dyn ScreenGrounder>>,
     snapshot: Arc<dyn ScreenSnapshotPort>,
     pointer: Arc<dyn PointerPort>,
     exec_lock: Arc<tokio::sync::Mutex<()>>,
+    settle_delay: Duration,
 }
 
 impl ScrollScreenTool {
@@ -56,7 +63,14 @@ impl ScrollScreenTool {
             snapshot,
             pointer,
             exec_lock,
+            settle_delay: DEFAULT_INPUT_SETTLE_DELAY,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_settle_delay(mut self, delay: Duration) -> Self {
+        self.settle_delay = delay;
+        self
     }
 }
 
@@ -168,7 +182,7 @@ impl Tool for ScrollScreenTool {
 
             let mut guard = Arc::clone(&self.exec_lock).lock_owned().await;
 
-            let point = if let Some(target_str) = target.as_deref() {
+            let (point, before_snap) = if let Some(target_str) = target.as_deref() {
                 let grounder = self.grounder.as_ref().expect("checked above");
                 let snapshot_port = Arc::clone(&self.snapshot);
                 let (returned_guard, snap) = match tokio::task::spawn_blocking(move || {
@@ -222,36 +236,54 @@ impl Tool for ScrollScreenTool {
                 };
 
                 let GroundingPoint { x, y } = raw_point;
-                match NormalizedPoint::new(x, y) {
-                    Ok(pt) => Some(pt),
+                let pt = match NormalizedPoint::new(x, y) {
+                    Ok(pt) => pt,
                     Err(err) => {
                         tracing::warn!(error = %err, x, y, "scroll_screen received out-of-range coordinates");
                         return ToolOutcome::err(format!(
                             "Grounding returned invalid coordinates for '{target_str}': {err:#}"
                         ));
                     }
-                }
+                };
+                (Some(pt), Some(snap))
             } else {
-                None
+                let snap = capture_snapshot_best_effort(
+                    &self.snapshot,
+                    POST_ACTION_FRAME_MAX_DIMENSION,
+                    POST_ACTION_FRAME_JPEG_QUALITY,
+                )
+                .await;
+                (None, snap)
             };
 
             let pointer = Arc::clone(&self.pointer);
             let scroll_res = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                pointer.scroll(point, direction, amount)
+                let res = pointer.scroll(point, direction, amount);
+                (guard, res)
             })
             .await;
 
             match scroll_res {
-                Ok(Ok(())) => ToolOutcome::ok(json!({
-                    "ok": true,
-                    "direction": direction.canonical_name(),
-                    "amount": amount,
-                    "target": target,
-                    "x": point.map(|p| p.x),
-                    "y": point.map(|p| p.y)
-                })),
-                Ok(Err(err)) => {
+                Ok((guard, Ok(()))) => {
+                    let verification = verify_post_action(
+                        &self.snapshot,
+                        before_snap,
+                        point,
+                        self.settle_delay,
+                    )
+                    .await;
+                    drop(guard);
+                    let outcome = ToolOutcome::ok(json!({
+                        "ok": true,
+                        "direction": direction.canonical_name(),
+                        "amount": amount,
+                        "target": target,
+                        "x": point.map(|p| p.x),
+                        "y": point.map(|p| p.y)
+                    }));
+                    apply_verification(outcome, verification)
+                }
+                Ok((_guard, Err(err))) => {
                     tracing::warn!(error = %err, "scroll_screen pointer scroll failed");
                     ToolOutcome::err(format!("Failed to scroll screen: {err:#}"))
                 }
@@ -444,7 +476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scroll_without_target_skips_snapshot_and_vlm() {
+    async fn scroll_without_target_captures_before_and_after_without_vlm() {
         let grounder = Arc::new(MockGrounder::found(0.5, 0.5));
         let snapshot = Arc::new(MockSnapshot::new());
         let pointer = Arc::new(MockPointer::ok());
@@ -452,22 +484,21 @@ mod tests {
             Some(Arc::clone(&grounder) as Arc<dyn ScreenGrounder>),
             Arc::clone(&snapshot) as Arc<dyn ScreenSnapshotPort>,
             Arc::clone(&pointer) as Arc<dyn PointerPort>,
-        );
+        )
+        .with_settle_delay(Duration::ZERO);
 
         let res = tool.execute(&json!({ "direction": "down" })).await;
         assert!(!res.failed);
-        assert_eq!(
-            res.response,
-            json!({
-                "ok": true,
-                "direction": "down",
-                "amount": DEFAULT_SCROLL_AMOUNT,
-                "target": null,
-                "x": null,
-                "y": null
-            })
-        );
-        assert_eq!(snapshot.call_count(), 0);
+        assert_eq!(res.response["ok"], true);
+        assert_eq!(res.response["direction"], "down");
+        assert_eq!(res.response["amount"], DEFAULT_SCROLL_AMOUNT);
+        assert!(res.response["target"].is_null());
+        assert!(res.response["x"].is_null());
+        assert!(res.response["y"].is_null());
+        assert_eq!(res.response["verification"]["status"], "unavailable");
+        assert!(res.post_action_frame.is_some());
+        assert!(res.observation.unwrap().mutates_desktop);
+        assert_eq!(snapshot.call_count(), 2);
         assert!(grounder.calls().is_empty());
         assert_eq!(
             pointer.scrolls(),
@@ -476,15 +507,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scroll_with_target_and_grounder_locates_then_scrolls() {
-        let grounder = Arc::new(MockGrounder::found(0.4, 0.6));
-        let snapshot = Arc::new(MockSnapshot::new());
+    async fn scroll_without_target_succeeds_when_snapshots_fail() {
+        struct FailingSnapshot;
+        impl ScreenSnapshotPort for FailingSnapshot {
+            fn capture_snapshot(
+                &self,
+                _max_dimension: u32,
+                _jpeg_quality: u8,
+            ) -> anyhow::Result<ScreenSnapshot> {
+                bail!("no display");
+            }
+        }
+
+        let grounder = Arc::new(MockGrounder::found(0.5, 0.5));
         let pointer = Arc::new(MockPointer::ok());
         let tool = ScrollScreenTool::new(
             Some(Arc::clone(&grounder) as Arc<dyn ScreenGrounder>),
-            Arc::clone(&snapshot) as Arc<dyn ScreenSnapshotPort>,
+            Arc::new(FailingSnapshot),
             Arc::clone(&pointer) as Arc<dyn PointerPort>,
+        )
+        .with_settle_delay(Duration::ZERO);
+
+        let res = tool.execute(&json!({ "direction": "down" })).await;
+        assert!(!res.failed);
+        assert_eq!(res.response["verification"]["status"], "unavailable");
+        assert!(res.post_action_frame.is_none());
+        let obs = res.observation.unwrap();
+        assert!(obs.mutates_desktop);
+        assert_eq!(obs.screen_changed, None);
+        assert!(grounder.calls().is_empty());
+        assert_eq!(pointer.scrolls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn scroll_with_target_and_grounder_locates_then_scrolls() {
+        use std::collections::VecDeque;
+        use crate::verification::make_test_jpeg_snapshot;
+
+        struct SequenceSnapshot {
+            results: Mutex<VecDeque<ScreenSnapshot>>,
+        }
+        impl ScreenSnapshotPort for SequenceSnapshot {
+            fn capture_snapshot(
+                &self,
+                _max_dimension: u32,
+                _jpeg_quality: u8,
+            ) -> anyhow::Result<ScreenSnapshot> {
+                Ok(self.results.lock().unwrap().pop_front().expect("snapshot"))
+            }
+        }
+
+        let before = make_test_jpeg_snapshot(320, 180, [30, 40, 50], None);
+        let after_changed = make_test_jpeg_snapshot(
+            320,
+            180,
+            [30, 40, 50],
+            Some((125, 105, 10, 10, [240, 240, 240])),
         );
+
+        let grounder = Arc::new(MockGrounder::found(0.4, 0.6));
+        let pointer = Arc::new(MockPointer::ok());
+        let tool = ScrollScreenTool::new(
+            Some(Arc::clone(&grounder) as Arc<dyn ScreenGrounder>),
+            Arc::new(SequenceSnapshot {
+                results: Mutex::new(VecDeque::from([before.clone(), after_changed])),
+            }),
+            Arc::clone(&pointer) as Arc<dyn PointerPort>,
+        )
+        .with_settle_delay(Duration::ZERO);
 
         let res = tool
             .execute(&json!({
@@ -495,18 +585,16 @@ mod tests {
             }))
             .await;
         assert!(!res.failed);
-        assert_eq!(
-            res.response,
-            json!({
-                "ok": true,
-                "direction": "up",
-                "amount": 5,
-                "target": "chat list",
-                "x": 0.4,
-                "y": 0.6
-            })
-        );
-        assert_eq!(snapshot.call_count(), 1);
+        assert_eq!(res.response["ok"], true);
+        assert_eq!(res.response["direction"], "up");
+        assert_eq!(res.response["amount"], 5);
+        assert_eq!(res.response["target"], "chat list");
+        assert_eq!(res.response["x"], 0.4);
+        assert_eq!(res.response["y"], 0.6);
+        assert_eq!(res.response["verification"]["status"], "changed");
+        assert!(res.response["verification"]["local_diff_pct"].as_f64().unwrap() > 0.0);
+        assert!(res.post_action_frame.is_some());
+        assert_eq!(res.observation.unwrap().screen_changed, Some(true));
         assert_eq!(
             grounder.calls(),
             vec![("chat list".to_string(), Some("left sidebar".to_string()))]
@@ -519,6 +607,22 @@ mod tests {
                 5
             )]
         );
+
+        let unchanged_tool = ScrollScreenTool::new(
+            Some(Arc::new(MockGrounder::found(0.4, 0.6))),
+            Arc::new(SequenceSnapshot {
+                results: Mutex::new(VecDeque::from([before.clone(), before])),
+            }),
+            Arc::new(MockPointer::ok()),
+        )
+        .with_settle_delay(Duration::ZERO);
+        let unchanged = unchanged_tool
+            .execute(&json!({ "direction": "down", "target": "chat list" }))
+            .await;
+        assert!(!unchanged.failed);
+        assert_eq!(unchanged.response["verification"]["status"], "unchanged");
+        assert!(unchanged.response["verification"]["local_diff_pct"].as_f64().is_some());
+        assert_eq!(unchanged.observation.unwrap().screen_changed, Some(false));
     }
 
     #[tokio::test]

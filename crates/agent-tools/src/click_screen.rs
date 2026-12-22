@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -14,6 +15,7 @@ use crate::grounding::{
     MAX_GROUNDING_CONTEXT_CHARS, ScreenGrounder, parse_optional_mouse_button, parse_optional_text,
     parse_required_target,
 };
+use crate::verification::{DEFAULT_INPUT_SETTLE_DELAY, apply_verification, verify_post_action};
 
 pub const CLICK_SCREEN_TOOL_NAME: &str = "click_screen";
 pub const CLICK_SCREEN_BUSY_STATUS_TEXT: &str = "Đang tìm vị trí và nhấn chuột...";
@@ -24,6 +26,7 @@ const CLICK_SCREEN_SYSTEM_INSTRUCTION: &str = "\
 Chỉ gọi công cụ click_screen khi người dùng yêu cầu thao tác nhấn chuột lên giao diện màn hình. \
 Hãy mô tả target thật cụ thể theo nhãn, biểu tượng hoặc điều khiển đang thấy trên màn hình (và truyền context nếu có nhiều nút giống nhau để phân biệt). \
 Không tự ý nhấn các nút xóa vĩnh viễn, thanh toán hoặc xác nhận nhạy cảm nếu người dùng chưa đồng ý rõ ràng. \
+Sau khi nhấn, luôn kiểm tra verification.screen_changed và ảnh màn hình mới nhất trước khi xác nhận đã hoàn tất. \
 Nếu mô hình thị giác báo không tìm thấy mục tiêu, hãy giải thích ngắn gọn bằng tiếng Việt.";
 
 pub struct ClickScreenTool {
@@ -31,6 +34,7 @@ pub struct ClickScreenTool {
     snapshot: Arc<dyn ScreenSnapshotPort>,
     pointer: Arc<dyn PointerPort>,
     exec_lock: Arc<tokio::sync::Mutex<()>>,
+    settle_delay: Duration,
 }
 
 impl ClickScreenTool {
@@ -58,7 +62,14 @@ impl ClickScreenTool {
             snapshot,
             pointer,
             exec_lock,
+            settle_delay: DEFAULT_INPUT_SETTLE_DELAY,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_settle_delay(mut self, delay: Duration) -> Self {
+        self.settle_delay = delay;
+        self
     }
 }
 
@@ -194,22 +205,33 @@ impl Tool for ClickScreenTool {
 
             let pointer = Arc::clone(&self.pointer);
             let click_res = tokio::task::spawn_blocking(move || {
-                let _guard = guard;
-                pointer.click(point, button, double_click)
+                let res = pointer.click(point, button, double_click);
+                (guard, res)
             })
             .await;
 
             match click_res {
-                Ok(Ok(())) => ToolOutcome::ok(json!({
-                    "ok": true,
-                    "target": target,
-                    "button": button.canonical_name(),
-                    "double_click": double_click,
-                    "x": point.x,
-                    "y": point.y,
-                    "reason": reason
-                })),
-                Ok(Err(err)) => {
+                Ok((guard, Ok(()))) => {
+                    let verification = verify_post_action(
+                        &self.snapshot,
+                        Some(snap),
+                        Some(point),
+                        self.settle_delay,
+                    )
+                    .await;
+                    drop(guard);
+                    let outcome = ToolOutcome::ok(json!({
+                        "ok": true,
+                        "target": target,
+                        "button": button.canonical_name(),
+                        "double_click": double_click,
+                        "x": point.x,
+                        "y": point.y,
+                        "reason": reason
+                    }));
+                    apply_verification(outcome, verification)
+                }
+                Ok((_guard, Err(err))) => {
                     tracing::warn!(error = %err, "click_screen pointer click failed");
                     ToolOutcome::err(format!("Failed to click screen: {err:#}"))
                 }
@@ -474,22 +496,21 @@ mod tests {
             Arc::clone(&grounder) as Arc<dyn ScreenGrounder>,
             Arc::clone(&snapshot) as Arc<dyn ScreenSnapshotPort>,
             Arc::clone(&pointer) as Arc<dyn PointerPort>,
-        );
+        )
+        .with_settle_delay(Duration::ZERO);
 
         let r1 = tool.execute(&json!({ "target": "  Submit button  " })).await;
         assert!(!r1.failed);
-        assert_eq!(
-            r1.response,
-            json!({
-                "ok": true,
-                "target": "Submit button",
-                "button": "left",
-                "double_click": false,
-                "x": 0.25,
-                "y": 0.75,
-                "reason": "found button"
-            })
-        );
+        assert_eq!(r1.response["ok"], true);
+        assert_eq!(r1.response["target"], "Submit button");
+        assert_eq!(r1.response["button"], "left");
+        assert_eq!(r1.response["double_click"], false);
+        assert_eq!(r1.response["x"], 0.25);
+        assert_eq!(r1.response["y"], 0.75);
+        assert_eq!(r1.response["reason"], "found button");
+        assert_eq!(r1.response["verification"]["status"], "unavailable");
+        assert!(r1.post_action_frame.is_some());
+        assert!(r1.observation.unwrap().mutates_desktop);
 
         let r2 = tool
             .execute(&json!({
@@ -500,20 +521,18 @@ mod tests {
             }))
             .await;
         assert!(!r2.failed);
-        assert_eq!(
-            r2.response,
-            json!({
-                "ok": true,
-                "target": "File icon",
-                "button": "right",
-                "double_click": true,
-                "x": 0.25,
-                "y": 0.75,
-                "reason": "found button"
-            })
-        );
+        assert_eq!(r2.response["ok"], true);
+        assert_eq!(r2.response["target"], "File icon");
+        assert_eq!(r2.response["button"], "right");
+        assert_eq!(r2.response["double_click"], true);
+        assert_eq!(r2.response["x"], 0.25);
+        assert_eq!(r2.response["y"], 0.75);
+        assert_eq!(r2.response["reason"], "found button");
+        assert_eq!(r2.response["verification"]["status"], "unavailable");
+        assert!(r2.post_action_frame.is_some());
+        assert!(r2.observation.unwrap().mutates_desktop);
 
-        assert_eq!(snapshot.call_count(), 2);
+        assert_eq!(snapshot.call_count(), 4);
         assert_eq!(
             grounder.calls(),
             vec![
@@ -647,7 +666,8 @@ mod tests {
             Arc::new(MockGrounder::found(0.5, 0.5, None)),
             Arc::new(MockSnapshot::ok()),
             Arc::new(MockPointer::failing("pointer rejected")),
-        );
+        )
+        .with_settle_delay(Duration::ZERO);
         let r3 = ptr_fail_tool.execute(&json!({ "target": "OK" })).await;
         assert!(r3.failed);
         assert!(
@@ -656,6 +676,9 @@ mod tests {
                 .unwrap()
                 .contains("pointer rejected")
         );
+        assert!(r3.response.get("verification").is_none());
+        assert!(r3.post_action_frame.is_none());
+        assert!(r3.observation.is_none());
     }
 
     #[tokio::test]
@@ -674,12 +697,15 @@ mod tests {
             events: Some(Arc::clone(&events)),
             ..MockPointer::ok()
         });
-        let tool = Arc::new(ClickScreenTool::with_exec_lock(
-            grounder,
-            snapshot,
-            pointer,
-            Arc::new(tokio::sync::Mutex::new(())),
-        ));
+        let tool = Arc::new(
+            ClickScreenTool::with_exec_lock(
+                grounder,
+                snapshot,
+                pointer,
+                Arc::new(tokio::sync::Mutex::new(())),
+            )
+            .with_settle_delay(Duration::ZERO),
+        );
 
         let t1 = Arc::clone(&tool);
         let t2 = Arc::clone(&tool);
@@ -691,12 +717,108 @@ mod tests {
         assert!(!r2.failed);
 
         let log = events.lock().unwrap().clone();
-        assert_eq!(log.len(), 6);
+        assert_eq!(log.len(), 8);
         assert_eq!(log[0], "snapshot");
         assert!(log[1].starts_with("locate:"));
         assert_eq!(log[2], "click");
         assert_eq!(log[3], "snapshot");
-        assert!(log[4].starts_with("locate:"));
-        assert_eq!(log[5], "click");
+        assert_eq!(log[4], "snapshot");
+        assert!(log[5].starts_with("locate:"));
+        assert_eq!(log[6], "click");
+        assert_eq!(log[7], "snapshot");
+    }
+
+    struct SequenceSnapshot {
+        results: Mutex<std::collections::VecDeque<Result<ScreenSnapshot, String>>>,
+    }
+
+    impl SequenceSnapshot {
+        fn from_results(
+            results: Vec<Result<ScreenSnapshot, String>>,
+        ) -> Arc<dyn ScreenSnapshotPort> {
+            Arc::new(Self {
+                results: Mutex::new(results.into()),
+            })
+        }
+    }
+
+    impl ScreenSnapshotPort for SequenceSnapshot {
+        fn capture_snapshot(
+            &self,
+            _max_dimension: u32,
+            _jpeg_quality: u8,
+        ) -> anyhow::Result<ScreenSnapshot> {
+            match self
+                .results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected snapshot call")
+            {
+                Ok(snap) => Ok(snap),
+                Err(msg) => bail!("{msg}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn real_jpeg_verification_changed_unchanged_and_after_failure() {
+        use crate::verification::make_test_jpeg_snapshot;
+
+        let before = make_test_jpeg_snapshot(320, 180, [30, 40, 50], None);
+        let after_changed =
+            make_test_jpeg_snapshot(320, 180, [30, 40, 50], Some((157, 87, 6, 6, [240, 240, 240])));
+
+        let changed_tool = ClickScreenTool::new(
+            Arc::new(MockGrounder::found(0.5, 0.5, None)),
+            SequenceSnapshot::from_results(vec![Ok(before.clone()), Ok(after_changed)]),
+            Arc::new(MockPointer::ok()),
+        )
+        .with_settle_delay(Duration::ZERO);
+        let changed = changed_tool.execute(&json!({ "target": "Toggle" })).await;
+        assert!(!changed.failed);
+        assert_eq!(changed.response["verification"]["status"], "changed");
+        assert_eq!(changed.response["verification"]["screen_changed"], true);
+        assert!(
+            changed.response["verification"]["local_diff_pct"]
+                .as_f64()
+                .unwrap()
+                > 0.0
+        );
+        assert!(changed.post_action_frame.is_some());
+        assert_eq!(changed.observation.unwrap().screen_changed, Some(true));
+
+        let unchanged_tool = ClickScreenTool::new(
+            Arc::new(MockGrounder::found(0.5, 0.5, None)),
+            SequenceSnapshot::from_results(vec![Ok(before.clone()), Ok(before.clone())]),
+            Arc::new(MockPointer::ok()),
+        )
+        .with_settle_delay(Duration::ZERO);
+        let unchanged = unchanged_tool.execute(&json!({ "target": "Toggle" })).await;
+        assert!(!unchanged.failed);
+        assert_eq!(unchanged.response["verification"]["status"], "unchanged");
+        assert_eq!(unchanged.response["verification"]["screen_changed"], false);
+        assert!(
+            !unchanged.response["verification"]["hint"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(unchanged.post_action_frame.is_some());
+        assert_eq!(unchanged.observation.unwrap().screen_changed, Some(false));
+
+        let after_fail_tool = ClickScreenTool::new(
+            Arc::new(MockGrounder::found(0.5, 0.5, None)),
+            SequenceSnapshot::from_results(vec![Ok(before), Err("display lost".to_string())]),
+            Arc::new(MockPointer::ok()),
+        )
+        .with_settle_delay(Duration::ZERO);
+        let after_fail = after_fail_tool.execute(&json!({ "target": "Toggle" })).await;
+        assert!(!after_fail.failed);
+        assert_eq!(after_fail.response["verification"]["status"], "unavailable");
+        assert!(after_fail.post_action_frame.is_none());
+        let obs = after_fail.observation.unwrap();
+        assert!(obs.mutates_desktop);
+        assert_eq!(obs.screen_changed, None);
     }
 }
