@@ -33,7 +33,6 @@ typing = [
     "dep:wayland-client",
     "dep:wayland-protocols",
     "dep:wayland-protocols-misc",
-    "dep:wayland-protocols-wlr",
     "dep:windows-sys",
     "dep:zbus",
     "tokio/macros",
@@ -42,7 +41,7 @@ typing = [
     "tokio/sync",
     "tokio/time",
 ]
-control = ["screen", "typing"]
+control = ["screen", "typing", "dep:wayland-protocols-wlr"]
 
 [dependencies]
 anyhow = { workspace = true, optional = true }

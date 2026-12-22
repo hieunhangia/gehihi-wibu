@@ -102,16 +102,6 @@ impl ScrollDirection {
         }
     }
 
-    pub fn to_wayland_axis_steps(self, ticks: u32) -> (u32, i32) {
-        let steps = ticks as i32;
-        match self {
-            Self::Up => (0, -steps),
-            Self::Down => (0, steps),
-            Self::Left => (1, -steps),
-            Self::Right => (1, steps),
-        }
-    }
-
     pub fn to_win32_wheel(self, ticks: u32) -> (bool, i32) {
         let delta = ticks as i32 * 120;
         match self {
@@ -201,20 +191,6 @@ pub fn validate_scroll_ticks(ticks: u32) -> Result<u32> {
         bail!("scroll ticks must be in 1..={MAX_SCROLL_TICKS} (got {ticks})");
     }
     Ok(ticks)
-}
-
-pub fn normalized_to_stream_coords(
-    point: NormalizedPoint,
-    width: u32,
-    height: u32,
-) -> Result<(f64, f64)> {
-    if width == 0 || height == 0 {
-        bail!("stream dimensions must be non-zero (got {width}x{height})");
-    }
-    Ok((
-        point.x * (width - 1) as f64,
-        point.y * (height - 1) as f64,
-    ))
 }
 
 /// Compute the exact bounding union of one or more non-empty monitor rectangles
@@ -571,11 +547,6 @@ mod tests {
         );
         assert_eq!(ScrollDirection::parse("diagonal"), None);
 
-        assert_eq!(ScrollDirection::Up.to_wayland_axis_steps(3), (0, -3));
-        assert_eq!(ScrollDirection::Down.to_wayland_axis_steps(3), (0, 3));
-        assert_eq!(ScrollDirection::Left.to_wayland_axis_steps(2), (1, -2));
-        assert_eq!(ScrollDirection::Right.to_wayland_axis_steps(2), (1, 2));
-
         assert_eq!(ScrollDirection::Up.to_win32_wheel(2), (false, 240));
         assert_eq!(ScrollDirection::Down.to_win32_wheel(2), (false, -240));
         assert_eq!(ScrollDirection::Left.to_win32_wheel(3), (true, -360));
@@ -619,25 +590,6 @@ mod tests {
         assert_eq!(validate_scroll_ticks(1).unwrap(), 1);
         assert_eq!(validate_scroll_ticks(MAX_SCROLL_TICKS).unwrap(), 20);
         assert!(validate_scroll_ticks(MAX_SCROLL_TICKS + 1).is_err());
-    }
-
-    #[test]
-    fn normalized_to_stream_coords_maps_edges_and_rejects_zero() {
-        let p0 = NormalizedPoint::new(0.0, 0.0).unwrap();
-        let p1 = NormalizedPoint::new(1.0, 1.0).unwrap();
-        let pm = NormalizedPoint::new(0.5, 0.5).unwrap();
-
-        assert_eq!(normalized_to_stream_coords(p0, 1920, 1080).unwrap(), (0.0, 0.0));
-        assert_eq!(
-            normalized_to_stream_coords(p1, 1920, 1080).unwrap(),
-            (1919.0, 1079.0)
-        );
-        assert_eq!(
-            normalized_to_stream_coords(pm, 101, 201).unwrap(),
-            (50.0, 100.0)
-        );
-        assert!(normalized_to_stream_coords(p0, 0, 1080).is_err());
-        assert!(normalized_to_stream_coords(p0, 1920, 0).is_err());
     }
 
     #[test]

@@ -18,8 +18,7 @@ pub fn init_windows_dpi_awareness() {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
             use windows_sys::Win32::UI::HiDpi::{
-                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_PER_MONITOR_DPI_AWARE,
-                SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
             };
 
             // SAFETY: Calling `SetProcessDpiAwarenessContext` once during startup with the
@@ -28,15 +27,9 @@ pub fn init_windows_dpi_awareness() {
                 SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
             };
             if ok == 0 {
-                // SAFETY: Fallback for older Windows builds; safe to invoke once with the
-                // predefined `PROCESS_PER_MONITOR_DPI_AWARE` enum value.
-                let hr = unsafe { SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE) };
-                if hr < 0 {
-                    tracing::debug!(
-                        hresult = format_args!("{hr:#010X}"),
-                        "SetProcessDpiAwareness fallback did not succeed (may already be set)"
-                    );
-                }
+                tracing::debug!(
+                    "SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) returned 0 (may already be set)"
+                );
             }
         });
     }

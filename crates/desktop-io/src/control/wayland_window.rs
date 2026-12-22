@@ -149,7 +149,7 @@ pub(crate) fn parse_kwin_windows_json(json_str: &str) -> Result<Vec<WindowInfo>>
     Ok(windows)
 }
 
-/// Builds a KWin JS script (Plasma 5 & 6 compatible) that reports open normal windows via D-Bus.
+/// Builds a KWin JS script (Plasma 6) that reports open normal windows via D-Bus.
 pub(crate) fn build_kwin_list_script(service: &str, path: &str, iface: &str, method: &str) -> String {
     let svc_lit = serde_json::to_string(service).expect("string JSON serialization");
     let path_lit = serde_json::to_string(path).expect("string JSON serialization");
@@ -158,12 +158,8 @@ pub(crate) fn build_kwin_list_script(service: &str, path: &str, iface: &str, met
 
     format!(
         r#"(function() {{
-    var list = (typeof workspace.windowList === "function")
-        ? workspace.windowList()
-        : ((typeof workspace.clientList === "function") ? workspace.clientList() : []);
-    var active = (typeof workspace.activeWindow !== "undefined")
-        ? workspace.activeWindow
-        : workspace.activeClient;
+    var list = workspace.windowList();
+    var active = workspace.activeWindow;
     var out = [];
     for (var i = 0; i < list.length; i++) {{
         var w = list[i];
@@ -182,7 +178,7 @@ pub(crate) fn build_kwin_list_script(service: &str, path: &str, iface: &str, met
     )
 }
 
-/// Builds a KWin JS script (Plasma 5 & 6 compatible) to focus or close a specific window ID.
+/// Builds a KWin JS script (Plasma 6) to focus or close a specific window ID.
 pub(crate) fn build_kwin_action_script(
     action: KWinWindowAction,
     window_id: &str,
@@ -201,11 +197,7 @@ pub(crate) fn build_kwin_action_script(
     let action_body = match action {
         KWinWindowAction::Focus => {
             r#"if (w.minimized) { w.minimized = false; }
-        if (typeof workspace.activeWindow !== "undefined") {
-            workspace.activeWindow = w;
-        } else {
-            workspace.activeClient = w;
-        }
+        workspace.activeWindow = w;
         status = "ok";"#
         }
         KWinWindowAction::Close => {
@@ -217,9 +209,7 @@ pub(crate) fn build_kwin_action_script(
     Ok(format!(
         r#"(function() {{
     var targetId = {target_lit};
-    var list = (typeof workspace.windowList === "function")
-        ? workspace.windowList()
-        : ((typeof workspace.clientList === "function") ? workspace.clientList() : []);
+    var list = workspace.windowList();
     var status = "not_found";
     for (var i = 0; i < list.length; i++) {{
         var w = list[i];
@@ -902,14 +892,6 @@ fn create_temp_kwin_script(js: &str, nonce: u64) -> Result<(PathBuf, String)> {
     Ok((path, plugin_name))
 }
 
-fn is_unknown_object_error(err: &zbus::Error) -> bool {
-    matches!(
-        err,
-        zbus::Error::MethodError(name, _, _)
-            if name.as_str() == "org.freedesktop.DBus.Error.UnknownObject"
-    )
-}
-
 async fn run_kwin_script_async<F>(build_js: F, timeout: Duration) -> Result<String>
 where
     F: FnOnce(&str, &str, &str, &str) -> Result<String>,
@@ -956,32 +938,18 @@ where
                 bail!("KWin Scripting.loadScript returned invalid script id {script_id}");
             }
 
-            let plasma6_path = format!("/Scripting/Script{script_id}");
-            let plasma5_path = format!("/{script_id}");
-            let mut active_script_path = plasma6_path.clone();
+            let script_obj_path = format!("/Scripting/Script{script_id}");
 
             let run_and_wait: Result<String> = async {
-                let p6_proxy =
-                    Proxy::new(&conn, KWIN_BUS, plasma6_path.as_str(), KWIN_SCRIPT_IFACE)
+                let script_proxy =
+                    Proxy::new(&conn, KWIN_BUS, script_obj_path.as_str(), KWIN_SCRIPT_IFACE)
                         .await
                         .context("Failed to create KWin Script proxy")?;
 
-                let run_res: std::result::Result<(), zbus::Error> = p6_proxy.call("run", &()).await;
-                if let Err(err) = run_res {
-                    if is_unknown_object_error(&err) {
-                        active_script_path = plasma5_path.clone();
-                        let p5_proxy =
-                            Proxy::new(&conn, KWIN_BUS, plasma5_path.as_str(), KWIN_SCRIPT_IFACE)
-                                .await
-                                .context("Failed to create Plasma 5 KWin Script proxy")?;
-                        p5_proxy
-                            .call::<_, _, ()>("run", &())
-                            .await
-                            .context("Plasma 5 KWin Script.run failed")?;
-                    } else {
-                        return Err(err).context("KWin Script.run failed");
-                    }
-                }
+                script_proxy
+                    .call::<_, _, ()>("run", &())
+                    .await
+                    .context("KWin Script.run failed")?;
 
                 tokio::time::timeout(timeout, rx)
                     .await
@@ -994,7 +962,7 @@ where
             let cleanup_timeout = Duration::from_secs(2);
             let _ = tokio::time::timeout(cleanup_timeout, async {
                 if let Ok(script_proxy) =
-                    Proxy::new(&conn, KWIN_BUS, active_script_path.as_str(), KWIN_SCRIPT_IFACE)
+                    Proxy::new(&conn, KWIN_BUS, script_obj_path.as_str(), KWIN_SCRIPT_IFACE)
                         .await
                 {
                     let _ = script_proxy.call::<_, _, ()>("stop", &()).await;
@@ -1187,12 +1155,12 @@ mod tests {
     }
 
     #[test]
-    fn build_kwin_list_script_supports_plasma_5_and_6() {
+    fn build_kwin_list_script_uses_plasma_6_api_only() {
         let js = build_kwin_list_script(":1.42", "/io/gehihi/KWinCallback/1", "io.gehihi.KWinCallback", "Report");
         assert!(js.contains("workspace.windowList()"));
-        assert!(js.contains("workspace.clientList()"));
+        assert!(!js.contains("clientList"));
         assert!(js.contains("workspace.activeWindow"));
-        assert!(js.contains("workspace.activeClient"));
+        assert!(!js.contains("activeClient"));
         assert!(js.contains("callDBus(\":1.42\", \"/io/gehihi/KWinCallback/1\", \"io.gehihi.KWinCallback\", \"Report\", JSON.stringify(out))"));
         assert!(js.contains("w.normalWindow || (!w.desktopWindow && !w.dock && !w.splash && !w.skipTaskbar)"));
     }
@@ -1210,10 +1178,10 @@ mod tests {
         .unwrap();
         assert!(focus_js.contains("var targetId = \"{550e8400-e29b-41d4-a716-446655440000}\";"));
         assert!(focus_js.contains("workspace.windowList()"));
-        assert!(focus_js.contains("workspace.clientList()"));
+        assert!(!focus_js.contains("clientList"));
         assert!(focus_js.contains("w.minimized = false"));
         assert!(focus_js.contains("workspace.activeWindow = w"));
-        assert!(focus_js.contains("workspace.activeClient = w"));
+        assert!(!focus_js.contains("activeClient"));
         assert!(focus_js.contains("callDBus(\":1.99\", \"/io/gehihi/KWinCallback/2\", \"io.gehihi.KWinCallback\", \"Report\", status)"));
 
         let close_js = build_kwin_action_script(

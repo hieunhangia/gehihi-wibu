@@ -1,6 +1,6 @@
 //! Native wlroots Wayland input, clipboard, and lazy ScreenCast snapshot backend
-//! using `zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1`, and
-//! `ext-data-control-v1` (falling back to `zwlr_data_control_manager_v1`).
+//! using `zwp_virtual_keyboard_v1`, `zwlr_virtual_pointer_v1` (v2), and
+//! `ext-data-control-v1`.
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -15,13 +15,16 @@ use tokio::io::unix::AsyncFd;
 use tokio::runtime::Builder;
 use tokio::sync::{mpsc, oneshot};
 use wayland_client::backend::WaylandError;
-use wayland_client::protocol::wl_output::WlOutput;
+#[cfg(feature = "control")]
+use wayland_client::protocol::wl_output::{self, WlOutput};
 #[cfg(feature = "control")]
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::protocol::wl_keyboard::KeymapFormat;
 use wayland_client::{Connection, Dispatch, QueueHandle};
+#[cfg(feature = "control")]
+use wayland_client::Proxy as _;
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_device_v1::{
     self, ExtDataControlDeviceV1,
 };
@@ -34,16 +37,6 @@ use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1
 };
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
-use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_device_v1::{
-    self, ZwlrDataControlDeviceV1,
-};
-use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1;
-use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_offer_v1::{
-    self, ZwlrDataControlOfferV1,
-};
-use wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::{
-    self, ZwlrDataControlSourceV1,
-};
 #[cfg(feature = "control")]
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1;
 #[cfg(feature = "control")]
@@ -73,6 +66,8 @@ use crate::typing::wayland::{
     select_preferred_text_mime, write_owned_fd_with_timeout,
 };
 #[cfg(feature = "control")]
+use crate::typing::wayland_eis::PortalStreamInfo;
+#[cfg(feature = "control")]
 use crate::typing::wayland::{
     DEFAULT_PORTAL_START_TIMEOUT, HANDSHAKE_TIMEOUT, PORTAL_PERSIST_UNTIL_REVOKED,
     SCREENCAST_IFACE, call_portal_request, close_portal_session, extract_string_value,
@@ -99,7 +94,7 @@ const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 
 const CLIPBOARD_UNSUPPORTED_MSG: &str =
-    "Wayland data-control clipboard is not supported by the active compositor (missing ext-data-control-v1 and zwlr_data_control_manager_v1)";
+    "Wayland data-control clipboard is not supported by the active compositor (missing ext-data-control-v1)";
 
 #[cfg_attr(not(feature = "control"), allow(dead_code))]
 pub(crate) const WLR_POINTER_EXTENT: u32 = 65_535;
@@ -109,11 +104,71 @@ pub(crate) struct WaylandProtocolSupport {
     pub has_virtual_keyboard: bool,
     pub has_virtual_pointer: bool,
     pub has_ext_data_control: bool,
-    pub has_wlr_data_control: bool,
     pub desktop_env: Option<String>,
     pub has_hyprland_env: bool,
     pub has_sway_env: bool,
     pub has_niri_env: bool,
+}
+
+#[cfg(feature = "control")]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct WlrOutputMeta {
+    pub name: Option<String>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Select the best matching `wl_output` index for a ScreenCast [`PortalStreamInfo`].
+///
+/// Priority order:
+/// 1. Exact match on non-empty `stream.mapping_id == out.name`.
+/// 2. Exact match on `(stream.position, stream.logical_size) == ((out.x, out.y), (out.width, out.height))`.
+/// 3. Exact match on `stream.position == (out.x, out.y)`.
+/// 4. Exact match on `stream.logical_size == (out.width, out.height)`.
+/// 5. Fallback to `Some(0)` if `!outputs.is_empty()`, else `None`.
+#[cfg(feature = "control")]
+pub(crate) fn select_wlr_output(
+    outputs: &[WlrOutputMeta],
+    stream: &PortalStreamInfo,
+) -> Option<usize> {
+    if outputs.is_empty() {
+        return None;
+    }
+
+    if let Some(ref mid) = stream.mapping_id
+        && !mid.is_empty()
+        && let Some(idx) = outputs
+            .iter()
+            .position(|o| o.name.as_deref() == Some(mid.as_str()))
+    {
+        return Some(idx);
+    }
+
+    if let (Some((sx, sy)), Some((sw, sh))) = (stream.position, stream.logical_size)
+        && let Some(idx) = outputs
+            .iter()
+            .position(|o| o.x == sx && o.y == sy && o.width == sw && o.height == sh)
+    {
+        return Some(idx);
+    }
+
+    if let Some((sx, sy)) = stream.position
+        && let Some(idx) = outputs.iter().position(|o| o.x == sx && o.y == sy)
+    {
+        return Some(idx);
+    }
+
+    if let Some((sw, sh)) = stream.logical_size
+        && let Some(idx) = outputs
+            .iter()
+            .position(|o| o.width == sw && o.height == sh)
+    {
+        return Some(idx);
+    }
+
+    Some(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,7 +478,6 @@ impl Dispatch<WlRegistry, ()> for ProbeState {
                 "zwp_virtual_keyboard_manager_v1" => state.support.has_virtual_keyboard = true,
                 "zwlr_virtual_pointer_manager_v1" => state.support.has_virtual_pointer = true,
                 "ext_data_control_manager_v1" => state.support.has_ext_data_control = true,
-                "zwlr_data_control_manager_v1" => state.support.has_wlr_data_control = true,
                 _ => {}
             }
         }
@@ -461,103 +515,31 @@ pub(crate) fn probe_wayland_protocols() -> Result<WaylandProtocolSupport> {
     Ok(state.support)
 }
 
-enum DataControlManager {
-    Ext(ExtDataControlManagerV1),
-    Wlr(ZwlrDataControlManagerV1),
-}
-
-enum DataControlDevice {
-    Ext(ExtDataControlDeviceV1),
-    Wlr(ZwlrDataControlDeviceV1),
-}
-
-impl DataControlDevice {
-    fn set_selection(&self, source: Option<&DataControlSource>) {
-        match (self, source) {
-            (Self::Ext(dev), Some(DataControlSource::Ext(src))) => dev.set_selection(Some(src)),
-            (Self::Ext(dev), None) => dev.set_selection(None),
-            (Self::Wlr(dev), Some(DataControlSource::Wlr(src))) => dev.set_selection(Some(src)),
-            (Self::Wlr(dev), None) => dev.set_selection(None),
-            _ => tracing::warn!("mismatched data-control device and source types"),
-        }
-    }
-}
-
-enum DataControlSource {
-    Ext(ExtDataControlSourceV1),
-    Wlr(ZwlrDataControlSourceV1),
-}
-
-impl DataControlSource {
-    fn offer(&self, mime: &str) {
-        match self {
-            Self::Ext(s) => s.offer(mime.to_string()),
-            Self::Wlr(s) => s.offer(mime.to_string()),
-        }
-    }
-
-    fn destroy(&self) {
-        match self {
-            Self::Ext(s) => s.destroy(),
-            Self::Wlr(s) => s.destroy(),
-        }
-    }
-
-    fn matches_ext(&self, other: &ExtDataControlSourceV1) -> bool {
-        matches!(self, Self::Ext(s) if s == other)
-    }
-
-    fn matches_wlr(&self, other: &ZwlrDataControlSourceV1) -> bool {
-        matches!(self, Self::Wlr(s) if s == other)
-    }
-}
-
-#[derive(Clone)]
-enum DataControlOffer {
-    Ext(ExtDataControlOfferV1),
-    Wlr(ZwlrDataControlOfferV1),
-}
-
-impl DataControlOffer {
-    fn receive(&self, mime: &str, fd: OwnedFd) {
-        match self {
-            Self::Ext(o) => o.receive(mime.to_string(), fd.as_fd()),
-            Self::Wlr(o) => o.receive(mime.to_string(), fd.as_fd()),
-        }
-    }
-
-    fn destroy(&self) {
-        match self {
-            Self::Ext(o) => o.destroy(),
-            Self::Wlr(o) => o.destroy(),
-        }
-    }
-
-    fn id_eq_ext(&self, other: &ExtDataControlOfferV1) -> bool {
-        matches!(self, Self::Ext(o) if o == other)
-    }
-
-    fn id_eq_wlr(&self, other: &ZwlrDataControlOfferV1) -> bool {
-        matches!(self, Self::Wlr(o) if o == other)
-    }
+#[cfg(feature = "control")]
+struct TrackedOutput {
+    global_name: u32,
+    output: WlOutput,
+    meta: WlrOutputMeta,
 }
 
 struct PendingOffer {
-    offer: DataControlOffer,
+    offer: ExtDataControlOfferV1,
     mimes: Vec<String>,
 }
 
 struct WlrState {
     seat: Option<WlSeat>,
-    first_output: Option<WlOutput>,
+    #[cfg(feature = "control")]
+    outputs: Vec<TrackedOutput>,
+    #[cfg(feature = "control")]
+    bound_output_global: Option<u32>,
     vk_mgr: Option<ZwpVirtualKeyboardManagerV1>,
     #[cfg(feature = "control")]
     vp_mgr: Option<(ZwlrVirtualPointerManagerV1, u32)>,
     ext_dc_mgr: Option<ExtDataControlManagerV1>,
-    wlr_dc_mgr: Option<ZwlrDataControlManagerV1>,
     pending_offers: Vec<PendingOffer>,
     current_offer: Option<PendingOffer>,
-    active_source: Option<DataControlSource>,
+    active_source: Option<ExtDataControlSourceV1>,
     owned_text: Option<String>,
 }
 
@@ -565,12 +547,14 @@ impl WlrState {
     fn new() -> Self {
         Self {
             seat: None,
-            first_output: None,
+            #[cfg(feature = "control")]
+            outputs: Vec::new(),
+            #[cfg(feature = "control")]
+            bound_output_global: None,
             vk_mgr: None,
             #[cfg(feature = "control")]
             vp_mgr: None,
             ext_dc_mgr: None,
-            wlr_dc_mgr: None,
             pending_offers: Vec::new(),
             current_offer: None,
             active_source: None,
@@ -579,20 +563,10 @@ impl WlrState {
     }
 
     fn record_ext_offer_mime(&mut self, offer: &ExtDataControlOfferV1, mime: String) {
-        if let Some(pending) = self.pending_offers.iter_mut().find(|p| p.offer.id_eq_ext(offer)) {
+        if let Some(pending) = self.pending_offers.iter_mut().find(|p| p.offer == *offer) {
             pending.mimes.push(mime);
         } else if let Some(cur) = self.current_offer.as_mut()
-            && cur.offer.id_eq_ext(offer)
-        {
-            cur.mimes.push(mime);
-        }
-    }
-
-    fn record_wlr_offer_mime(&mut self, offer: &ZwlrDataControlOfferV1, mime: String) {
-        if let Some(pending) = self.pending_offers.iter_mut().find(|p| p.offer.id_eq_wlr(offer)) {
-            pending.mimes.push(mime);
-        } else if let Some(cur) = self.current_offer.as_mut()
-            && cur.offer.id_eq_wlr(offer)
+            && cur.offer == *offer
         {
             cur.mimes.push(mime);
         }
@@ -606,32 +580,12 @@ impl WlrState {
             if let Some(idx) = self
                 .pending_offers
                 .iter()
-                .position(|p| p.offer.id_eq_ext(&new_offer))
+                .position(|p| p.offer == new_offer)
             {
                 self.current_offer = Some(self.pending_offers.swap_remove(idx));
             } else {
                 self.current_offer = Some(PendingOffer {
-                    offer: DataControlOffer::Ext(new_offer),
-                    mimes: Vec::new(),
-                });
-            }
-        }
-    }
-
-    fn set_selection_wlr(&mut self, offer: Option<ZwlrDataControlOfferV1>) {
-        if let Some(old) = self.current_offer.take() {
-            old.offer.destroy();
-        }
-        if let Some(new_offer) = offer {
-            if let Some(idx) = self
-                .pending_offers
-                .iter()
-                .position(|p| p.offer.id_eq_wlr(&new_offer))
-            {
-                self.current_offer = Some(self.pending_offers.swap_remove(idx));
-            } else {
-                self.current_offer = Some(PendingOffer {
-                    offer: DataControlOffer::Wlr(new_offer),
+                    offer: new_offer,
                     mimes: Vec::new(),
                 });
             }
@@ -665,19 +619,26 @@ impl Dispatch<WlRegistry, ()> for WlrState {
         _conn: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        if let wl_registry::Event::Global {
-            name,
-            interface,
-            version,
-        } = event
-        {
-            match interface.as_str() {
+        match event {
+            wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } => match interface.as_str() {
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(registry.bind::<WlSeat, _, _>(name, version.min(7), qh, ()));
                 }
-                "wl_output" if state.first_output.is_none() => {
-                    state.first_output =
-                        Some(registry.bind::<WlOutput, _, _>(name, version.min(4), qh, ()));
+                #[cfg(feature = "control")]
+                "wl_output" => {
+                    if !state.outputs.iter().any(|o| o.global_name == name) {
+                        let output =
+                            registry.bind::<WlOutput, _, _>(name, version.min(4), qh, name);
+                        state.outputs.push(TrackedOutput {
+                            global_name: name,
+                            output,
+                            meta: WlrOutputMeta::default(),
+                        });
+                    }
                 }
                 "zwp_virtual_keyboard_manager_v1" if state.vk_mgr.is_none() => {
                     state.vk_mgr = Some(registry.bind::<ZwpVirtualKeyboardManagerV1, _, _>(
@@ -706,22 +667,71 @@ impl Dispatch<WlRegistry, ()> for WlrState {
                         (),
                     ));
                 }
-                "zwlr_data_control_manager_v1" if state.wlr_dc_mgr.is_none() => {
-                    state.wlr_dc_mgr = Some(registry.bind::<ZwlrDataControlManagerV1, _, _>(
-                        name,
-                        version.min(2),
-                        qh,
-                        (),
-                    ));
-                }
                 _ => {}
+            },
+            #[cfg(feature = "control")]
+            wl_registry::Event::GlobalRemove { name } => {
+                if let Some(idx) = state.outputs.iter().position(|o| o.global_name == name) {
+                    let removed = state.outputs.remove(idx);
+                    if removed.output.version() >= 3 {
+                        removed.output.release();
+                    }
+                    if state.bound_output_global == Some(name) {
+                        state.bound_output_global = None;
+                    }
+                }
             }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "control")]
+impl Dispatch<WlOutput, u32> for WlrState {
+    fn event(
+        state: &mut Self,
+        _proxy: &WlOutput,
+        event: wl_output::Event,
+        global_name: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let Some(entry) = state
+            .outputs
+            .iter_mut()
+            .find(|o| o.global_name == *global_name)
+        else {
+            return;
+        };
+
+        match event {
+            wl_output::Event::Name { name } => {
+                entry.meta.name = Some(name);
+            }
+            wl_output::Event::Geometry { x, y, .. } => {
+                entry.meta.x = x;
+                entry.meta.y = y;
+            }
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } if flags
+                .into_result()
+                .is_ok_and(|m| m.contains(wl_output::Mode::Current))
+                && width > 0
+                && height > 0 =>
+            {
+                entry.meta.width = width as u32;
+                entry.meta.height = height as u32;
+            }
+            _ => {}
         }
     }
 }
 
 wayland_client::delegate_noop!(WlrState: ignore WlSeat);
-wayland_client::delegate_noop!(WlrState: ignore WlOutput);
 wayland_client::delegate_noop!(WlrState: ignore ZwpVirtualKeyboardManagerV1);
 wayland_client::delegate_noop!(WlrState: ignore ZwpVirtualKeyboardV1);
 #[cfg(feature = "control")]
@@ -729,7 +739,6 @@ wayland_client::delegate_noop!(WlrState: ignore ZwlrVirtualPointerManagerV1);
 #[cfg(feature = "control")]
 wayland_client::delegate_noop!(WlrState: ignore ZwlrVirtualPointerV1);
 wayland_client::delegate_noop!(WlrState: ignore ExtDataControlManagerV1);
-wayland_client::delegate_noop!(WlrState: ignore ZwlrDataControlManagerV1);
 
 impl Dispatch<ExtDataControlDeviceV1, ()> for WlrState {
     fn event(
@@ -743,7 +752,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WlrState {
         match event {
             ext_data_control_device_v1::Event::DataOffer { id } => {
                 state.pending_offers.push(PendingOffer {
-                    offer: DataControlOffer::Ext(id),
+                    offer: id,
                     mimes: Vec::new(),
                 });
             }
@@ -751,11 +760,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WlrState {
                 state.set_selection_ext(id);
             }
             ext_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
-                if let Some(idx) = state
-                    .pending_offers
-                    .iter()
-                    .position(|p| p.offer.id_eq_ext(&offer))
-                {
+                if let Some(idx) = state.pending_offers.iter().position(|p| p.offer == offer) {
                     let discarded = state.pending_offers.swap_remove(idx);
                     discarded.offer.destroy();
                 } else {
@@ -801,99 +806,7 @@ impl Dispatch<ExtDataControlSourceV1, ()> for WlrState {
                 state.handle_send_request(mime_type, fd);
             }
             ext_data_control_source_v1::Event::Cancelled => {
-                if state
-                    .active_source
-                    .as_ref()
-                    .is_some_and(|s| s.matches_ext(proxy))
-                {
-                    if let Some(src) = state.active_source.take() {
-                        src.destroy();
-                    }
-                    state.owned_text = None;
-                } else {
-                    proxy.destroy();
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl Dispatch<ZwlrDataControlDeviceV1, ()> for WlrState {
-    fn event(
-        state: &mut Self,
-        _proxy: &ZwlrDataControlDeviceV1,
-        event: zwlr_data_control_device_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_data_control_device_v1::Event::DataOffer { id } => {
-                state.pending_offers.push(PendingOffer {
-                    offer: DataControlOffer::Wlr(id),
-                    mimes: Vec::new(),
-                });
-            }
-            zwlr_data_control_device_v1::Event::Selection { id } => {
-                state.set_selection_wlr(id);
-            }
-            zwlr_data_control_device_v1::Event::PrimarySelection { id: Some(offer) } => {
-                if let Some(idx) = state
-                    .pending_offers
-                    .iter()
-                    .position(|p| p.offer.id_eq_wlr(&offer))
-                {
-                    let discarded = state.pending_offers.swap_remove(idx);
-                    discarded.offer.destroy();
-                } else {
-                    offer.destroy();
-                }
-            }
-            zwlr_data_control_device_v1::Event::Finished => {}
-            _ => {}
-        }
-    }
-
-    wayland_client::event_created_child!(WlrState, ZwlrDataControlDeviceV1, [
-        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
-    ]);
-}
-
-impl Dispatch<ZwlrDataControlOfferV1, ()> for WlrState {
-    fn event(
-        state: &mut Self,
-        proxy: &ZwlrDataControlOfferV1,
-        event: zwlr_data_control_offer_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
-            state.record_wlr_offer_mime(proxy, mime_type);
-        }
-    }
-}
-
-impl Dispatch<ZwlrDataControlSourceV1, ()> for WlrState {
-    fn event(
-        state: &mut Self,
-        proxy: &ZwlrDataControlSourceV1,
-        event: zwlr_data_control_source_v1::Event,
-        _data: &(),
-        _conn: &Connection,
-        _qh: &QueueHandle<Self>,
-    ) {
-        match event {
-            zwlr_data_control_source_v1::Event::Send { mime_type, fd } => {
-                state.handle_send_request(mime_type, fd);
-            }
-            zwlr_data_control_source_v1::Event::Cancelled => {
-                if state
-                    .active_source
-                    .as_ref()
-                    .is_some_and(|s| s.matches_wlr(proxy))
-                {
+                if state.active_source.as_ref().is_some_and(|s| s == proxy) {
                     if let Some(src) = state.active_source.take() {
                         src.destroy();
                     }
@@ -975,6 +888,10 @@ enum WlrCommand {
         reply: oneshot::Sender<Result<Arc<PipeWireSnapshotReceiver>>>,
     },
     #[cfg(feature = "control")]
+    BindPointerOutput {
+        stream_info: PortalStreamInfo,
+    },
+    #[cfg(feature = "control")]
     InvalidateScreenCast {
         failed_receiver: Arc<PipeWireSnapshotReceiver>,
     },
@@ -989,11 +906,15 @@ struct WlrObjects {
     conn: Connection,
     event_queue: wayland_client::EventQueue<WlrState>,
     state: WlrState,
+    #[cfg(feature = "control")]
+    seat: WlSeat,
     vk: ZwpVirtualKeyboardV1,
     #[cfg(feature = "control")]
+    vp_mgr: Option<ZwlrVirtualPointerManagerV1>,
+    #[cfg(feature = "control")]
     vp: Option<ZwlrVirtualPointerV1>,
-    dc_mgr: Option<DataControlManager>,
-    dc_dev: Option<DataControlDevice>,
+    dc_mgr: Option<ExtDataControlManagerV1>,
+    dc_dev: Option<ExtDataControlDeviceV1>,
 }
 
 fn init_wlr_objects(include_control: bool) -> Result<WlrObjects> {
@@ -1018,43 +939,45 @@ fn init_wlr_objects(include_control: bool) -> Result<WlrObjects> {
         .context("Wayland compositor did not advertise zwp_virtual_keyboard_manager_v1")?;
 
     #[cfg(feature = "control")]
-    let vp = if include_control {
-        let (vp_mgr, vp_ver) = state
+    let (vp_mgr, vp) = if include_control {
+        // Roundtrip once after binding globals so wl_output Name/Geometry/Mode events populate.
+        event_queue
+            .roundtrip(&mut state)
+            .context("Wayland wl_output metadata roundtrip failed")?;
+
+        let (mgr, vp_ver) = state
             .vp_mgr
             .clone()
             .context("Wayland compositor did not advertise zwlr_virtual_pointer_manager_v1")?;
-        let pointer = if vp_ver >= 2 && state.first_output.is_some() {
-            vp_mgr.create_virtual_pointer_with_output(
-                Some(&seat),
-                state.first_output.as_ref(),
-                &qh,
-                (),
-            )
-        } else {
-            vp_mgr.create_virtual_pointer(Some(&seat), &qh, ())
-        };
-        Some(pointer)
+        if vp_ver < 2 {
+            bail!(
+                "Wayland compositor exposes zwlr_virtual_pointer_manager_v1 v{vp_ver}, but v2 (create_virtual_pointer_with_output) is required"
+            );
+        }
+        let first_output = state
+            .outputs
+            .first()
+            .context("Wayland compositor did not advertise any wl_output")?;
+        let pointer = mgr.create_virtual_pointer_with_output(
+            Some(&seat),
+            Some(&first_output.output),
+            &qh,
+            (),
+        );
+        state.bound_output_global = Some(first_output.global_name);
+        (Some(mgr), Some(pointer))
     } else {
-        None
+        (None, None)
     };
     #[cfg(not(feature = "control"))]
     let _ = include_control;
 
     let (dc_mgr, dc_dev) = if let Some(ext_mgr) = state.ext_dc_mgr.take() {
         let dev = ext_mgr.get_data_device(&seat, &qh, ());
-        (
-            Some(DataControlManager::Ext(ext_mgr)),
-            Some(DataControlDevice::Ext(dev)),
-        )
-    } else if let Some(wlr_mgr) = state.wlr_dc_mgr.take() {
-        let dev = wlr_mgr.get_data_device(&seat, &qh, ());
-        (
-            Some(DataControlManager::Wlr(wlr_mgr)),
-            Some(DataControlDevice::Wlr(dev)),
-        )
+        (Some(ext_mgr), Some(dev))
     } else {
         tracing::warn!(
-            "Wayland compositor does not advertise ext-data-control-v1 or zwlr_data_control_manager_v1; clipboard operations will fail while keyboard/pointer remain active"
+            "Wayland compositor does not advertise ext-data-control-v1; clipboard operations will fail while keyboard/pointer remain active"
         );
         (None, None)
     };
@@ -1078,7 +1001,11 @@ fn init_wlr_objects(include_control: bool) -> Result<WlrObjects> {
         conn,
         event_queue,
         state,
+        #[cfg(feature = "control")]
+        seat,
         vk,
+        #[cfg(feature = "control")]
+        vp_mgr,
         #[cfg(feature = "control")]
         vp,
         dc_mgr,
@@ -1097,15 +1024,20 @@ fn flush_ignore_wouldblock(conn: &Connection) -> Result<()> {
 async fn run_wlr_loop(
     objs: WlrObjects,
     mut cmd_rx: mpsc::UnboundedReceiver<WlrCommand>,
+    #[cfg(feature = "control")] cmd_tx: mpsc::UnboundedSender<WlrCommand>,
     alive: Arc<AtomicBool>,
 ) -> Result<()> {
     let WlrObjects {
         conn,
         mut event_queue,
         mut state,
+        #[cfg(feature = "control")]
+        seat,
         vk,
         #[cfg(feature = "control")]
-        vp,
+        vp_mgr,
+        #[cfg(feature = "control")]
+        mut vp,
         dc_mgr,
         dc_dev,
     } = objs;
@@ -1164,6 +1096,25 @@ async fn run_wlr_loop(
                     #[cfg(feature = "control")]
                     WlrCommand::PointerMotionAbsolute { point, reply } => {
                         let res = (|| -> Result<()> {
+                            if state.bound_output_global.is_none() {
+                                let mgr = vp_mgr
+                                    .as_ref()
+                                    .context("virtual pointer manager not initialized")?;
+                                let fallback = state
+                                    .outputs
+                                    .first()
+                                    .context("no active wl_output available for virtual pointer")?;
+                                if let Some(old) = vp.take() {
+                                    old.destroy();
+                                }
+                                vp = Some(mgr.create_virtual_pointer_with_output(
+                                    Some(&seat),
+                                    Some(&fallback.output),
+                                    &qh,
+                                    (),
+                                ));
+                                state.bound_output_global = Some(fallback.global_name);
+                            }
                             let pointer = vp.as_ref().context("virtual pointer not initialized")?;
                             let (x, y) = normalized_to_wlr_extent(point, WLR_POINTER_EXTENT)?;
                             pointer.motion_absolute(
@@ -1236,7 +1187,7 @@ async fn run_wlr_loop(
                         };
                         let rx_fd: OwnedFd = rx.into();
                         let tx_fd: OwnedFd = tx.into();
-                        cur.offer.receive(&mime, tx_fd);
+                        cur.offer.receive(mime.clone(), tx_fd.as_fd());
                         // Drop write end immediately on our side so peer owns the only writer.
                         let flush_res = flush_ignore_wouldblock(&conn);
                         if let Err(err) = flush_res {
@@ -1255,16 +1206,9 @@ async fn run_wlr_loop(
                             let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
                             continue;
                         };
-                        let src = match mgr {
-                            DataControlManager::Ext(m) => {
-                                DataControlSource::Ext(m.create_data_source(&qh, ()))
-                            }
-                            DataControlManager::Wlr(m) => {
-                                DataControlSource::Wlr(m.create_data_source(&qh, ()))
-                            }
-                        };
+                        let src = mgr.create_data_source(&qh, ());
                         for &mime in ADVERTISED_TEXT_MIMES {
-                            src.offer(mime);
+                            src.offer(mime.to_string());
                         }
                         state.owned_text = Some(text);
                         dev.set_selection(Some(&src));
@@ -1290,10 +1234,34 @@ async fn run_wlr_loop(
                     #[cfg(feature = "control")]
                     WlrCommand::AcquireSnapshotReceiver { reply } => {
                         let sc_slot = Arc::clone(&screencast);
+                        let tx_clone = cmd_tx.clone();
                         tokio::spawn(async move {
-                            let res = acquire_screencast_receiver(&sc_slot).await;
+                            let res = acquire_screencast_receiver(&sc_slot, &tx_clone).await;
                             let _ = reply.send(res);
                         });
+                    }
+                    #[cfg(feature = "control")]
+                    WlrCommand::BindPointerOutput { stream_info } => {
+                        let metas: Vec<WlrOutputMeta> =
+                            state.outputs.iter().map(|o| o.meta.clone()).collect();
+                        if let Some(idx) = select_wlr_output(&metas, &stream_info) {
+                            let target = &state.outputs[idx];
+                            if state.bound_output_global != Some(target.global_name)
+                                && let Some(ref mgr) = vp_mgr
+                            {
+                                if let Some(old) = vp.take() {
+                                    old.destroy();
+                                }
+                                vp = Some(mgr.create_virtual_pointer_with_output(
+                                    Some(&seat),
+                                    Some(&target.output),
+                                    &qh,
+                                    (),
+                                ));
+                                state.bound_output_global = Some(target.global_name);
+                                let _ = flush_ignore_wouldblock(&conn);
+                            }
+                        }
                     }
                     #[cfg(feature = "control")]
                     WlrCommand::InvalidateScreenCast { failed_receiver } => {
@@ -1362,6 +1330,7 @@ struct WlrScreenCastState {
     conn: zbus::Connection,
     session_path: OwnedObjectPath,
     pw_receiver: Arc<PipeWireSnapshotReceiver>,
+    stream_info: PortalStreamInfo,
 }
 
 #[cfg(feature = "control")]
@@ -1383,6 +1352,7 @@ fn take_matching_entry<T, R>(
 #[cfg(feature = "control")]
 async fn acquire_screencast_receiver(
     slot: &tokio::sync::Mutex<Option<WlrScreenCastState>>,
+    cmd_tx: &mpsc::UnboundedSender<WlrCommand>,
 ) -> Result<Arc<PipeWireSnapshotReceiver>> {
     let mut guard = slot.lock().await;
     if let Some(ref sc) = *guard {
@@ -1390,6 +1360,9 @@ async fn acquire_screencast_receiver(
     }
     let sc = connect_wlr_screencast().await?;
     let rx = Arc::clone(&sc.pw_receiver);
+    let _ = cmd_tx.send(WlrCommand::BindPointerOutput {
+        stream_info: sc.stream_info.clone(),
+    });
     *guard = Some(sc);
     Ok(rx)
 }
@@ -1466,7 +1439,7 @@ async fn try_connect_wlr_screencast(saved_token: Option<&str>) -> Result<WlrScre
     let session_path = OwnedObjectPath::try_from(session_handle_str)
         .context("invalid ScreenCast session_handle object path")?;
 
-    let init_res: Result<PipeWireSnapshotReceiver> = async {
+    let init_res: Result<(PipeWireSnapshotReceiver, PortalStreamInfo)> = async {
         let select_token = next_portal_token("wlr_sc_sel");
         let mut select_opts: HashMap<&str, Value<'_>> = HashMap::new();
         select_opts.insert("handle_token", Value::from(select_token.as_str()));
@@ -1526,15 +1499,17 @@ async fn try_connect_wlr_screencast(saved_token: Option<&str>) -> Result<WlrScre
         .context("timed out calling ScreenCast.OpenPipeWireRemote")?
         .context("ScreenCast.OpenPipeWireRemote failed")?;
         let pw_fd: OwnedFd = zfd.into();
-        PipeWireSnapshotReceiver::start(pw_fd, info.node_id)
+        let pw_receiver = PipeWireSnapshotReceiver::start(pw_fd, info.node_id)?;
+        Ok((pw_receiver, info))
     }
     .await;
 
     match init_res {
-        Ok(pw_receiver) => Ok(WlrScreenCastState {
+        Ok((pw_receiver, stream_info)) => Ok(WlrScreenCastState {
             conn,
             session_path,
             pw_receiver: Arc::new(pw_receiver),
+            stream_info,
         }),
         Err(err) => {
             close_portal_session(&conn, &session_path).await;
@@ -1562,6 +1537,8 @@ impl WaylandWlrSession {
     fn connect_with_mode(include_control: bool) -> Result<Self> {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        #[cfg(feature = "control")]
+        let cmd_tx_worker = cmd_tx.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_worker = Arc::clone(&alive);
 
@@ -1593,7 +1570,13 @@ impl WaylandWlrSession {
                 };
 
                 let _ = ready_tx.send(Ok(()));
-                if let Err(err) = rt.block_on(run_wlr_loop(objs, cmd_rx, Arc::clone(&alive_worker))) {
+                if let Err(err) = rt.block_on(run_wlr_loop(
+                    objs,
+                    cmd_rx,
+                    #[cfg(feature = "control")]
+                    cmd_tx_worker,
+                    Arc::clone(&alive_worker),
+                )) {
                     tracing::warn!(error = %err, "Wayland wlroots event loop terminated with error");
                 }
                 alive_worker.store(false, Ordering::Release);
@@ -2057,6 +2040,82 @@ mod tests {
         assert!(keymap.contains("modifier_map Control { <LCTL> };"));
         assert!(keymap.contains("modifier_map Mod1    { <LALT> };"));
         assert!(keymap.contains("modifier_map Mod4    { <LWIN> };"));
+    }
+
+    #[cfg(feature = "control")]
+    #[test]
+    fn select_wlr_output_priority_and_fallbacks() {
+        let outputs = vec![
+            WlrOutputMeta {
+                name: Some("DP-1".to_string()),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            WlrOutputMeta {
+                name: Some("DP-2".to_string()),
+                x: 1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            WlrOutputMeta {
+                name: Some("HDMI-A-1".to_string()),
+                x: 0,
+                y: 1080,
+                width: 2560,
+                height: 1440,
+            },
+        ];
+
+        // 1. Exact mapping_id match wins even with identical resolutions
+        let by_mid = PortalStreamInfo {
+            node_id: 1,
+            logical_size: Some((1920, 1080)),
+            position: Some((0, 0)),
+            mapping_id: Some("DP-2".to_string()),
+        };
+        assert_eq!(select_wlr_output(&outputs, &by_mid), Some(1));
+
+        // 2. Exact (position, logical_size) match when mapping_id is absent
+        let by_pos_size = PortalStreamInfo {
+            node_id: 2,
+            logical_size: Some((1920, 1080)),
+            position: Some((1920, 0)),
+            mapping_id: None,
+        };
+        assert_eq!(select_wlr_output(&outputs, &by_pos_size), Some(1));
+
+        // 3. Position-only match when logical_size does not match
+        let by_pos = PortalStreamInfo {
+            node_id: 3,
+            logical_size: Some((1280, 720)),
+            position: Some((1920, 0)),
+            mapping_id: None,
+        };
+        assert_eq!(select_wlr_output(&outputs, &by_pos), Some(1));
+
+        // 4. Size-only match when position is absent
+        let by_size = PortalStreamInfo {
+            node_id: 4,
+            logical_size: Some((2560, 1440)),
+            position: None,
+            mapping_id: None,
+        };
+        assert_eq!(select_wlr_output(&outputs, &by_size), Some(2));
+
+        // 5. Fallback to index 0 when nothing matches
+        let fallback = PortalStreamInfo {
+            node_id: 5,
+            logical_size: Some((800, 600)),
+            position: Some((9999, 9999)),
+            mapping_id: Some("UNKNOWN".to_string()),
+        };
+        assert_eq!(select_wlr_output(&outputs, &fallback), Some(0));
+
+        // 6. Empty outputs slice -> None
+        assert_eq!(select_wlr_output(&[], &fallback), None);
     }
 
     #[cfg(feature = "control")]

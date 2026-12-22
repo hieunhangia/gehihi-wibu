@@ -1532,7 +1532,6 @@ fn select_backend_for_env(include_control: bool) -> WaylandBackendKind {
                 has_virtual_keyboard = support.has_virtual_keyboard,
                 has_virtual_pointer = support.has_virtual_pointer,
                 has_ext_data_control = support.has_ext_data_control,
-                has_wlr_data_control = support.has_wlr_data_control,
                 desktop_env = ?support.desktop_env,
                 "Selected Wayland input/control backend"
             );
