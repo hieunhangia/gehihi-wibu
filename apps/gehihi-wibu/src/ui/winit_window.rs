@@ -28,25 +28,7 @@ pub fn parse_hide_from_capture_with<F>(lookup: F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    let Some(raw) = lookup(HIDE_FROM_CAPTURE_ENV) else {
-        return false;
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => true,
-        "false" | "0" | "no" | "off" => false,
-        _ => {
-            tracing::warn!(
-                env = HIDE_FROM_CAPTURE_ENV,
-                value = trimmed,
-                "Unrecognized boolean value for GEHIHI_HIDE_FROM_CAPTURE; defaulting to false"
-            );
-            false
-        }
-    }
+    crate::config::parse_bool_env_or_default(HIDE_FROM_CAPTURE_ENV, false, lookup)
 }
 
 pub fn hide_from_capture_from_env() -> bool {

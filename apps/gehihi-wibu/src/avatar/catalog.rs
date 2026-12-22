@@ -34,9 +34,8 @@ impl Default for AvatarConfig {
 }
 
 impl AvatarConfig {
-    /// Load avatar configuration from `.env` (if present) and process environment variables.
+    /// Load avatar configuration from process environment variables.
     pub fn from_env() -> Self {
-        dotenvy::dotenv().ok();
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
@@ -73,16 +72,6 @@ pub enum AvatarSourceKind {
     Vrm,
     PmxDir,
     PmxZip,
-}
-
-impl AvatarSourceKind {
-    pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Vrm => "VRM",
-            Self::PmxDir => "PMX",
-            Self::PmxZip => "PMX (ZIP)",
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,7 +211,7 @@ impl AvatarEntry {
 
     /// Compares two entries by source identity, canonicalizing paths when possible and
     /// preserving distinct `.pmx` variants inside the same `.zip` archive.
-    pub fn is_same_source(&self, other: &Self) -> bool {
+    fn is_same_source(&self, other: &Self) -> bool {
         paths_match(&self.path, &other.path) && self.inner_path == other.inner_path
     }
 }
@@ -268,94 +257,6 @@ fn scan_immediate_pmx_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(pmx_files.into_iter().map(|(_, path)| path).collect())
 }
 
-/// Classifies a filesystem path into a supported 3D avatar catalog entry (`.vrm`, a `.zip`
-/// containing a single PMX model, or a model directory containing a single `.pmx` file).
-pub fn classify_avatar_path(path: &Path) -> Result<AvatarEntry> {
-    if !path.exists() {
-        bail!("Không tìm thấy tệp avatar: {}", path.display());
-    }
-
-    if path.is_file() {
-        if has_ascii_extension(path, "vrm") {
-            let label = path_stem_or_fallback(path, "Avatar 3D");
-            return Ok(AvatarEntry {
-                label,
-                path: path.to_path_buf(),
-                kind: AvatarSourceKind::Vrm,
-                inner_path: None,
-            });
-        }
-
-        if has_ascii_extension(path, "zip") {
-            let pmx_entries = avatar_core::inspect_pmx_zip_entries(path)?;
-            return match pmx_entries.len() {
-                0 => bail!("Gói ZIP không chứa tệp .pmx hợp lệ: {}", path.display()),
-                1 => {
-                    let entry = pmx_entries.into_iter().next().unwrap();
-                    let label = path_stem_or_fallback(path, "Avatar 3D");
-                    Ok(AvatarEntry {
-                        label,
-                        path: path.to_path_buf(),
-                        kind: AvatarSourceKind::PmxZip,
-                        inner_path: Some(entry.inner_path),
-                    })
-                }
-                _ => bail!(
-                    "Gói ZIP chứa nhiều tệp .pmx, vui lòng chỉ định rõ một biến thể qua GEHIHI_AVATAR_MODEL trong thư mục avatars: {}",
-                    path.display()
-                ),
-            };
-        }
-
-        if has_ascii_extension(path, "pmx") {
-            bail!(
-                "Không hỗ trợ tệp .pmx rời (không đi kèm texture). Hãy đặt tệp .pmx cùng thư mục texture vào một thư mục con hoặc đóng gói thành tệp .zip: {}",
-                path.display()
-            );
-        }
-
-        bail!(
-            "Định dạng tệp chưa được hỗ trợ (chỉ hỗ trợ tệp .vrm, tệp .zip chứa PMX hoặc thư mục model PMX): {}",
-            path.display()
-        );
-    }
-
-    if path.is_dir() {
-        let pmx_files = scan_immediate_pmx_files(path)?;
-        return match pmx_files.len() {
-            0 => bail!(
-                "Thư mục avatar không chứa tệp .pmx hợp lệ: {}",
-                path.display()
-            ),
-            1 => {
-                let pmx_path = pmx_files.into_iter().next().unwrap();
-                let dir_name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .unwrap_or_else(|| path_stem_or_fallback(&pmx_path, "Avatar 3D"));
-                Ok(AvatarEntry {
-                    label: dir_name,
-                    path: pmx_path,
-                    kind: AvatarSourceKind::PmxDir,
-                    inner_path: None,
-                })
-            }
-            _ => bail!(
-                "Thư mục chứa nhiều tệp .pmx, vui lòng chỉ định rõ một biến thể qua GEHIHI_AVATAR_MODEL trong thư mục avatars: {}",
-                path.display()
-            ),
-        };
-    }
-
-    bail!(
-        "Định dạng tệp chưa được hỗ trợ (chỉ hỗ trợ tệp .vrm, tệp .zip chứa PMX hoặc thư mục model PMX): {}",
-        path.display()
-    );
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct AvatarCatalog {
     entries: Vec<AvatarEntry>,
@@ -380,9 +281,12 @@ impl AvatarCatalog {
             let path = item.path();
             if path.is_file() {
                 if has_ascii_extension(&path, "vrm") {
-                    if let Ok(entry) = classify_avatar_path(&path) {
-                        discovered.push(entry);
-                    }
+                    discovered.push(AvatarEntry {
+                        label: path_stem_or_fallback(&path, "Avatar 3D"),
+                        path,
+                        kind: AvatarSourceKind::Vrm,
+                        inner_path: None,
+                    });
                 } else if has_ascii_extension(&path, "zip") {
                     match avatar_core::inspect_pmx_zip_entries(&path) {
                         Err(err) => {
@@ -541,27 +445,26 @@ impl AvatarCatalog {
         }
     }
 
-    pub fn entries(&self) -> &[AvatarEntry] {
+    #[cfg(test)]
+    fn entries(&self) -> &[AvatarEntry] {
         &self.entries
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.entries.len()
     }
 
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    pub fn get(&self, idx: usize) -> Option<&AvatarEntry> {
-        self.entries.get(idx)
-    }
-
-    pub fn find_index(&self, target: &AvatarEntry) -> Option<usize> {
+    fn find_index(&self, target: &AvatarEntry) -> Option<usize> {
         self.entries.iter().position(|e| e.is_same_source(target))
     }
 
-    pub fn upsert(&mut self, entry: AvatarEntry) -> usize {
+    fn upsert(&mut self, entry: AvatarEntry) -> usize {
         if let Some(idx) = self.find_index(&entry) {
             return idx;
         }
@@ -605,7 +508,6 @@ pub fn format_avatar_load_error_vietnamese(label: &str, err: &anyhow::Error) -> 
     if lower.contains("chưa được hỗ trợ")
         || lower.contains(".pmx rời")
         || lower.contains("không hỗ trợ tệp .pmx")
-        || lower.contains("phải là tệp .vrm")
     {
         return format!(
             "Định dạng \"{label}\" chưa hỗ trợ. Hệ thống chỉ hỗ trợ tệp .vrm, thư mục model PMX hoặc gói .zip chứa PMX (không hỗ trợ tệp .pmx rời)."
@@ -874,100 +776,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_avatar_path_handles_vrm_pmx_folders_zips_and_rejects_loose_pmx_and_invalid() {
-        let tmp = TempDirGuard::new("classify");
-
-        // Mixed-case .VRM file
-        let vrm_path = tmp.path.join("MikaChan.VRM");
-        fs::write(&vrm_path, build_minimal_vrm_bytes()).unwrap();
-        let vrm_entry = classify_avatar_path(&vrm_path).unwrap();
-        assert_eq!(vrm_entry.label, "MikaChan");
-        assert_eq!(vrm_entry.path, vrm_path);
-        assert_eq!(vrm_entry.kind, AvatarSourceKind::Vrm);
-        assert_eq!(vrm_entry.inner_path, None);
-
-        // Mixed-case loose .PMX file MUST BE REJECTED
-        let pmx_path = tmp.path.join("Kaito.PMX");
-        fs::write(&pmx_path, b"PMX ").unwrap();
-        let pmx_err = classify_avatar_path(&pmx_path).unwrap_err();
-        assert!(
-            pmx_err.to_string().contains(".pmx rời"),
-            "unexpected loose pmx error: {pmx_err}"
-        );
-
-        // Single-PMX .ZIP archive (mixed-case .ZIP + wrapped folder + __MACOSX junk)
-        let single_zip_path = tmp.path.join("WrappedMiku.ZIP");
-        fs::write(
-            &single_zip_path,
-            write_zip_bytes(&[
-                ("Tda Miku/miku.pmx", b"PMX "),
-                ("__MACOSX/Tda Miku/._miku.pmx", b"junk"),
-            ]),
-        )
-        .unwrap();
-        let zip_entry = classify_avatar_path(&single_zip_path).unwrap();
-        assert_eq!(zip_entry.label, "WrappedMiku");
-        assert_eq!(zip_entry.path, single_zip_path);
-        assert_eq!(zip_entry.kind, AvatarSourceKind::PmxZip);
-        assert_eq!(zip_entry.inner_path.as_deref(), Some("Tda Miku/miku.pmx"));
-
-        // Multi-PMX .ZIP archive -> Err
-        let multi_zip_path = tmp.path.join("MultiPack.zip");
-        fs::write(
-            &multi_zip_path,
-            write_zip_bytes(&[("normal.pmx", b"PMX "), ("winter.pmx", b"PMX ")]),
-        )
-        .unwrap();
-        let multi_zip_err = classify_avatar_path(&multi_zip_path).unwrap_err();
-        assert!(multi_zip_err.to_string().contains("nhiều tệp .pmx"));
-
-        // Empty .ZIP (0 .pmx entries) -> Err
-        let empty_zip_path = tmp.path.join("Empty.zip");
-        fs::write(&empty_zip_path, write_zip_bytes(&[("readme.txt", b"hi")])).unwrap();
-        let empty_zip_err = classify_avatar_path(&empty_zip_path).unwrap_err();
-        assert!(empty_zip_err.to_string().contains("không chứa tệp .pmx"));
-
-        // Directory with 1 .pmx file -> label = dir name, kind = PmxDir
-        let single_pmx_dir = tmp.path.join("miku_folder");
-        fs::create_dir_all(&single_pmx_dir).unwrap();
-        let single_pmx_file = single_pmx_dir.join("model.pmx");
-        fs::write(&single_pmx_file, b"PMX ").unwrap();
-        let dir_entry = classify_avatar_path(&single_pmx_dir).unwrap();
-        assert_eq!(dir_entry.label, "miku_folder");
-        assert_eq!(dir_entry.path, single_pmx_file);
-        assert_eq!(dir_entry.kind, AvatarSourceKind::PmxDir);
-        assert_eq!(dir_entry.inner_path, None);
-
-        // Directory with >1 .pmx files -> Err
-        let multi_pmx_dir = tmp.path.join("multi_pmx");
-        fs::create_dir_all(&multi_pmx_dir).unwrap();
-        fs::write(multi_pmx_dir.join("normal.pmx"), b"PMX ").unwrap();
-        fs::write(multi_pmx_dir.join("winter.pmx"), b"PMX ").unwrap();
-        assert!(classify_avatar_path(&multi_pmx_dir).is_err());
-
-        // Reject missing path
-        let missing = tmp.path.join("does_not_exist.vrm");
-        assert!(classify_avatar_path(&missing).is_err());
-
-        // Reject unsupported file extensions (including legacy avatar.json)
-        let txt_path = tmp.path.join("notes.txt");
-        fs::write(&txt_path, "hello").unwrap();
-        assert!(classify_avatar_path(&txt_path).is_err());
-
-        let legacy_dir = tmp.path.join("legacy_folder");
-        fs::create_dir_all(&legacy_dir).unwrap();
-        let manifest_path = legacy_dir.join("avatar.json");
-        fs::write(&manifest_path, "{}").unwrap();
-        assert!(classify_avatar_path(&manifest_path).is_err());
-
-        // Reject empty or non-PMX directories
-        let empty_dir = tmp.path.join("empty_folder");
-        fs::create_dir_all(&empty_dir).unwrap();
-        assert!(classify_avatar_path(&empty_dir).is_err());
-        assert!(classify_avatar_path(&legacy_dir).is_err());
-    }
-
-    #[test]
     fn ensure_and_discover_discovers_vrm_pmx_dirs_and_zips_while_ignoring_loose_pmx_and_junk() {
         let tmp = TempDirGuard::new("discover");
 
@@ -1040,10 +848,10 @@ mod tests {
         )
         .unwrap();
 
-        // Legacy/empty directories are silently ignored
-        let legacy_subdir = models_dir.join("ignored_subdir");
-        fs::create_dir_all(&legacy_subdir).unwrap();
-        fs::write(legacy_subdir.join("avatar.json"), "{}").unwrap();
+        // Non-PMX / empty directories are silently ignored
+        let non_pmx_subdir = models_dir.join("ignored_subdir");
+        fs::create_dir_all(&non_pmx_subdir).unwrap();
+        fs::write(non_pmx_subdir.join("notes.txt"), "not a model").unwrap();
         fs::create_dir_all(models_dir.join("empty_subdir")).unwrap();
 
         let catalog = AvatarCatalog::ensure_and_discover(&models_dir).unwrap();
@@ -1236,17 +1044,16 @@ mod tests {
     #[test]
     fn load_avatar_entry_loads_vrm_pmx_dir_single_zip_and_multi_zip_variant() {
         let tmp = TempDirGuard::new("load");
+        let avatars_dir = tmp.path.join("avatars");
+        fs::create_dir_all(&avatars_dir).unwrap();
         let face_png = encode_png_rgba([200, 180, 170, 255]);
 
         // 1. VRM
-        let vrm_path = tmp.path.join("mini.vrm");
+        let vrm_path = avatars_dir.join("mini.vrm");
         fs::write(&vrm_path, build_minimal_vrm_bytes()).unwrap();
-        let vrm_entry = classify_avatar_path(&vrm_path).unwrap();
-        let vrm_model = load_avatar_entry(&vrm_entry).unwrap();
-        assert_eq!(vrm_model.name, "CatalogTestVrm");
 
         // 2. PMX folder with texture
-        let pmx_dir = tmp.path.join("avatars/miku_dir");
+        let pmx_dir = avatars_dir.join("miku_dir");
         fs::create_dir_all(pmx_dir.join("tex")).unwrap();
         fs::write(pmx_dir.join("tex/face.png"), &face_png).unwrap();
         fs::write(
@@ -1254,14 +1061,9 @@ mod tests {
             build_minimal_pmx_bytes("FolderMiku", &["tex/face.png"]),
         )
         .unwrap();
-        let dir_entry = classify_avatar_path(&pmx_dir).unwrap();
-        let dir_model = load_avatar_entry(&dir_entry).unwrap();
-        assert_eq!(dir_model.format, avatar_core::AvatarFormat::Pmx);
-        assert_eq!(dir_model.name, "FolderMiku");
-        assert_eq!(dir_model.textures.len(), 1);
 
         // 3. Single-PMX ZIP with texture
-        let single_zip = tmp.path.join("avatars/rin.zip");
+        let single_zip = avatars_dir.join("rin.zip");
         fs::write(
             &single_zip,
             write_zip_bytes(&[
@@ -1273,14 +1075,9 @@ mod tests {
             ]),
         )
         .unwrap();
-        let zip_entry = classify_avatar_path(&single_zip).unwrap();
-        let zip_model = load_avatar_entry(&zip_entry).unwrap();
-        assert_eq!(zip_model.format, avatar_core::AvatarFormat::Pmx);
-        assert_eq!(zip_model.name, "ZipRin");
-        assert_eq!(zip_model.textures.len(), 1);
 
         // 4. Multi-PMX ZIP explicit variant with texture
-        let multi_zip = tmp.path.join("avatars/pack.zip");
+        let multi_zip = avatars_dir.join("pack.zip");
         fs::write(
             &multi_zip,
             write_zip_bytes(&[
@@ -1296,9 +1093,33 @@ mod tests {
             ]),
         )
         .unwrap();
-        let catalog = AvatarCatalog::ensure_and_discover(&tmp.path.join("avatars")).unwrap();
+
+        let catalog = AvatarCatalog::ensure_and_discover(&avatars_dir).unwrap();
+
+        let vrm_entry = catalog
+            .resolve_selected_entry(Some("mini"), &avatars_dir)
+            .unwrap();
+        let vrm_model = load_avatar_entry(vrm_entry).unwrap();
+        assert_eq!(vrm_model.name, "CatalogTestVrm");
+
+        let dir_entry = catalog
+            .resolve_selected_entry(Some("miku_dir"), &avatars_dir)
+            .unwrap();
+        let dir_model = load_avatar_entry(dir_entry).unwrap();
+        assert_eq!(dir_model.format, avatar_core::AvatarFormat::Pmx);
+        assert_eq!(dir_model.name, "FolderMiku");
+        assert_eq!(dir_model.textures.len(), 1);
+
+        let zip_entry = catalog
+            .resolve_selected_entry(Some("rin"), &avatars_dir)
+            .unwrap();
+        let zip_model = load_avatar_entry(zip_entry).unwrap();
+        assert_eq!(zip_model.format, avatar_core::AvatarFormat::Pmx);
+        assert_eq!(zip_model.name, "ZipRin");
+        assert_eq!(zip_model.textures.len(), 1);
+
         let winter_entry = catalog
-            .resolve_selected_entry(Some("pack/winter/model"), &tmp.path.join("avatars"))
+            .resolve_selected_entry(Some("pack/winter/model"), &avatars_dir)
             .unwrap();
         let winter_model = load_avatar_entry(winter_entry).unwrap();
         assert_eq!(winter_model.format, avatar_core::AvatarFormat::Pmx);

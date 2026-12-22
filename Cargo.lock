@@ -4393,7 +4393,6 @@ dependencies = [
  "anyhow",
  "bytes",
  "cpal",
- "dotenvy",
  "ringbuf",
  "sonora",
  "tokio",

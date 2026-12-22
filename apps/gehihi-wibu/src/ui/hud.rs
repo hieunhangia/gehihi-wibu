@@ -19,25 +19,7 @@ pub fn parse_click_through_with<F>(lookup: F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    let Some(raw) = lookup(CLICK_THROUGH_ENV) else {
-        return true;
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => true,
-        "false" | "0" | "no" | "off" => false,
-        _ => {
-            tracing::warn!(
-                env = CLICK_THROUGH_ENV,
-                value = trimmed,
-                "Unrecognized boolean value for GEHIHI_CLICK_THROUGH; defaulting to true"
-            );
-            true
-        }
-    }
+    crate::config::parse_bool_env_or_default(CLICK_THROUGH_ENV, true, lookup)
 }
 
 pub fn click_through_from_env() -> bool {
@@ -416,7 +398,6 @@ fn pill_frame(pad_h: i8, pad_v: i8) -> Frame {
 
 fn pill_button(
     ui: &mut egui::Ui,
-    id_salt: &str,
     desired_size: Vec2,
     enabled: bool,
     draw_content: impl FnOnce(&egui::Painter, Rect, Color32),
@@ -452,7 +433,6 @@ fn pill_button(
     };
     draw_content(ui.painter(), rect, ink);
 
-    let _ = id_salt;
     enabled && resp.clicked()
 }
 
@@ -529,7 +509,6 @@ pub fn draw_hud(
                         if compact {
                             if pill_button(
                                 ui,
-                                "corner",
                                 Vec2::new(21.0, 17.0),
                                 true,
                                 |painter, rect, ink| {
@@ -547,7 +526,6 @@ pub fn draw_hud(
                             let total_w = 12.0 + 11.0 + 3.0 + text_w;
                             if pill_button(
                                 ui,
-                                "corner",
                                 Vec2::new(total_w, 21.0),
                                 true,
                                 |painter, rect, ink| {
@@ -581,7 +559,6 @@ pub fn draw_hud(
                     };
                     if pill_button(
                         ui,
-                        "scale",
                         scale_size,
                         true,
                         |painter, rect, ink| {
@@ -606,7 +583,6 @@ pub fn draw_hud(
                     };
                     if pill_button(
                         ui,
-                        "close",
                         close_btn_size,
                         true,
                         |painter, rect, ink| {
@@ -713,7 +689,6 @@ pub fn draw_hud(
                     if compact {
                         if pill_button(
                             ui,
-                            "primary",
                             Vec2::new(26.0, 22.0),
                             primary_enabled,
                             |painter, rect, ink| {
@@ -740,7 +715,6 @@ pub fn draw_hud(
                         let total_w = 20.0 + 13.0 + 5.0 + text_w;
                         if pill_button(
                             ui,
-                            "primary",
                             Vec2::new(total_w, 26.0),
                             primary_enabled,
                             |painter, rect, ink| {
@@ -777,7 +751,6 @@ pub fn draw_hud(
                     if compact {
                         if pill_button(
                             ui,
-                            "mic",
                             Vec2::new(26.0, 22.0),
                             mic_enabled,
                             |painter, rect, ink| {
@@ -795,7 +768,6 @@ pub fn draw_hud(
                         let total_w = 18.0 + 13.0 + 4.0 + text_w;
                         if pill_button(
                             ui,
-                            "mic",
                             Vec2::new(total_w, 26.0),
                             mic_enabled,
                             |painter, rect, ink| {
@@ -989,7 +961,6 @@ pub fn draw_hud(
                             };
                             if pill_button(
                                 ui,
-                                "send",
                                 send_size,
                                 can_send,
                                 |painter, rect, ink| {

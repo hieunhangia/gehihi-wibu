@@ -1,6 +1,6 @@
 use std::fmt;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use gemini_live::client::GeminiSessionConfig;
 use gemini_live::protocol::ThinkingLevel;
@@ -45,9 +45,8 @@ impl fmt::Debug for AppConfig {
 }
 
 impl AppConfig {
-    /// Load configuration from `.env` (if present) and process environment variables.
+    /// Load configuration from process environment variables.
     pub fn from_env() -> Result<Self> {
-        dotenvy::dotenv().ok();
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
@@ -122,11 +121,6 @@ impl AppConfig {
         })
     }
 
-    /// Return whether Tavily web search is configured.
-    pub fn web_search_available(&self) -> bool {
-        self.tavily_api_key.is_some()
-    }
-
     /// Build a `BuiltinToolsConfig` from this application configuration and discovered animation clips.
     pub fn to_builtin_tools_config(
         &self,
@@ -158,15 +152,46 @@ impl From<&AppConfig> for GeminiSessionConfig {
     }
 }
 
+/// Parse a case-insensitive boolean string (`true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off`).
+pub fn parse_bool_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse a boolean env var via `lookup`, logging a warning and returning `default` on invalid values.
+pub fn parse_bool_env_or_default<F>(name: &str, default: bool, lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = lookup(name) else {
+        return default;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default;
+    }
+    match parse_bool_str(trimmed) {
+        Some(val) => val,
+        None => {
+            tracing::warn!(
+                env = name,
+                value = trimmed,
+                default,
+                "Unrecognized boolean value for env var; using default"
+            );
+            default
+        }
+    }
+}
+
 fn parse_bool_var(name: &str, value: Option<String>, default: bool) -> Result<bool> {
     let Some(raw) = value else {
         return Ok(default);
     };
-    match raw.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" | "on" => Ok(true),
-        "false" | "0" | "no" | "off" => Ok(false),
-        _ => bail!("invalid boolean value '{raw}' for env var {name}"),
-    }
+    parse_bool_str(&raw).with_context(|| format!("invalid boolean value '{raw}' for env var {name}"))
 }
 
 #[cfg(test)]
@@ -237,7 +262,6 @@ mod tests {
         assert!(cfg.gemini_proactive_video);
         assert!(cfg.gemini_session_resumption);
         assert!(cfg.gemini_greet_on_connect);
-        assert!(!cfg.web_search_available());
     }
 
     #[test]
@@ -265,7 +289,6 @@ mod tests {
         assert!(!cfg.gemini_proactive_video);
         assert!(!cfg.gemini_session_resumption);
         assert!(!cfg.gemini_greet_on_connect);
-        assert!(cfg.web_search_available());
     }
 
     #[test]

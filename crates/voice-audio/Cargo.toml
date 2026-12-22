@@ -7,7 +7,6 @@ edition.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
 cpal.workspace = true
-dotenvy.workspace = true
 ringbuf.workspace = true
 sonora.workspace = true
 tokio = { workspace = true, features = ["sync"] }

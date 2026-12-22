@@ -17,11 +17,11 @@ const DEFAULT_LOG_FILTER: &str = "info,gehihi_wibu=debug,agent_tools=debug,avata
 const DEFAULT_LOG_FILTER: &str = "info";
 
 fn main() -> anyhow::Result<()> {
+    dotenvy::dotenv().ok();
+
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     tracing_subscriber::fmt().with_env_filter(filter).init();
-
-    dotenvy::dotenv().ok();
 
     let avatar_config = AvatarConfig::from_env();
     let (anim_dir, vrma_library) =

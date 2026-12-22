@@ -121,9 +121,8 @@ impl VoiceFxConfig {
         self
     }
 
-    /// Loads Voice FX configuration from `.env` and process environment variables.
+    /// Loads Voice FX configuration from process environment variables.
     pub fn from_env() -> Self {
-        dotenvy::dotenv().ok();
         Self::from_lookup(|k| std::env::var(k).ok())
     }
 
