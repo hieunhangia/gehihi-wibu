@@ -44,7 +44,7 @@ Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "
 
 ## Chính sách an toàn & lớp phủ không chiếm focus
 
-- **Chính sách tool (`DesktopToolPolicy`):** Áp dụng cơ chế **hard-deny blacklist** (chặn cứng lệnh nguy hiểm, ứng dụng quản trị bị cấm, từ khóa UI nhạy cảm và truy cập bí mật hệ thống) — không có bước hỏi duyệt tương tác trên HUD. Khi cấu hình `AGENT_FILE_ALLOWED_ROOTS`, `file_ops` bị giới hạn cả **đọc lẫn ghi** trong các thư mục cho phép.
+- **Chính sách tool (`DesktopToolPolicy`):** Áp dụng cơ chế **hard-deny blacklist** ở tầng hệ điều hành (chặn cứng lệnh shell nguy hiểm, ứng dụng quản trị bị cấm, phím tắt gây gián đoạn hệ thống, bảo vệ file bí mật/hệ thống và giới hạn `AGENT_FILE_ALLOWED_ROOTS`) — không có bước hỏi duyệt tương tác trên HUD. Khi cấu hình `AGENT_FILE_ALLOWED_ROOTS`, `file_ops` bị giới hạn cả **đọc lẫn ghi** trong các thư mục cho phép.
 - **Nút dừng khẩn (`CancelActiveTools`):** Khi tool đang chạy, HUD hiển thị nút dừng để hủy ngay các tác vụ tool đang hoạt động trong phiên hiện tại.
 - **Lớp phủ không chiếm focus (non-activating HUD):** Mặc định cửa sổ/layer-surface không giành focus khi bấm các nút HUD (Mic, `CancelActiveTools`, đổi tỷ lệ, đổi góc) — trên Windows dùng `WS_EX_NOACTIVATE` + `.with_active(false)`, trên Wayland dùng `KeyboardInteractivity::None`. Ứng dụng chỉ tạm bật focus bàn phím (`WS_EX_NOACTIVATE` tắt + `focus_window()` / `KeyboardInteractivity::OnDemand`) khi khung nhập văn bản đang mở.
 

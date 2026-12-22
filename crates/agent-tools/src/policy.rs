@@ -6,8 +6,7 @@ use serde_json::Value;
 use live_session::{PolicyDecision, PolicyDenial, ToolPolicy};
 
 use crate::{
-    CLICK_SCREEN_TOOL_NAME, DRAG_SCREEN_TOOL_NAME, FILE_OPS_TOOL_NAME, OPEN_TARGET_TOOL_NAME,
-    PRESS_HOTKEY_TOOL_NAME, RUN_SHELL_TOOL_NAME,
+    FILE_OPS_TOOL_NAME, OPEN_TARGET_TOOL_NAME, PRESS_HOTKEY_TOOL_NAME, RUN_SHELL_TOOL_NAME,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -33,22 +32,6 @@ const FORBIDDEN_ADMIN_APPS: &[&str] = &[
     "diskpart.exe",
     "sudo",
     "runas",
-];
-
-const FORBIDDEN_UI_KEYWORDS: &[&str] = &[
-    "factory reset",
-    "reset pc",
-    "format drive",
-    "format disk",
-    "delete account",
-    "xóa tài khoản",
-    "xoa tai khoan",
-    "pay now",
-    "confirm payment",
-    "thanh toán",
-    "thanh toan",
-    "chuyển khoản",
-    "chuyen khoan",
 ];
 
 const SECRET_SHELL_TOKENS: &[&str] = &[
@@ -404,11 +387,6 @@ fn evaluate_file_ops(args: &Value, allowed_roots: &[PathBuf]) -> PolicyDecision 
     PolicyDecision::Allow
 }
 
-fn contains_forbidden_ui_keyword(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    FORBIDDEN_UI_KEYWORDS.iter().any(|kw| lower.contains(kw))
-}
-
 impl ToolPolicy for DesktopToolPolicy {
     fn evaluate(&self, tool_name: &str, args: &Value) -> PolicyDecision {
         match tool_name {
@@ -459,28 +437,6 @@ impl ToolPolicy for DesktopToolPolicy {
                     PolicyDecision::Allow
                 }
             }
-            CLICK_SCREEN_TOOL_NAME | DRAG_SCREEN_TOOL_NAME => {
-                let combined = [
-                    "target",
-                    "context",
-                    "from_target",
-                    "to_target",
-                    "from_context",
-                    "to_context",
-                ]
-                .iter()
-                .filter_map(|k| args.get(*k).and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join(" | ");
-                if contains_forbidden_ui_keyword(&combined) {
-                    PolicyDecision::Deny(PolicyDenial::new(
-                        "dangerous_ui_action",
-                        format!("Blocked dangerous UI action matching '{combined}'."),
-                    ))
-                } else {
-                    PolicyDecision::Allow
-                }
-            }
             _ => PolicyDecision::Allow,
         }
     }
@@ -491,7 +447,10 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::{SYSTEM_CONTROL_TOOL_NAME, WINDOW_CONTROL_TOOL_NAME};
+    use crate::{
+        CLICK_SCREEN_TOOL_NAME, DRAG_SCREEN_TOOL_NAME, SYSTEM_CONTROL_TOOL_NAME,
+        WINDOW_CONTROL_TOOL_NAME,
+    };
 
     fn default_policy() -> DesktopToolPolicy {
         DesktopToolPolicy::new(DesktopPolicyConfig::default())
@@ -604,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn hotkey_admin_apps_ui_keywords_and_other_tools() {
+    fn hotkey_admin_apps_and_fallthrough_tools() {
         let p = default_policy();
 
         // Hotkeys
@@ -639,8 +598,8 @@ mod tests {
             PolicyDecision::Allow
         );
 
-        // UI click & drag keywords
-        for blocked_label in [
+        // UI click & drag fall through to Allow regardless of target/context text
+        for label in [
             "Factory Reset",
             "Reset PC",
             "Format Drive",
@@ -651,28 +610,19 @@ mod tests {
             "Thanh toán",
             "Chuyển khoản",
         ] {
-            let d = p.evaluate(CLICK_SCREEN_TOOL_NAME, &json!({ "target": blocked_label }));
-            assert!(
-                matches!(d, PolicyDecision::Deny(ref denial) if denial.code == "dangerous_ui_action"),
-                "expected dangerous_ui_action for {blocked_label}, got {d:?}"
-            );
-        }
-        let drag_d = p.evaluate(
-            DRAG_SCREEN_TOOL_NAME,
-            &json!({ "from_target": "item", "to_context": "Confirm Payment" }),
-        );
-        assert!(matches!(
-            drag_d,
-            PolicyDecision::Deny(ref denial) if denial.code == "dangerous_ui_action"
-        ));
-
-        for allowed_label in ["Xóa vĩnh viễn", "Empty Recycle Bin", "Đăng nhập"] {
             assert_eq!(
-                p.evaluate(CLICK_SCREEN_TOOL_NAME, &json!({ "target": allowed_label })),
+                p.evaluate(CLICK_SCREEN_TOOL_NAME, &json!({ "target": label })),
                 PolicyDecision::Allow,
-                "expected Allow for {allowed_label}"
+                "expected Allow for {label}"
             );
         }
+        assert_eq!(
+            p.evaluate(
+                DRAG_SCREEN_TOOL_NAME,
+                &json!({ "from_target": "item", "to_context": "Confirm Payment" })
+            ),
+            PolicyDecision::Allow
+        );
 
         // Other tools fall through to Allow
         assert_eq!(
