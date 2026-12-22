@@ -2,9 +2,11 @@ pub mod avatar_state;
 pub mod click_screen;
 pub mod clipboard;
 pub mod drag_screen;
+pub mod file_ops;
 pub mod grounding;
 pub mod open_target;
 pub mod press_hotkey;
+pub mod run_shell;
 pub mod scroll_screen;
 pub mod type_text;
 pub mod wait;
@@ -23,9 +25,11 @@ pub use avatar_state::{SET_AVATAR_STATE_TOOL_NAME, SetAvatarStateTool};
 pub use click_screen::{CLICK_SCREEN_TOOL_NAME, ClickScreenTool};
 pub use clipboard::{CLIPBOARD_TOOL_NAME, ClipboardTool};
 pub use drag_screen::{DRAG_SCREEN_TOOL_NAME, DragScreenTool};
+pub use file_ops::{FILE_OPS_TOOL_NAME, FileOpsTool};
 pub use grounding::{ScreenGrounder, VlmScreenGrounder};
 pub use open_target::{OPEN_TARGET_TOOL_NAME, OpenTargetTool};
 pub use press_hotkey::{PRESS_HOTKEY_TOOL_NAME, PressHotkeyTool};
+pub use run_shell::{RUN_SHELL_TOOL_NAME, RunShellTool};
 pub use scroll_screen::{SCROLL_SCREEN_TOOL_NAME, ScrollScreenTool};
 pub use type_text::{TYPE_TEXT_BUSY_STATUS_TEXT, TYPE_TEXT_TOOL_NAME, TypeTextTool};
 pub use wait::{WAIT_TOOL_NAME, WaitTool};
@@ -189,6 +193,12 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
     }
     if config.enabled_tools.window_control {
         registry.register(WindowControlTool::platform_default())?;
+    }
+    if config.enabled_tools.run_shell {
+        registry.register(RunShellTool::new())?;
+    }
+    if config.enabled_tools.file_ops {
+        registry.register(FileOpsTool::new())?;
     }
     if config.enabled_tools.wait {
         registry.register(WaitTool::new())?;
@@ -525,5 +535,24 @@ mod tests {
             ..Default::default()
         };
         assert!(build_builtin_tools(&cfg).is_err());
+    }
+
+    #[test]
+    fn build_builtin_tools_opt_in_shell_and_file_ops() {
+        let default_bundle = build_builtin_tools(&BuiltinToolsConfig::default()).unwrap();
+        assert!(!default_bundle.registry.contains(RUN_SHELL_TOOL_NAME));
+        assert!(!default_bundle.registry.contains(FILE_OPS_TOOL_NAME));
+
+        let enabled_bundle = build_builtin_tools(&BuiltinToolsConfig {
+            enabled_tools: ToolEnableConfig {
+                run_shell: true,
+                file_ops: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(enabled_bundle.registry.contains(RUN_SHELL_TOOL_NAME));
+        assert!(enabled_bundle.registry.contains(FILE_OPS_TOOL_NAME));
     }
 }

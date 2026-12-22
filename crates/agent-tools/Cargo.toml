@@ -11,7 +11,7 @@ gemini-live.workspace = true
 live-session.workspace = true
 serde_json.workspace = true
 tavily-client.workspace = true
-tokio = { workspace = true, features = ["rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "process", "rt", "sync", "time"] }
 tracing.workspace = true
 vlm-client.workspace = true
 
