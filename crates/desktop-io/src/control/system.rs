@@ -173,6 +173,27 @@ pub fn validate_wayland_window_id(backend: &str, id: &str) -> Result<String> {
             }
             Ok(id.to_string())
         }
+        "wlr" => {
+            let Some(digits) = id.strip_prefix("wlr-") else {
+                bail!("wlr window id must match 'wlr-<1..=20 ASCII digits>'");
+            };
+            if !(1..=20).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                bail!("wlr window id must match 'wlr-<1..=20 ASCII digits>'");
+            }
+            Ok(id.to_string())
+        }
+        "kwin" => {
+            if !(1..=64).contains(&id.len())
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'{' | b'}'))
+            {
+                bail!(
+                    "kwin window id must be 1..=64 chars containing only ASCII alphanumeric, '-', '_', '{{', '}}'"
+                );
+            }
+            Ok(id.to_string())
+        }
         other => bail!("Unsupported Wayland window backend '{other}'"),
     }
 }
@@ -374,46 +395,48 @@ mod linux_impl {
 
     use anyhow::{Context, Result, bail};
 
+    use super::super::wayland_window::{
+        GNOME_UNSUPPORTED_MSG, KWinWindowControl, LazyWlrForeignToplevel, LinuxWindowBackendKind,
+        probe_wlr_foreign_toplevel, select_linux_window_backend,
+    };
     use super::{
         REDACTED_CHILD_ENV_VARS, TargetOpenerPort, WindowControlPort, WindowInfo,
         is_safe_launcher_fallback_name, parse_hyprland_clients, parse_niri_windows,
         parse_sway_tree, validate_http_url, validate_launch_app, validate_wayland_window_id,
     };
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum WaylandCompositor {
-        Hyprland,
-        Sway,
-        Niri,
-    }
+    fn detect_window_backend() -> LinuxWindowBackendKind {
+        let has_non_empty = |key: &str| env::var(key).ok().is_some_and(|v| !v.trim().is_empty());
+        let has_hyprland = has_non_empty("HYPRLAND_INSTANCE_SIGNATURE");
+        let has_sway = has_non_empty("SWAYSOCK");
+        let has_niri = has_non_empty("NIRI_SOCKET");
+        let desktop_env = env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
 
-    impl WaylandCompositor {
-        fn detect() -> Result<Self> {
-            let has_non_empty = |key: &str| {
-                env::var(key)
-                    .ok()
-                    .is_some_and(|v| !v.trim().is_empty())
-            };
-            if has_non_empty("HYPRLAND_INSTANCE_SIGNATURE") {
-                Ok(Self::Hyprland)
-            } else if has_non_empty("SWAYSOCK") {
-                Ok(Self::Sway)
-            } else if has_non_empty("NIRI_SOCKET") {
-                Ok(Self::Niri)
+        let has_wlr_foreign_toplevel = if has_hyprland || has_sway || has_niri {
+            false
+        } else {
+            let is_kde = desktop_env.as_deref().is_some_and(|val| {
+                val.split(':').any(|tok| {
+                    let t = tok.trim().to_ascii_lowercase();
+                    t == "kde" || t.contains("plasma")
+                })
+            });
+            if is_kde {
+                false
             } else {
-                bail!(
-                    "No supported native Wayland compositor detected (supported: Hyprland, Sway, Niri)"
-                );
+                probe_wlr_foreign_toplevel()
             }
-        }
+        };
 
-        fn name(self) -> &'static str {
-            match self {
-                Self::Hyprland => "hyprland",
-                Self::Sway => "sway",
-                Self::Niri => "niri",
-            }
-        }
+        select_linux_window_backend(
+            has_hyprland,
+            has_sway,
+            has_niri,
+            desktop_env.as_deref(),
+            has_wlr_foreign_toplevel,
+        )
     }
 
     fn spawn_detached(program: &str, args: &[String]) -> std::io::Result<()> {
@@ -491,80 +514,124 @@ mod linux_impl {
         }
     }
 
-    pub struct LinuxWindowControl;
+    pub struct LinuxWindowControl {
+        wlr: LazyWlrForeignToplevel,
+        kwin: KWinWindowControl,
+    }
+
+    impl LinuxWindowControl {
+        pub fn new() -> Self {
+            Self {
+                wlr: LazyWlrForeignToplevel::new(),
+                kwin: KWinWindowControl,
+            }
+        }
+    }
 
     impl WindowControlPort for LinuxWindowControl {
         fn list_windows(&self) -> Result<Vec<WindowInfo>> {
-            match WaylandCompositor::detect()? {
-                WaylandCompositor::Hyprland => {
+            match detect_window_backend() {
+                LinuxWindowBackendKind::Hyprland => {
                     let json = run_command_stdout("hyprctl", &["clients", "-j"])?;
                     parse_hyprland_clients(&json)
                 }
-                WaylandCompositor::Sway => {
+                LinuxWindowBackendKind::Sway => {
                     let json = run_command_stdout("swaymsg", &["-t", "get_tree"])?;
                     parse_sway_tree(&json)
                 }
-                WaylandCompositor::Niri => {
+                LinuxWindowBackendKind::Niri => {
                     let json = run_command_stdout("niri", &["msg", "-j", "windows"])?;
                     parse_niri_windows(&json)
                 }
+                LinuxWindowBackendKind::KWin => self.kwin.list_windows(),
+                LinuxWindowBackendKind::WlrForeignToplevel => self.wlr.list_windows(),
+                LinuxWindowBackendKind::GnomeUnsupported => bail!("{GNOME_UNSUPPORTED_MSG}"),
+                LinuxWindowBackendKind::Unknown => bail!(
+                    "No supported native Wayland compositor detected (supported: Hyprland, Sway, Niri, KDE Plasma/KWin, or wlroots compositors with zwlr_foreign_toplevel_manager_v1)"
+                ),
             }
         }
 
         fn focus_window(&self, id: &str) -> Result<()> {
-            let comp = WaylandCompositor::detect()?;
-            let id = validate_wayland_window_id(comp.name(), id)?;
-            match comp {
-                WaylandCompositor::Hyprland => run_command_checked(
-                    "hyprctl",
-                    &[
-                        "dispatch".to_string(),
-                        "focuswindow".to_string(),
-                        format!("address:{id}"),
-                    ],
-                ),
-                WaylandCompositor::Sway => run_command_checked(
-                    "swaymsg",
-                    &[format!("[con_id={id}]"), "focus".to_string()],
-                ),
-                WaylandCompositor::Niri => run_command_checked(
-                    "niri",
-                    &[
-                        "msg".to_string(),
-                        "action".to_string(),
-                        "focus-window".to_string(),
-                        "--id".to_string(),
-                        id,
-                    ],
+            match detect_window_backend() {
+                LinuxWindowBackendKind::Hyprland => {
+                    let id = validate_wayland_window_id("hyprland", id)?;
+                    run_command_checked(
+                        "hyprctl",
+                        &[
+                            "dispatch".to_string(),
+                            "focuswindow".to_string(),
+                            format!("address:{id}"),
+                        ],
+                    )
+                }
+                LinuxWindowBackendKind::Sway => {
+                    let id = validate_wayland_window_id("sway", id)?;
+                    run_command_checked(
+                        "swaymsg",
+                        &[format!("[con_id={id}]"), "focus".to_string()],
+                    )
+                }
+                LinuxWindowBackendKind::Niri => {
+                    let id = validate_wayland_window_id("niri", id)?;
+                    run_command_checked(
+                        "niri",
+                        &[
+                            "msg".to_string(),
+                            "action".to_string(),
+                            "focus-window".to_string(),
+                            "--id".to_string(),
+                            id,
+                        ],
+                    )
+                }
+                LinuxWindowBackendKind::KWin => self.kwin.focus_window(id),
+                LinuxWindowBackendKind::WlrForeignToplevel => self.wlr.focus_window(id),
+                LinuxWindowBackendKind::GnomeUnsupported => bail!("{GNOME_UNSUPPORTED_MSG}"),
+                LinuxWindowBackendKind::Unknown => bail!(
+                    "No supported native Wayland compositor detected (supported: Hyprland, Sway, Niri, KDE Plasma/KWin, or wlroots compositors with zwlr_foreign_toplevel_manager_v1)"
                 ),
             }
         }
 
         fn close_window(&self, id: &str) -> Result<()> {
-            let comp = WaylandCompositor::detect()?;
-            let id = validate_wayland_window_id(comp.name(), id)?;
-            match comp {
-                WaylandCompositor::Hyprland => run_command_checked(
-                    "hyprctl",
-                    &[
-                        "dispatch".to_string(),
-                        "closewindow".to_string(),
-                        format!("address:{id}"),
-                    ],
-                ),
-                WaylandCompositor::Sway => run_command_checked(
-                    "swaymsg",
-                    &[format!("[con_id={id}]"), "kill".to_string()],
-                ),
-                WaylandCompositor::Niri => run_command_checked(
-                    "niri",
-                    &[
-                        "msg".to_string(),
-                        "action".to_string(),
-                        "close-window".to_string(),
-                        "--id".to_string(),
-                        id,
-                    ],
+            match detect_window_backend() {
+                LinuxWindowBackendKind::Hyprland => {
+                    let id = validate_wayland_window_id("hyprland", id)?;
+                    run_command_checked(
+                        "hyprctl",
+                        &[
+                            "dispatch".to_string(),
+                            "closewindow".to_string(),
+                            format!("address:{id}"),
+                        ],
+                    )
+                }
+                LinuxWindowBackendKind::Sway => {
+                    let id = validate_wayland_window_id("sway", id)?;
+                    run_command_checked(
+                        "swaymsg",
+                        &[format!("[con_id={id}]"), "kill".to_string()],
+                    )
+                }
+                LinuxWindowBackendKind::Niri => {
+                    let id = validate_wayland_window_id("niri", id)?;
+                    run_command_checked(
+                        "niri",
+                        &[
+                            "msg".to_string(),
+                            "action".to_string(),
+                            "close-window".to_string(),
+                            "--id".to_string(),
+                            id,
+                        ],
+                    )
+                }
+                LinuxWindowBackendKind::KWin => self.kwin.close_window(id),
+                LinuxWindowBackendKind::WlrForeignToplevel => self.wlr.close_window(id),
+                LinuxWindowBackendKind::GnomeUnsupported => bail!("{GNOME_UNSUPPORTED_MSG}"),
+                LinuxWindowBackendKind::Unknown => bail!(
+                    "No supported native Wayland compositor detected (supported: Hyprland, Sway, Niri, KDE Plasma/KWin, or wlroots compositors with zwlr_foreign_toplevel_manager_v1)"
                 ),
             }
         }
@@ -938,7 +1005,7 @@ pub fn create_platform_target_opener() -> Arc<dyn TargetOpenerPort> {
 pub fn create_platform_window_control() -> Arc<dyn WindowControlPort> {
     #[cfg(target_os = "linux")]
     {
-        Arc::new(linux_impl::LinuxWindowControl)
+        Arc::new(linux_impl::LinuxWindowControl::new())
     }
     #[cfg(target_os = "windows")]
     {
@@ -1091,6 +1158,33 @@ mod tests {
         assert!(validate_wayland_window_id("niri", "12] kill").is_err());
         assert!(validate_wayland_window_id("sway", "").is_err());
         assert!(validate_wayland_window_id("niri", &"1".repeat(21)).is_err());
+
+        assert_eq!(validate_wayland_window_id("wlr", "wlr-1").unwrap(), "wlr-1");
+        assert_eq!(
+            validate_wayland_window_id("wlr", " wlr-42 ").unwrap(),
+            "wlr-42"
+        );
+        assert!(validate_wayland_window_id("wlr", "wlr-").is_err());
+        assert!(validate_wayland_window_id("wlr", "42").is_err());
+        assert!(validate_wayland_window_id("wlr", "wlr-abc").is_err());
+        assert!(validate_wayland_window_id("wlr", "wlr-1;kill").is_err());
+        assert!(validate_wayland_window_id("wlr", &format!("wlr-{}", "1".repeat(21))).is_err());
+
+        assert_eq!(
+            validate_wayland_window_id("kwin", "{550e8400-e29b-41d4-a716-446655440000}").unwrap(),
+            "{550e8400-e29b-41d4-a716-446655440000}"
+        );
+        assert_eq!(
+            validate_wayland_window_id("kwin", "win_123").unwrap(),
+            "win_123"
+        );
+        assert!(validate_wayland_window_id("kwin", "").is_err());
+        assert!(validate_wayland_window_id("kwin", "win\"id").is_err());
+        assert!(validate_wayland_window_id("kwin", "win;id").is_err());
+        assert!(validate_wayland_window_id("kwin", "win\nid").is_err());
+        assert!(validate_wayland_window_id("kwin", "win id").is_err());
+        assert!(validate_wayland_window_id("kwin", &"a".repeat(65)).is_err());
+
         assert!(validate_wayland_window_id("unknown", "123").is_err());
     }
 

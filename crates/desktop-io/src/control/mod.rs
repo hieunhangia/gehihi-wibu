@@ -5,6 +5,8 @@ pub mod system;
 pub mod verify;
 #[cfg(target_os = "linux")]
 pub mod wayland_pw;
+#[cfg(target_os = "linux")]
+mod wayland_window;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
