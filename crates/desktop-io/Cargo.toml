@@ -62,6 +62,7 @@ windows-sys = { workspace = true, optional = true, features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 xcap = { workspace = true, optional = true }

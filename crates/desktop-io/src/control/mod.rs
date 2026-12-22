@@ -1,9 +1,16 @@
 //! OS-independent pointer control, on-demand screen snapshots, and unified desktop control ports.
 
+pub mod system;
 #[cfg(target_os = "linux")]
 pub mod wayland_pw;
 #[cfg(target_os = "windows")]
 pub mod windows;
+
+pub use system::{
+    MAX_APP_ARG_CHARS, MAX_APP_ARGS, MAX_APP_CHARS, MAX_URL_CHARS, TargetOpenerPort,
+    WindowControlPort, WindowInfo, create_platform_target_opener, create_platform_window_control,
+    validate_http_url, validate_launch_app,
+};
 
 use std::sync::Arc;
 use std::time::Duration;

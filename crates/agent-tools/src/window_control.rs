@@ -1,0 +1,505 @@
+use std::sync::Arc;
+
+use anyhow::bail;
+use serde_json::{Value, json};
+
+use desktop_io::control::{WindowControlPort, create_platform_window_control};
+use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use live_session::tool::{BoxFuture, Tool, ToolOutcome};
+
+pub const WINDOW_CONTROL_TOOL_NAME: &str = "window_control";
+pub const WINDOW_CONTROL_BUSY_STATUS_TEXT: &str = "Đang điều khiển cửa sổ...";
+pub const WINDOW_CONTROL_ERROR_NOTICE_TEXT: &str =
+    "Không thể điều khiển cửa sổ lúc này, trợ lý vẫn sẽ trả lời bạn.";
+pub const MAX_LIST_WINDOWS: usize = 50;
+const MAX_AMBIGUOUS_CANDIDATES: usize = 10;
+
+const WINDOW_CONTROL_SYSTEM_INSTRUCTION: &str = "\
+Dùng window_control để liệt kê, chuyển tiêu điểm (focus) hoặc đóng cửa sổ khi người dùng yêu cầu; không tự ý đóng cửa sổ đang chứa dữ liệu chưa lưu nếu người dùng chưa yêu cầu rõ. \
+Khi muốn focus/close theo tên ứng dụng, có thể truyền query hoặc gọi list trước để lấy đúng window_id.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowAction {
+    List,
+    Focus,
+    Close,
+}
+
+impl WindowAction {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "list" => Some(Self::List),
+            "focus" => Some(Self::Focus),
+            "close" => Some(Self::Close),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Focus => "focus",
+            Self::Close => "close",
+        }
+    }
+}
+
+pub struct WindowControlTool {
+    windows: Arc<dyn WindowControlPort>,
+}
+
+impl WindowControlTool {
+    pub fn new(windows: Arc<dyn WindowControlPort>) -> Self {
+        Self { windows }
+    }
+
+    pub fn platform_default() -> Self {
+        Self::new(create_platform_window_control())
+    }
+}
+
+fn optional_trimmed_string(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(format!("Invalid '{key}' argument: expected string.")),
+    }
+}
+
+impl Tool for WindowControlTool {
+    fn name(&self) -> &'static str {
+        WINDOW_CONTROL_TOOL_NAME
+    }
+
+    fn declaration(&self) -> FunctionDeclaration {
+        FunctionDeclaration {
+            name: WINDOW_CONTROL_TOOL_NAME.to_string(),
+            description: "List, focus, or close open desktop windows.".to_string(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "focus", "close"]
+                    },
+                    "window_id": {
+                        "type": "string",
+                        "description": "Exact window ID returned by action='list' (used for 'focus' or 'close')."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Case-insensitive substring matching window title or app_id (alternative to window_id for 'focus' or 'close')."
+                    }
+                },
+                "required": ["action"]
+            }),
+            behavior: Some(FunctionBehavior::Blocking),
+        }
+    }
+
+    fn system_instruction(&self) -> Option<&str> {
+        Some(WINDOW_CONTROL_SYSTEM_INSTRUCTION)
+    }
+
+    fn busy_status_text(&self) -> &str {
+        WINDOW_CONTROL_BUSY_STATUS_TEXT
+    }
+
+    fn error_notice_text(&self) -> &str {
+        WINDOW_CONTROL_ERROR_NOTICE_TEXT
+    }
+
+    fn execute<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+        Box::pin(async move {
+            let Some(action_raw) = args.get("action").and_then(Value::as_str) else {
+                return ToolOutcome::err(
+                    "Missing or invalid 'action' argument: expected 'list', 'focus', or 'close'.",
+                );
+            };
+            let Some(action) = WindowAction::parse(action_raw) else {
+                return ToolOutcome::err(format!(
+                    "Invalid 'action' argument '{action_raw}': expected 'list', 'focus', or 'close'."
+                ));
+            };
+
+            let window_id = match optional_trimmed_string(args, "window_id") {
+                Ok(v) => v,
+                Err(msg) => return ToolOutcome::err(msg),
+            };
+            let query = match optional_trimmed_string(args, "query") {
+                Ok(v) => v,
+                Err(msg) => return ToolOutcome::err(msg),
+            };
+
+            if matches!(action, WindowAction::Focus | WindowAction::Close)
+                && window_id.is_none()
+                && query.is_none()
+            {
+                return ToolOutcome::err(
+                    "Either 'window_id' or 'query' is required for 'focus' and 'close'.",
+                );
+            }
+
+            let windows_port = Arc::clone(&self.windows);
+            let join_res = tokio::task::spawn_blocking(move || match action {
+                WindowAction::List => {
+                    let list = windows_port.list_windows()?;
+                    let total = list.len();
+                    let truncated = total > MAX_LIST_WINDOWS;
+                    let windows: Vec<Value> = list
+                        .into_iter()
+                        .take(MAX_LIST_WINDOWS)
+                        .map(|w| {
+                            json!({
+                                "id": w.id,
+                                "title": w.title,
+                                "app_id": w.app_id,
+                                "is_focused": w.is_focused
+                            })
+                        })
+                        .collect();
+                    Ok(json!({
+                        "ok": true,
+                        "action": "list",
+                        "total": total,
+                        "truncated": truncated,
+                        "windows": windows
+                    }))
+                }
+                WindowAction::Focus | WindowAction::Close => {
+                    if let Some(id) = window_id {
+                        match action {
+                            WindowAction::Focus => windows_port.focus_window(&id)?,
+                            WindowAction::Close => windows_port.close_window(&id)?,
+                            WindowAction::List => unreachable!(),
+                        }
+                        return Ok(json!({
+                            "ok": true,
+                            "action": action.as_str(),
+                            "window_id": id
+                        }));
+                    }
+
+                    let q = query.expect("validated query");
+                    let needle = q.to_lowercase();
+                    let matches: Vec<_> = windows_port
+                        .list_windows()?
+                        .into_iter()
+                        .filter(|w| {
+                            w.title.to_lowercase().contains(&needle)
+                                || w.app_id.to_lowercase().contains(&needle)
+                        })
+                        .collect();
+
+                    match matches.len() {
+                        0 => bail!("No window matched query '{q}'"),
+                        1 => {
+                            let w = &matches[0];
+                            match action {
+                                WindowAction::Focus => windows_port.focus_window(&w.id)?,
+                                WindowAction::Close => windows_port.close_window(&w.id)?,
+                                WindowAction::List => unreachable!(),
+                            }
+                            Ok(json!({
+                                "ok": true,
+                                "action": action.as_str(),
+                                "window_id": w.id,
+                                "title": w.title,
+                                "app_id": w.app_id
+                            }))
+                        }
+                        count => {
+                            let candidates: Vec<String> = matches
+                                .iter()
+                                .take(MAX_AMBIGUOUS_CANDIDATES)
+                                .map(|w| {
+                                    format!(
+                                        "{} (title={:?}, app_id={:?})",
+                                        w.id, w.title, w.app_id
+                                    )
+                                })
+                                .collect();
+                            bail!(
+                                "Multiple windows ({count}) matched query '{q}'. Retry with exact window_id. Candidates: {}",
+                                candidates.join("; ")
+                            );
+                        }
+                    }
+                }
+            })
+            .await;
+
+            match join_res {
+                Ok(Ok(val)) => ToolOutcome::ok(val),
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "window_control tool failed");
+                    ToolOutcome::err(format!("Failed to control window: {err:#}"))
+                }
+                Err(join_err) => {
+                    tracing::error!(error = %join_err, "window_control blocking task failed");
+                    ToolOutcome::err("Internal error while executing window_control.")
+                }
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use anyhow::bail;
+    use desktop_io::control::WindowInfo;
+    use live_session::tool::ToolRegistry;
+
+    use super::*;
+
+    struct MockWindows {
+        list: Mutex<Vec<WindowInfo>>,
+        ops: Mutex<Vec<String>>,
+        fail_with: Option<String>,
+    }
+
+    impl MockWindows {
+        fn new(list: Vec<WindowInfo>) -> Self {
+            Self {
+                list: Mutex::new(list),
+                ops: Mutex::new(Vec::new()),
+                fail_with: None,
+            }
+        }
+
+        fn failing(msg: &str) -> Self {
+            Self {
+                list: Mutex::new(Vec::new()),
+                ops: Mutex::new(Vec::new()),
+                fail_with: Some(msg.to_string()),
+            }
+        }
+
+        fn ops(&self) -> Vec<String> {
+            self.ops.lock().unwrap().clone()
+        }
+    }
+
+    impl WindowControlPort for MockWindows {
+        fn list_windows(&self) -> anyhow::Result<Vec<WindowInfo>> {
+            self.ops.lock().unwrap().push("list".to_string());
+            if let Some(msg) = &self.fail_with {
+                bail!("{msg}");
+            }
+            Ok(self.list.lock().unwrap().clone())
+        }
+
+        fn focus_window(&self, id: &str) -> anyhow::Result<()> {
+            self.ops.lock().unwrap().push(format!("focus:{id}"));
+            if let Some(msg) = &self.fail_with {
+                bail!("{msg}");
+            }
+            Ok(())
+        }
+
+        fn close_window(&self, id: &str) -> anyhow::Result<()> {
+            self.ops.lock().unwrap().push(format!("close:{id}"));
+            if let Some(msg) = &self.fail_with {
+                bail!("{msg}");
+            }
+            Ok(())
+        }
+    }
+
+    fn sample_windows() -> Vec<WindowInfo> {
+        vec![
+            WindowInfo {
+                id: "0x1".to_string(),
+                title: "Visual Studio Code".to_string(),
+                app_id: "code".to_string(),
+                is_focused: true,
+            },
+            WindowInfo {
+                id: "0x2".to_string(),
+                title: "Firefox - Docs".to_string(),
+                app_id: "firefox".to_string(),
+                is_focused: false,
+            },
+            WindowInfo {
+                id: "0x3".to_string(),
+                title: "Firefox - Music".to_string(),
+                app_id: "firefox".to_string(),
+                is_focused: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn declaration_and_metadata_match_spec() {
+        let tool = WindowControlTool::new(Arc::new(MockWindows::new(Vec::new())));
+        assert_eq!(tool.name(), WINDOW_CONTROL_TOOL_NAME);
+
+        let decl = tool.declaration();
+        assert_eq!(decl.name, WINDOW_CONTROL_TOOL_NAME);
+        assert_eq!(decl.behavior, Some(FunctionBehavior::Blocking));
+        assert_eq!(decl.parameters["required"], json!(["action"]));
+        assert_eq!(
+            decl.parameters["properties"]["action"]["enum"],
+            json!(["list", "focus", "close"])
+        );
+        assert_eq!(tool.busy_status_text(), WINDOW_CONTROL_BUSY_STATUS_TEXT);
+        assert_eq!(tool.error_notice_text(), WINDOW_CONTROL_ERROR_NOTICE_TEXT);
+        assert!(tool.system_instruction().unwrap().contains("window_control"));
+
+        let mut reg = ToolRegistry::new();
+        reg.register(tool).unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_normal_and_truncated_over_50() {
+        let normal_port = Arc::new(MockWindows::new(sample_windows()));
+        let normal_tool =
+            WindowControlTool::new(Arc::clone(&normal_port) as Arc<dyn WindowControlPort>);
+        let res = normal_tool.execute(&json!({ "action": "list" })).await;
+        assert!(!res.failed);
+        assert_eq!(res.response["total"], 3);
+        assert_eq!(res.response["truncated"], false);
+        assert_eq!(res.response["windows"].as_array().unwrap().len(), 3);
+
+        let many: Vec<WindowInfo> = (0..(MAX_LIST_WINDOWS + 5))
+            .map(|i| WindowInfo {
+                id: format!("0x{i:x}"),
+                title: format!("Win {i}"),
+                app_id: "app".to_string(),
+                is_focused: i == 0,
+            })
+            .collect();
+        let big_port = Arc::new(MockWindows::new(many));
+        let big_tool = WindowControlTool::new(Arc::clone(&big_port) as Arc<dyn WindowControlPort>);
+        let big_res = big_tool.execute(&json!({ "action": "list" })).await;
+        assert!(!big_res.failed);
+        assert_eq!(big_res.response["total"], MAX_LIST_WINDOWS + 5);
+        assert_eq!(big_res.response["truncated"], true);
+        assert_eq!(
+            big_res.response["windows"].as_array().unwrap().len(),
+            MAX_LIST_WINDOWS
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_and_close_by_id_and_query() {
+        let port = Arc::new(MockWindows::new(sample_windows()));
+        let tool = WindowControlTool::new(Arc::clone(&port) as Arc<dyn WindowControlPort>);
+
+        let f_id = tool
+            .execute(&json!({ "action": "focus", "window_id": "0x2" }))
+            .await;
+        assert!(!f_id.failed);
+        assert_eq!(
+            f_id.response,
+            json!({ "ok": true, "action": "focus", "window_id": "0x2" })
+        );
+
+        let c_id = tool
+            .execute(&json!({ "action": "close", "window_id": "0x3" }))
+            .await;
+        assert!(!c_id.failed);
+        assert_eq!(
+            c_id.response,
+            json!({ "ok": true, "action": "close", "window_id": "0x3" })
+        );
+
+        let f_q = tool
+            .execute(&json!({ "action": "focus", "query": "studio code" }))
+            .await;
+        assert!(!f_q.failed);
+        assert_eq!(
+            f_q.response,
+            json!({
+                "ok": true,
+                "action": "focus",
+                "window_id": "0x1",
+                "title": "Visual Studio Code",
+                "app_id": "code"
+            })
+        );
+
+        let c_q = tool
+            .execute(&json!({ "action": "close", "query": "music" }))
+            .await;
+        assert!(!c_q.failed);
+        assert_eq!(c_q.response["window_id"], "0x3");
+
+        assert_eq!(
+            port.ops(),
+            vec![
+                "focus:0x2",
+                "close:0x3",
+                "list",
+                "focus:0x1",
+                "list",
+                "close:0x3"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn ambiguous_and_zero_match_queries_error_without_acting() {
+        let port = Arc::new(MockWindows::new(sample_windows()));
+        let tool = WindowControlTool::new(Arc::clone(&port) as Arc<dyn WindowControlPort>);
+
+        let amb = tool
+            .execute(&json!({ "action": "close", "query": "firefox" }))
+            .await;
+        assert!(amb.failed);
+        let err = amb.response["error"].as_str().unwrap();
+        assert!(err.contains("0x2") && err.contains("0x3"));
+
+        let none = tool
+            .execute(&json!({ "action": "focus", "query": "nonexistent" }))
+            .await;
+        assert!(none.failed);
+        assert!(
+            none.response["error"]
+                .as_str()
+                .unwrap()
+                .contains("nonexistent")
+        );
+
+        assert_eq!(port.ops(), vec!["list", "list"]);
+    }
+
+    #[tokio::test]
+    async fn missing_target_rejected_before_port_and_backend_error() {
+        let port = Arc::new(MockWindows::new(sample_windows()));
+        let tool = WindowControlTool::new(Arc::clone(&port) as Arc<dyn WindowControlPort>);
+
+        for bad in [
+            json!({}),
+            json!({ "action": "minimize" }),
+            json!({ "action": "focus" }),
+            json!({ "action": "close", "window_id": "  ", "query": "" }),
+            json!({ "action": "focus", "window_id": 123 }),
+            json!({ "action": "close", "query": true }),
+        ] {
+            assert!(tool.execute(&bad).await.failed, "expected error for {bad}");
+        }
+        assert!(port.ops().is_empty());
+
+        let failing = Arc::new(MockWindows::failing("compositor unavailable"));
+        let fail_tool =
+            WindowControlTool::new(Arc::clone(&failing) as Arc<dyn WindowControlPort>);
+        let res = fail_tool.execute(&json!({ "action": "list" })).await;
+        assert!(res.failed);
+        assert!(
+            res.response["error"]
+                .as_str()
+                .unwrap()
+                .contains("compositor unavailable")
+        );
+    }
+}
