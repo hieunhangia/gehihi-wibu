@@ -316,6 +316,14 @@ pub fn probe_wlr_layer_shell() -> bool {
     state.has_wlr_layer_shell
 }
 
+fn desired_keyboard_interactivity(text_input_open: bool) -> KeyboardInteractivity {
+    if text_input_open {
+        KeyboardInteractivity::OnDemand
+    } else {
+        KeyboardInteractivity::None
+    }
+}
+
 struct WaylandLayerRunner {
     // Drop renderer strictly before `layer_surface` and `conn`.
     renderer: Option<NativeRenderer>,
@@ -348,6 +356,7 @@ struct WaylandLayerRunner {
     started_at: Instant,
     pending_egui_events: Vec<egui::Event>,
     keyboard_focused: bool,
+    keyboard_interactivity: KeyboardInteractivity,
     modifiers: egui::Modifiers,
     last_input_serial: u32,
     ime: WaylandImeState,
@@ -366,6 +375,15 @@ impl WaylandLayerRunner {
     fn drain_runtime_events(&mut self) {
         for ev in self.bridge.drain_events() {
             self.state.handle_runtime_event(ev);
+        }
+    }
+
+    fn sync_keyboard_interactivity(&mut self) {
+        let desired = desired_keyboard_interactivity(self.state.is_text_input_open());
+        if desired != self.keyboard_interactivity {
+            self.layer_surface.set_keyboard_interactivity(desired);
+            self.layer_surface.commit();
+            self.keyboard_interactivity = desired;
         }
     }
 
@@ -670,6 +688,7 @@ impl WaylandLayerRunner {
                 }
             }
         }
+        self.sync_keyboard_interactivity();
 
         self.needs_redraw = false;
         self.sync_input_region(&hud_output.interactive_rects);
@@ -1395,7 +1414,7 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
     let (init_w, init_h) = theme::WindowScalePreset::OneX.window_size_px();
     layer_surface.set_anchor(corner.to_anchor());
     layer_surface.set_exclusive_zone(0);
-    layer_surface.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+    layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
     layer_surface.set_margin(LAYER_MARGIN, LAYER_MARGIN, LAYER_MARGIN, LAYER_MARGIN);
     layer_surface.set_size(init_w, init_h);
     layer_surface.commit();
@@ -1498,6 +1517,7 @@ pub fn run_wayland_layer_shell(runtime_cfg: RuntimeConfig) -> anyhow::Result<()>
         started_at: Instant::now(),
         pending_egui_events: Vec::new(),
         keyboard_focused: false,
+        keyboard_interactivity: KeyboardInteractivity::None,
         modifiers: egui::Modifiers::NONE,
         last_input_serial: 0,
         ime: WaylandImeState::default(),
@@ -1778,5 +1798,17 @@ mod tests {
         assert_eq!(map_keysym_to_egui_key(Keysym::V), Some(egui::Key::V));
         assert_eq!(map_keysym_to_egui_key(Keysym::XF86_Paste), Some(egui::Key::Paste));
         assert_eq!(map_keysym_to_egui_key(Keysym::_5), Some(egui::Key::Num5));
+    }
+
+    #[test]
+    fn desired_keyboard_interactivity_tracks_text_input_state() {
+        assert_eq!(
+            desired_keyboard_interactivity(false),
+            KeyboardInteractivity::None
+        );
+        assert_eq!(
+            desired_keyboard_interactivity(true),
+            KeyboardInteractivity::OnDemand
+        );
     }
 }

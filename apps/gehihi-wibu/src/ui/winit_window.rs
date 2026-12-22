@@ -73,6 +73,80 @@ fn apply_windows_capture_exclusion(window: &Window) {
 }
 
 #[cfg(target_os = "windows")]
+fn set_windows_no_activate(window: &Window, no_activate: bool) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GWL_EXSTYLE, GetWindowLongPtrW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE,
+    };
+
+    let handle = match window.window_handle() {
+        Ok(handle) => handle,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Failed to retrieve Win32 window handle for WS_EX_NOACTIVATE"
+            );
+            return false;
+        }
+    };
+
+    let RawWindowHandle::Win32(win32_handle) = handle.as_raw() else {
+        tracing::warn!("Unexpected non-Win32 raw window handle; skipping WS_EX_NOACTIVATE");
+        return false;
+    };
+
+    let hwnd = win32_handle.hwnd.get() as HWND;
+    // SAFETY: `hwnd` is a valid Win32 window handle owned by `window` on the creating UI thread.
+    let current_style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let no_activate_bit = WS_EX_NOACTIVATE as isize;
+    let new_style = if no_activate {
+        current_style | no_activate_bit
+    } else {
+        current_style & !no_activate_bit
+    };
+
+    // SAFETY: `hwnd` is valid on the UI thread; updating `GWL_EXSTYLE` with `new_style`.
+    let prev = unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style) };
+    if prev == 0 {
+        let os_err = std::io::Error::last_os_error();
+        if os_err.raw_os_error().unwrap_or(0) != 0 {
+            tracing::warn!(
+                error = %os_err,
+                no_activate,
+                "SetWindowLongPtrW(GWL_EXSTYLE) failed"
+            );
+            return false;
+        }
+    }
+
+    // SAFETY: `hwnd` is valid on the UI thread; null `hWndInsertAfter` is ignored with `SWP_NOZORDER`.
+    let ok = unsafe {
+        SetWindowPos(
+            hwnd,
+            std::ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+    };
+    if ok == 0 {
+        let os_err = std::io::Error::last_os_error();
+        tracing::warn!(
+            error = %os_err,
+            no_activate,
+            "SetWindowPos(SWP_FRAMECHANGED) failed after updating WS_EX_NOACTIVATE"
+        );
+        return false;
+    }
+
+    true
+}
+
+#[cfg(target_os = "windows")]
 mod win_clipboard {
     use std::mem::size_of;
     use std::ptr;
@@ -239,6 +313,8 @@ struct WinitDesktopRunner {
     last_cursor_logical: Option<egui::Pos2>,
     last_hittest_poll: Instant,
     ime_preedit_active: bool,
+    #[cfg(target_os = "windows")]
+    windows_no_activate: bool,
     startup_error: Option<anyhow::Error>,
 }
 
@@ -246,6 +322,25 @@ impl WinitDesktopRunner {
     fn drain_runtime_events(&mut self) {
         for ev in self.bridge.drain_events() {
             self.state.handle_runtime_event(ev);
+        }
+    }
+
+    fn sync_window_activation(&mut self, window: &Window) {
+        #[cfg(target_os = "windows")]
+        {
+            let want_no_activate = !self.state.is_text_input_open();
+            if want_no_activate != self.windows_no_activate
+                && set_windows_no_activate(window, want_no_activate)
+            {
+                self.windows_no_activate = want_no_activate;
+                if !want_no_activate {
+                    window.focus_window();
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (self, window);
         }
     }
 
@@ -305,6 +400,7 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
             .with_transparent(true)
             .with_decorations(false)
             .with_resizable(false)
+            .with_active(false)
             .with_window_level(WindowLevel::AlwaysOnTop);
 
         #[cfg(target_os = "windows")]
@@ -324,6 +420,11 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                 return;
             }
         };
+
+        #[cfg(target_os = "windows")]
+        {
+            self.windows_no_activate = set_windows_no_activate(&window, true);
+        }
 
         if hide_from_capture_from_env() {
             #[cfg(target_os = "windows")]
@@ -626,6 +727,7 @@ impl ApplicationHandler<UserEvent> for WinitDesktopRunner {
                         tracing::warn!("wgpu surface error: Other");
                     }
                 }
+                self.sync_window_activation(&window);
                 self.sync_cursor_hittest(&window);
             }
             _ => {
@@ -695,6 +797,8 @@ pub fn run_winit_window(runtime_cfg: RuntimeConfig) -> anyhow::Result<()> {
         last_cursor_logical: None,
         last_hittest_poll: Instant::now(),
         ime_preedit_active: false,
+        #[cfg(target_os = "windows")]
+        windows_no_activate: false,
         startup_error: None,
     };
 

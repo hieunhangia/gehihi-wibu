@@ -42,6 +42,12 @@ Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "
     └── agent-tools/src/              # lib.rs (build_builtin_tools), web_search.rs, type_text.rs, avatar_state.rs
 ```
 
+## Chính sách an toàn & lớp phủ không chiếm focus
+
+- **Chính sách tool (`DesktopToolPolicy`):** Áp dụng cơ chế **hard-deny blacklist** (chặn cứng lệnh nguy hiểm, ứng dụng quản trị bị cấm, từ khóa UI nhạy cảm và truy cập bí mật hệ thống) — không có bước hỏi duyệt tương tác trên HUD. Khi cấu hình `AGENT_FILE_ALLOWED_ROOTS`, `file_ops` bị giới hạn cả **đọc lẫn ghi** trong các thư mục cho phép.
+- **Nút dừng khẩn (`CancelActiveTools`):** Khi tool đang chạy, HUD hiển thị nút dừng để hủy ngay các tác vụ tool đang hoạt động trong phiên hiện tại.
+- **Lớp phủ không chiếm focus (non-activating HUD):** Mặc định cửa sổ/layer-surface không giành focus khi bấm các nút HUD (Mic, `CancelActiveTools`, đổi tỷ lệ, đổi góc) — trên Windows dùng `WS_EX_NOACTIVATE` + `.with_active(false)`, trên Wayland dùng `KeyboardInteractivity::None`. Ứng dụng chỉ tạm bật focus bàn phím (`WS_EX_NOACTIVATE` tắt + `focus_window()` / `KeyboardInteractivity::OnDemand`) khi khung nhập văn bản đang mở.
+
 ## Hướng dẫn 2 bước thêm Plugin Tool mới
 
 1. **Tạo file tool mới tại `crates/agent-tools/src/<ten_tool>.rs`** và implement `trait live_session::Tool` (khai báo `name()`, `declaration()`, tùy chọn `system_instruction()`, `busy_status_text()`, `error_notice_text()`, `response_scheduling()`, `reports_busy_activity()`, và hàm `execute()`). Mọi `FunctionDeclaration` đều được `gemini-live` tự động serialize kèm `"behavior": "NON_BLOCKING"` để trợ lý vừa nói vừa thực hiện; tool chỉ cần tùy chỉnh `response_scheduling()` (mặc định `WhenIdle`, có thể đổi sang `Silent` hoặc `Interrupt`, tự động bỏ qua khi bật background thinking). Khai báo `pub mod <ten_tool>;` trong `crates/agent-tools/src/lib.rs`.

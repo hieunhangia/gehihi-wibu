@@ -15,10 +15,12 @@
 - **Hệ thống hoạt ảnh 3D VRM 0.0 / 1.0, PMX 2.0 / 2.1 & `.vrma` (100% VRMA-driven):**
   - Hỗ trợ song song **VRM 0.0 / 1.0 (`.vrm`)** và **MMD PMX 2.0 / 2.1 (`.pmx`)** dùng chung một thư viện hoạt ảnh **`.vrma`** (VRM Animation 1.0) qua bộ retarget chuẩn hóa **55 xương** (gồm 30 xương ngón tay & `Jaw`): **bắt buộc có `idle.vrma`**, hỗ trợ tùy chọn vòng lặp trạng thái (`listening.vrma`, `thinking.vrma`, `speaking.vrma`) và tự động nhận diện mọi clip hành động `.vrma` để Gemini Live chủ động kích hoạt.
   - Kết hợp tầng phản xạ thời gian thực (ánh mắt & đầu/cổ dõi theo con trỏ chuột, chớp mắt, lip-sync 5 nguyên âm + `Jaw`, **10 cảm xúc khuôn mặt**, cử chỉ đầu) và vật lý **SpringBone có va chạm** (Sphere & Capsule colliders).
-- **Thích ứng luôn nổi (`Always-on-Top`) trên mọi môi trường:**
+- **Thích ứng luôn nổi (`Always-on-Top`) & không chiếm focus:**
+  - **Không chiếm focus khi bấm nút HUD:** Cả hai backend đều mặc định không giành focus/kích hoạt (`WS_EX_NOACTIVATE` + `.with_active(false)` trên Windows; `KeyboardInteractivity::None` trên Wayland `wlr-layer-shell`), vì vậy bấm Mic, nút dừng tool (`CancelActiveTools`), đổi tỷ lệ hay đổi góc không làm mất focus của ứng dụng đang dùng. Ứng dụng chỉ bật focus bàn phím khi mở khung nhập văn bản.
   - **Windows:** Cửa sổ `winit` trong suốt luôn nổi trên cùng (`AlwaysOnTop`), bản release ẩn cửa sổ console đen.
   - **Linux Wayland có `zwlr_layer_shell_v1` (KDE Plasma, Hyprland, Sway, COSMIC, River, LabWC...):** Tự động dùng **`smithay-client-toolkit`** (`wlr-layer-shell`, `Layer::Top`), tích hợp sẵn nút **`Góc`** (chuyển qua lại 4 góc màn hình), nút đổi tỷ lệ cửa sổ và nút **`×`** (đóng).
   - **Linux GNOME Wayland (hoặc khi đặt `GEHIHI_WINDOW_MODE=standard`):** Tự động fallback về cửa sổ `winit` chuẩn luôn nổi mà không báo lỗi.
-- **Kiến trúc Plugin Tool mở rộng sạch sẽ:**
+- **Kiến trúc Plugin Tool mở rộng & an toàn thực thi:**
   - Chuẩn hóa qua `Tool` trait và `ToolRegistry`; mọi tool đều chạy bất đồng bộ (`"behavior": "NON_BLOCKING"`) để trợ lý vừa nói vừa làm tự nhiên, phân biệt bằng `response_scheduling()` (`WhenIdle` cho tool hành động, `Silent` cho `set_avatar_state`), và tuần tự hóa thao tác giao diện qua mutex dùng chung.
+  - Bảo vệ bằng blacklist từ chối cứng **`DesktopToolPolicy`** (không có thẻ xác nhận tương tác trên HUD), giới hạn **đọc + ghi** theo `AGENT_FILE_ALLOWED_ROOTS`, và nút dừng khẩn **`CancelActiveTools`** hiển thị ngay trên status pill khi có tool đang chạy.
   - Tích hợp sẵn các công cụ: `web_search` (tra cứu web qua Tavily API khi có `TAVILY_API_KEY`), `type_text`, `press_hotkey`, `clipboard`, `click_screen` / `drag_screen` (khi cấu hình VLM), `scroll_screen`, `open_target`, `window_control`, `system_control`, `run_shell`, `file_ops`, `wait`, và `set_avatar_state` (điều khiển biểu cảm, cử chỉ và `.vrma` clip ở lịch phản hồi `Silent`, không ngắt lời nói).
