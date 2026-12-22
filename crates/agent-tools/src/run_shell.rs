@@ -25,9 +25,9 @@ const REDACTED_CHILD_ENV_VARS: &[&str] = &["GEMINI_API_KEY", "TAVILY_API_KEY", "
 const POST_EXIT_PIPE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 const RUN_SHELL_SYSTEM_INSTRUCTION: &str = "\
-Call run_shell only when the user asks to run a command or inspect the system for their request. \
-Do not run destructive commands (e.g., `rm -rf`, disk formatting, permission changes, untrusted scripts) without explicit user confirmation. \
-If a command fails or times out, report it briefly.";
+Use run_shell to inspect the system or complete the user's current request when specialized tools are not enough. \
+Mutating commands require user approval and destructive or secret-access commands are blocked by policy. \
+If a command is denied, fails, or times out, stop that approach and report it briefly.";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RunShellTool;

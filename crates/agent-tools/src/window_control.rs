@@ -22,8 +22,8 @@ pub const MAX_LIST_WINDOWS: usize = 50;
 const MAX_AMBIGUOUS_CANDIDATES: usize = 10;
 
 const WINDOW_CONTROL_SYSTEM_INSTRUCTION: &str = "\
-Use window_control to list, focus, or close windows when requested. \
-Do not close windows with unsaved data without explicit user request. \
+Use window_control to list, focus, or close windows directly or as an intermediate step for the user's current request. \
+Closing windows may require user confirmation; do not close windows with unsaved data without explicit user request. \
 To focus or close by app name, provide query or call list first to get the exact window_id. \
 After focus or close, check verification.screen_changed and the latest screen frame to confirm the expected window change.";
 

@@ -351,7 +351,7 @@ mod tests {
 
         let with_type_text = build_effective_system_instruction(&with_tools, now, true, true);
         assert!(with_type_text.contains(TYPE_TEXT_TOOL_NAME));
-        assert!(with_type_text.contains("Call type_text only when the user explicitly asks"));
+        assert!(with_type_text.contains("intermediate step"));
         assert!(with_type_text.contains("without asking for confirmation again"));
         assert!(with_type_text.contains("never include newlines/Enter"));
     }

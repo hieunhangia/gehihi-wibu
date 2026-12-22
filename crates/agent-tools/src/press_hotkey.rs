@@ -20,7 +20,7 @@ pub const MAX_HOTKEY_REPEAT: u32 = 10;
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(30);
 
 const PRESS_HOTKEY_SYSTEM_INSTRUCTION: &str = "\
-Call press_hotkey only to press keys or shortcuts directly serving the user's request. \
+Call press_hotkey directly or as an intermediate step (including system shortcuts like Super+A, Super+I, and media/hardware keys) to fulfill the user's current request. \
 Do not press destructive shortcuts (e.g., permanent delete, closing unsaved apps) without explicit user request. \
 If it fails, explain briefly and instruct the user to press the key manually. \
 After pressing, check verification.screen_changed and the latest screen frame to confirm the result.";

@@ -20,8 +20,8 @@ pub const OPEN_TARGET_ERROR_NOTICE_TEXT: &str =
     "Không thể mở ứng dụng hoặc liên kết lúc này, trợ lý vẫn sẽ trả lời bạn.";
 
 const OPEN_TARGET_SYSTEM_INSTRUCTION: &str = "\
-Call open_target only when the user asks to open a webpage or launch an app. \
-Use target_type: \"url\" for http/https URLs and target_type: \"app\" for app names. \
+Call open_target directly or as an intermediate step to open a webpage, launch an app, or open safe system settings (e.g. ms-settings:* on Windows) for the user's current request. \
+Use target_type: \"url\" for http/https URLs or allowed ms-settings:* URIs, and target_type: \"app\" for app names. \
 If opening fails, report it briefly. \
 After calling, check verification.screen_changed and the latest screen frame; use wait or window_control if the app starts slowly.";
 

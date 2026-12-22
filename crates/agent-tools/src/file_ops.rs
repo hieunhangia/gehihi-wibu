@@ -20,9 +20,9 @@ pub const DEFAULT_LIST_MAX_ENTRIES: usize = 100;
 pub const MAX_LIST_ENTRIES: usize = 200;
 
 const FILE_OPS_SYSTEM_INSTRUCTION: &str = "\
-Call file_ops only when the user asks to read, write, append, or list files/directories. \
-Do not overwrite important files without explicit user request. \
-If an operation fails, report it briefly.";
+Use file_ops to read, write, append, or list files/directories to fulfill the user's current request. \
+Writes and overwrites require user approval, and sensitive credential/system paths are blocked by policy. \
+If an operation is denied or fails, report it briefly.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileAction {
