@@ -74,8 +74,10 @@ impl TavilyClient {
         }
 
         // Ensure a rustls CryptoProvider is installed once before reqwest builds TLS state.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            #[allow(deprecated)]
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        }
 
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
@@ -142,17 +144,10 @@ impl TavilyClient {
 }
 
 fn truncate_at_char_boundary(input: &str, max_chars: usize) -> String {
-    let char_count = input.chars().count();
-    if char_count <= max_chars {
-        return input.to_string();
+    match input.char_indices().nth(max_chars) {
+        None => input.to_string(),
+        Some((cutoff_byte, _)) => format!("{}...", input[..cutoff_byte].trim_end()),
     }
-
-    let cutoff_byte = input
-        .char_indices()
-        .nth(max_chars)
-        .map_or(input.len(), |(idx, _)| idx);
-    let prefix = input[..cutoff_byte].trim_end();
-    format!("{prefix}...")
 }
 
 #[cfg(test)]
@@ -231,6 +226,20 @@ mod tests {
         });
 
         (format!("http://{addr}/search"), captured, handle)
+    }
+
+    #[test]
+    fn truncate_at_char_boundary_handles_edge_cases_and_utf8() {
+        assert_eq!(truncate_at_char_boundary("", 5), "");
+        assert_eq!(truncate_at_char_boundary("abc", 5), "abc");
+        assert_eq!(truncate_at_char_boundary("abcde", 5), "abcde");
+        assert_eq!(truncate_at_char_boundary("abcdef", 5), "abcde...");
+        assert_eq!(truncate_at_char_boundary("abc  def", 5), "abc...");
+        assert_eq!(truncate_at_char_boundary("Tiếng Việt", 10), "Tiếng Việt");
+        assert_eq!(truncate_at_char_boundary("Tiếng Việt ơi", 10), "Tiếng Việt...");
+        assert_eq!(truncate_at_char_boundary("á à ả ã ạ", 9), "á à ả ã ạ");
+        assert_eq!(truncate_at_char_boundary("á à ả ã ạ", 5), "á à ả...");
+        assert_eq!(truncate_at_char_boundary("á à ả ã ạ", 6), "á à ả...");
     }
 
     #[test]

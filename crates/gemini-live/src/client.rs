@@ -15,7 +15,7 @@ use crate::protocol::{
     AUDIO_STREAM_END_JSON, FunctionDeclaration, FunctionResponsePayload, GeminiEvent, SetupOptions,
     ThinkingLevel, build_client_text_message, build_context_update_message,
     build_setup_message_with_options, build_tool_response_message, encode_realtime_audio_json,
-    encode_realtime_video_base64_json, encode_realtime_video_json, parse_server_message,
+    encode_realtime_video_json, parse_server_message,
 };
 
 pub const DEFAULT_GEMINI_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -98,19 +98,6 @@ impl GeminiSender {
         self.send_json_text(payload).await
     }
 
-    /// Stream a pre-encoded base64 video frame to Gemini Live; blank inputs are a clean no-op.
-    pub async fn send_video_frame_base64(
-        &mut self,
-        mime_type: &str,
-        base64_data: &str,
-    ) -> Result<()> {
-        if mime_type.trim().is_empty() || base64_data.trim().is_empty() {
-            return Ok(());
-        }
-        let payload = encode_realtime_video_base64_json(mime_type, base64_data)?;
-        self.send_json_text(payload).await
-    }
-
     /// Signal the end of the user's current audio stream.
     pub async fn send_audio_stream_end(&mut self) -> Result<()> {
         self.send_json_text(AUDIO_STREAM_END_JSON.to_string()).await
@@ -173,14 +160,14 @@ impl GeminiReceiver {
 
         while let Some(frame_res) = self.stream.next().await {
             let frame = frame_res.context("Gemini WebSocket read error")?;
-            let raw = match frame {
-                Message::Text(text) => text.as_bytes().to_vec(),
-                Message::Binary(bytes) => bytes.to_vec(),
+            let raw: &[u8] = match &frame {
+                Message::Text(text) => text.as_bytes(),
+                Message::Binary(bytes) => bytes.as_ref(),
                 Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
                 Message::Close(_) => return Ok(None),
             };
 
-            let events = parse_server_message(&raw)?;
+            let events = parse_server_message(raw)?;
             if !events.is_empty() {
                 return Ok(Some(events));
             }
@@ -192,8 +179,10 @@ impl GeminiReceiver {
 
 /// Connect to Gemini Live, send the `setup` payload, and wait for `setupComplete`.
 pub async fn connect_session(cfg: &GeminiSessionConfig) -> Result<(GeminiSender, GeminiReceiver)> {
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
 
     let mut request = cfg
         .ws_url
@@ -244,9 +233,9 @@ pub async fn connect_session(cfg: &GeminiSessionConfig) -> Result<(GeminiSender,
         let mut buffered = Vec::new();
         while let Some(frame_res) = stream.next().await {
             let frame = frame_res.context("Gemini WebSocket error while waiting for setupComplete")?;
-            let raw = match frame {
-                Message::Text(text) => text.as_bytes().to_vec(),
-                Message::Binary(bytes) => bytes.to_vec(),
+            let raw: &[u8] = match &frame {
+                Message::Text(text) => text.as_bytes(),
+                Message::Binary(bytes) => bytes.as_ref(),
                 Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => continue,
                 Message::Close(Some(close_frame)) => {
                     bail!(
@@ -260,7 +249,7 @@ pub async fn connect_session(cfg: &GeminiSessionConfig) -> Result<(GeminiSender,
                 }
             };
 
-            let events = parse_server_message(&raw)?;
+            let events = parse_server_message(raw)?;
             let mut saw_setup = false;
             for event in events {
                 if matches!(event, GeminiEvent::SetupComplete) {
@@ -493,7 +482,6 @@ mod tests {
         // Empty video / blank contextUpdate are clean no-ops
         sender.send_video_frame("image/jpeg", b"").await.unwrap();
         sender.send_video_frame("   ", b"abc").await.unwrap();
-        sender.send_video_frame_base64("image/jpeg", "  ").await.unwrap();
         sender.send_context_update(Some("   "), None).await.unwrap();
 
         sender.send_audio_pcm(b"\x01\x02").await.unwrap();

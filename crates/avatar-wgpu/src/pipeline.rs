@@ -216,6 +216,7 @@ pub struct AvatarRenderPipeline {
     uploaded_span_revisions: Vec<u64>,
     last_camera_key: Option<(u64, u32, u32)>,
     ssaa_override: Option<u32>,
+    max_texture_dimension_2d: u32,
     encode_srgb: f32,
     unpremultiply: f32,
     last_blit_filter_radius: f32,
@@ -660,6 +661,7 @@ impl AvatarRenderPipeline {
             uploaded_span_revisions: Vec::new(),
             last_camera_key: None,
             ssaa_override: config.ssaa_override,
+            max_texture_dimension_2d: max_dim,
             encode_srgb,
             unpremultiply,
             last_blit_filter_radius: initial_filter_radius,
@@ -688,12 +690,11 @@ impl AvatarRenderPipeline {
         let AvatarRenderInput { model, snapshot } = input;
         let base_w = size_px[0].max(1);
         let base_h = size_px[1].max(1);
-        let max_dim = device.limits().max_texture_dimension_2d;
         let (w, h, filter_radius) = compute_offscreen_size(
             base_w,
             base_h,
             pixels_per_point,
-            max_dim,
+            self.max_texture_dimension_2d,
             self.ssaa_override,
         );
         if (filter_radius - self.last_blit_filter_radius).abs() > 1e-4 {

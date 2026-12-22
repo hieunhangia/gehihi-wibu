@@ -185,27 +185,6 @@ pub fn cursor_to_gaze_with_eye_uv(
     NormalizedGaze { x, y, active: true }
 }
 
-/// Converts a global screen cursor sample into normalized avatar gaze coordinates.
-///
-/// Coordinate convention matches `AvatarAnimator`:
-/// - `NormalizedGaze.x`: `-1.0` = screen LEFT, `+1.0` = screen RIGHT.
-/// - `NormalizedGaze.y`: `-1.0` = screen DOWN, `+1.0` = screen UP.
-pub fn cursor_to_gaze(
-    sample: GlobalCursorSample,
-    anchor: AvatarAnchor,
-    window_width: f32,
-    window_height: f32,
-) -> NormalizedGaze {
-    cursor_to_gaze_with_eye_uv(
-        sample,
-        anchor,
-        window_width,
-        window_height,
-        1.0,
-        DEFAULT_EYE_VIEWPORT_UV,
-    )
-}
-
 /// Returns `true` if `next` differs meaningfully from `prev` (filtering `< 2px` jitter).
 pub fn cursor_sample_changed(
     prev: Option<GlobalCursorSample>,
@@ -382,34 +361,65 @@ mod tests {
         let win_h = 300.0;
 
         // TopRight: avatar center is near (1920 - 10 - 120, 10 + 126) = (1790, 136)
-        let left_below = cursor_to_gaze(sample(200.0, 900.0), AvatarAnchor::TopRight, win_w, win_h);
+        let left_below = cursor_to_gaze_with_eye_uv(
+            sample(200.0, 900.0),
+            AvatarAnchor::TopRight,
+            win_w,
+            win_h,
+            1.0,
+            DEFAULT_EYE_VIEWPORT_UV,
+        );
         assert!(left_below.active);
         assert!(left_below.x < 0.0, "expected x < 0, got {}", left_below.x);
         assert!(left_below.y < 0.0, "expected y < 0, got {}", left_below.y);
 
-        let over_top_right =
-            cursor_to_gaze(sample(1790.0, 136.0), AvatarAnchor::TopRight, win_w, win_h);
+        let over_top_right = cursor_to_gaze_with_eye_uv(
+            sample(1790.0, 136.0),
+            AvatarAnchor::TopRight,
+            win_w,
+            win_h,
+            1.0,
+            DEFAULT_EYE_VIEWPORT_UV,
+        );
         assert!(over_top_right.active);
         assert!(over_top_right.x.abs() < 0.01);
         assert!(over_top_right.y.abs() < 0.01);
 
         // BottomRight: avatar center is near (1790, 1080 - 10 - 174) = (1790, 896)
-        let left_above =
-            cursor_to_gaze(sample(300.0, 200.0), AvatarAnchor::BottomRight, win_w, win_h);
+        let left_above = cursor_to_gaze_with_eye_uv(
+            sample(300.0, 200.0),
+            AvatarAnchor::BottomRight,
+            win_w,
+            win_h,
+            1.0,
+            DEFAULT_EYE_VIEWPORT_UV,
+        );
         assert!(left_above.active);
         assert!(left_above.x < 0.0);
         assert!(left_above.y > 0.0);
 
         // BottomLeft: avatar center is near (10 + 120, 896) = (130, 896)
-        let right_above =
-            cursor_to_gaze(sample(1500.0, 200.0), AvatarAnchor::BottomLeft, win_w, win_h);
+        let right_above = cursor_to_gaze_with_eye_uv(
+            sample(1500.0, 200.0),
+            AvatarAnchor::BottomLeft,
+            win_w,
+            win_h,
+            1.0,
+            DEFAULT_EYE_VIEWPORT_UV,
+        );
         assert!(right_above.active);
         assert!(right_above.x > 0.0, "expected x > 0, got {}", right_above.x);
         assert!(right_above.y > 0.0, "expected y > 0, got {}", right_above.y);
 
         // TopLeft: avatar center is near (130, 136)
-        let right_below =
-            cursor_to_gaze(sample(1500.0, 900.0), AvatarAnchor::TopLeft, win_w, win_h);
+        let right_below = cursor_to_gaze_with_eye_uv(
+            sample(1500.0, 900.0),
+            AvatarAnchor::TopLeft,
+            win_w,
+            win_h,
+            1.0,
+            DEFAULT_EYE_VIEWPORT_UV,
+        );
         assert!(right_below.active);
         assert!(right_below.x > 0.0);
         assert!(right_below.y < 0.0);
@@ -453,12 +463,26 @@ mod tests {
         ];
 
         for s in invalid_cases {
-            let gaze = cursor_to_gaze(s, AvatarAnchor::TopRight, 240.0, 300.0);
+            let gaze = cursor_to_gaze_with_eye_uv(
+                s,
+                AvatarAnchor::TopRight,
+                240.0,
+                300.0,
+                1.0,
+                DEFAULT_EYE_VIEWPORT_UV,
+            );
             assert_eq!(gaze, NormalizedGaze::default());
             assert!(!gaze.active);
         }
 
-        let bad_win = cursor_to_gaze(sample(500.0, 500.0), AvatarAnchor::TopRight, f32::NAN, 300.0);
+        let bad_win = cursor_to_gaze_with_eye_uv(
+            sample(500.0, 500.0),
+            AvatarAnchor::TopRight,
+            f32::NAN,
+            300.0,
+            1.0,
+            DEFAULT_EYE_VIEWPORT_UV,
+        );
         assert_eq!(bad_win, NormalizedGaze::default());
     }
 

@@ -222,26 +222,6 @@ pub fn build_setup_message_with_options(opts: &SetupOptions<'_>) -> Value {
     json!({ "setup": Value::Object(setup) })
 }
 
-/// Build the initial `setup` payload with default Gemini Live options.
-pub fn build_setup_message(
-    model: &str,
-    voice: &str,
-    system_instruction: &str,
-    tools: &[FunctionDeclaration],
-) -> Value {
-    build_setup_message_with_options(&SetupOptions {
-        model,
-        voice,
-        language_code: None,
-        system_instruction,
-        tools,
-        thinking_level: None,
-        proactive_video: false,
-        enable_session_resumption: false,
-        session_resumption_handle: None,
-    })
-}
-
 /// Build a `contextUpdate` payload to update system instruction and/or tool declarations mid-session.
 pub fn build_context_update_message(
     system_instruction: Option<&str>,
@@ -270,19 +250,6 @@ pub fn build_context_update_message(
     json!({ "contextUpdate": Value::Object(ctx) })
 }
 
-/// Build a `realtimeInput.audio` `Value` for 16 kHz PCM audio.
-pub fn build_realtime_audio_message(pcm_bytes: &[u8]) -> Value {
-    let encoded = STANDARD.encode(pcm_bytes);
-    json!({
-        "realtimeInput": {
-            "audio": {
-                "mimeType": "audio/pcm;rate=16000",
-                "data": encoded
-            }
-        }
-    })
-}
-
 /// Pre-allocate and directly encode a `realtimeInput.audio` JSON string.
 pub fn encode_realtime_audio_json(pcm_bytes: &[u8]) -> String {
     let b64_len = pcm_bytes.len().div_ceil(3) * 4;
@@ -309,21 +276,6 @@ fn push_json_str(out: &mut String, s: &str) -> Result<()> {
     Ok(())
 }
 
-/// Directly encode a `realtimeInput.video` JSON string from an already base64-encoded frame.
-pub fn encode_realtime_video_base64_json(mime_type: &str, base64_data: &str) -> Result<String> {
-    let prefix = r#"{"realtimeInput":{"video":{"mimeType":"#;
-    let mid = r#","data":"#;
-    let suffix = r#"}}}"#;
-    let mut out =
-        String::with_capacity(prefix.len() + mime_type.len() + 2 + mid.len() + base64_data.len() + 2 + suffix.len());
-    out.push_str(prefix);
-    push_json_str(&mut out, mime_type)?;
-    out.push_str(mid);
-    push_json_str(&mut out, base64_data)?;
-    out.push_str(suffix);
-    Ok(out)
-}
-
 /// Directly encode a `realtimeInput.video` JSON string from raw image bytes.
 pub fn encode_realtime_video_json(mime_type: &str, image_bytes: &[u8]) -> Result<String> {
     let b64_len = image_bytes.len().div_ceil(3) * 4;
@@ -338,28 +290,6 @@ pub fn encode_realtime_video_json(mime_type: &str, image_bytes: &[u8]) -> Result
     STANDARD.encode_string(image_bytes, &mut out);
     out.push_str(suffix);
     Ok(out)
-}
-
-/// Build a `realtimeInput.video` `Value` from raw image bytes.
-pub fn build_realtime_video_message(mime_type: &str, image_bytes: &[u8]) -> Value {
-    let encoded = STANDARD.encode(image_bytes);
-    json!({
-        "realtimeInput": {
-            "video": {
-                "mimeType": mime_type,
-                "data": encoded
-            }
-        }
-    })
-}
-
-/// Build a `realtimeInput.audioStreamEnd` `Value`.
-pub fn build_audio_stream_end_message() -> Value {
-    json!({
-        "realtimeInput": {
-            "audioStreamEnd": true
-        }
-    })
 }
 
 /// Build a `clientContent` text turn message from the user.
@@ -648,7 +578,17 @@ mod tests {
     #[test]
     fn build_setup_message_defaults_and_options() {
         let tools = [sample_tool()];
-        let basic = build_setup_message("gemini-4-live", "Aoede", "Be helpful", &tools);
+        let basic = build_setup_message_with_options(&SetupOptions {
+            model: "gemini-4-live",
+            voice: "Aoede",
+            language_code: None,
+            system_instruction: "Be helpful",
+            tools: &tools,
+            thinking_level: None,
+            proactive_video: false,
+            enable_session_resumption: false,
+            session_resumption_handle: None,
+        });
         assert_eq!(basic["setup"]["model"], "models/gemini-4-live");
         assert_eq!(
             basic["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
@@ -733,33 +673,60 @@ mod tests {
     }
 
     #[test]
-    fn direct_realtime_encoders_match_value_builders() {
+    fn direct_realtime_encoders_match_expected_json() {
         let pcm = vec![0u8, 1, 2, 3, 255, 128];
         let encoded_audio = encode_realtime_audio_json(&pcm);
         let parsed_audio: Value = serde_json::from_str(&encoded_audio).unwrap();
-        assert_eq!(parsed_audio, build_realtime_audio_message(&pcm));
+        assert_eq!(
+            parsed_audio,
+            json!({
+                "realtimeInput": {
+                    "audio": {
+                        "mimeType": "audio/pcm;rate=16000",
+                        "data": STANDARD.encode(&pcm),
+                    }
+                }
+            })
+        );
 
         let img = b"fake-jpeg-bytes";
+        let expected_img_b64 = STANDARD.encode(img);
         let encoded_video = encode_realtime_video_json("image/jpeg", img).unwrap();
         let parsed_video: Value = serde_json::from_str(&encoded_video).unwrap();
-        assert_eq!(parsed_video, build_realtime_video_message("image/jpeg", img));
+        assert_eq!(
+            parsed_video,
+            json!({
+                "realtimeInput": {
+                    "video": {
+                        "mimeType": "image/jpeg",
+                        "data": expected_img_b64,
+                    }
+                }
+            })
+        );
 
         let tricky_mime = "image/jpeg; note=\"hi\\there\"\n";
         let encoded_tricky = encode_realtime_video_json(tricky_mime, img).unwrap();
         let parsed_tricky: Value = serde_json::from_str(&encoded_tricky).unwrap();
         assert_eq!(
             parsed_tricky,
-            build_realtime_video_message(tricky_mime, img)
+            json!({
+                "realtimeInput": {
+                    "video": {
+                        "mimeType": tricky_mime,
+                        "data": expected_img_b64,
+                    }
+                }
+            })
         );
-
-        let b64_video =
-            encode_realtime_video_base64_json(tricky_mime, &STANDARD.encode(img)).unwrap();
-        let parsed_b64: Value = serde_json::from_str(&b64_video).unwrap();
-        assert_eq!(parsed_b64, build_realtime_video_message(tricky_mime, img));
 
         assert_eq!(
             serde_json::from_str::<Value>(AUDIO_STREAM_END_JSON).unwrap(),
-            build_audio_stream_end_message()
+            json!({
+                "realtimeInput": {
+                    "audioStreamEnd": true
+                }
+            })
         );
     }
 

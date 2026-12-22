@@ -151,11 +151,6 @@ impl SetAvatarStateTool {
         }
     }
 
-    /// Creates a `SetAvatarStateTool` along with an initial broadcast receiver.
-    pub fn with_channel(capacity: usize) -> (Self, broadcast::Receiver<AvatarStateCommand>) {
-        Self::with_channel_and_clips(capacity, Vec::new())
-    }
-
     /// Creates a `SetAvatarStateTool` with known clips along with an initial broadcast receiver.
     pub fn with_channel_and_clips(
         capacity: usize,
@@ -303,7 +298,8 @@ mod tests {
 
     #[test]
     fn declaration_and_scheduling_match_spec() {
-        let (tool, _rx) = SetAvatarStateTool::with_channel(8);
+        let (tx, _rx) = broadcast::channel(8);
+        let tool = SetAvatarStateTool::with_clips(tx, Vec::new());
         assert_eq!(tool.name(), SET_AVATAR_STATE_TOOL_NAME);
 
         let decl = tool.declaration();
@@ -352,7 +348,8 @@ mod tests {
 
     #[tokio::test]
     async fn defaults_and_clamping_work_as_specified() {
-        let (tool, mut rx) = SetAvatarStateTool::with_channel(4);
+        let (tx, mut rx) = broadcast::channel(4);
+        let tool = SetAvatarStateTool::with_clips(tx, Vec::new());
 
         let outcome_defaults = tool.execute(&json!({ "emotion": "thinking" })).await;
         assert!(!outcome_defaults.failed);
@@ -389,7 +386,8 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_arguments_fail_cleanly() {
-        let (tool, mut rx) = SetAvatarStateTool::with_channel(4);
+        let (tx, mut rx) = broadcast::channel(4);
+        let tool = SetAvatarStateTool::with_clips(tx, Vec::new());
 
         let invalid_cases = vec![
             json!("happy"),
@@ -415,7 +413,8 @@ mod tests {
 
     #[tokio::test]
     async fn execute_succeeds_with_zero_subscribers() {
-        let (tool, rx) = SetAvatarStateTool::with_channel(4);
+        let (tx, rx) = broadcast::channel(4);
+        let tool = SetAvatarStateTool::with_clips(tx, Vec::new());
         drop(rx);
 
         let outcome = tool
@@ -516,7 +515,8 @@ mod tests {
 
     #[tokio::test]
     async fn body_gesture_without_matching_vrma_clip_is_filtered_and_downgraded() {
-        let (tool_no_clips, mut rx_no_clips) = SetAvatarStateTool::with_channel(4);
+        let (tx_no_clips, mut rx_no_clips) = broadcast::channel(4);
+        let tool_no_clips = SetAvatarStateTool::with_clips(tx_no_clips, Vec::new());
         let decl_no_clips = tool_no_clips.declaration();
         let gesture_enum_no_clips = decl_no_clips.parameters["properties"]["gesture"]["enum"]
             .as_array()
