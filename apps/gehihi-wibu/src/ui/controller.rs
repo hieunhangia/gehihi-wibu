@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::Context as _;
 use bytes::Bytes;
@@ -20,12 +20,10 @@ use live_session::runner::{SessionEvent, SessionHandle, StartSessionOptions, spa
 use live_session::state::{ServerActivity, ServerActivityState};
 use live_session::ToolRegistry;
 
-const INPUT_LEVEL_THROTTLE: Duration = Duration::from_millis(50);
 const _: () = assert!(
     desktop_io::screen::frame::MAX_VIDEO_FRAME_BYTES
         == live_session::runner::MAX_VIDEO_FRAME_BYTES
 );
-const INPUT_LEVEL_DELTA_THRESHOLD: f32 = 0.015;
 const MEDIA_CHANNEL_CAPACITY: usize = 64;
 const SESSION_JOIN_TIMEOUT: Duration = Duration::from_secs(3);
 const MEDIA_STOP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -53,12 +51,8 @@ pub enum ControllerCommand {
 
 #[derive(Debug, Clone)]
 pub enum UiRuntimeEvent {
-    ControllerReady(mpsc::UnboundedSender<ControllerCommand>),
     SessionReady {
         run_id: u64,
-        model: String,
-        voice: String,
-        web_search_enabled: bool,
     },
     Activity {
         run_id: u64,
@@ -86,10 +80,6 @@ pub enum UiRuntimeEvent {
         run_id: u64,
         active: bool,
     },
-    InputLevel {
-        run_id: u64,
-        level: f32,
-    },
     OutputLipSync {
         run_id: u64,
         sample: LipSyncSample,
@@ -112,133 +102,6 @@ pub enum UiRuntimeEvent {
     },
 }
 
-impl PartialEq for UiRuntimeEvent {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::ControllerReady(a), Self::ControllerReady(b)) => a.same_channel(b),
-            (
-                Self::SessionReady {
-                    run_id: r1,
-                    model: m1,
-                    voice: v1,
-                    web_search_enabled: w1,
-                },
-                Self::SessionReady {
-                    run_id: r2,
-                    model: m2,
-                    voice: v2,
-                    web_search_enabled: w2,
-                },
-            ) => r1 == r2 && m1 == m2 && v1 == v2 && w1 == w2,
-            (
-                Self::Activity {
-                    run_id: r1,
-                    activity: a1,
-                },
-                Self::Activity {
-                    run_id: r2,
-                    activity: a2,
-                },
-            ) => r1 == r2 && a1 == a2,
-            (
-                Self::OutputTranscript {
-                    run_id: r1,
-                    text: t1,
-                },
-                Self::OutputTranscript {
-                    run_id: r2,
-                    text: t2,
-                },
-            ) => r1 == r2 && t1 == t2,
-            (
-                Self::TextDelta {
-                    run_id: r1,
-                    text: t1,
-                },
-                Self::TextDelta {
-                    run_id: r2,
-                    text: t2,
-                },
-            ) => r1 == r2 && t1 == t2,
-            (Self::Interrupted { run_id: r1 }, Self::Interrupted { run_id: r2 }) => r1 == r2,
-            (Self::TurnComplete { run_id: r1 }, Self::TurnComplete { run_id: r2 }) => r1 == r2,
-            (
-                Self::PlaybackChanged {
-                    run_id: r1,
-                    playing: p1,
-                },
-                Self::PlaybackChanged {
-                    run_id: r2,
-                    playing: p2,
-                },
-            ) => r1 == r2 && p1 == p2,
-            (
-                Self::BargeInChanged {
-                    run_id: r1,
-                    active: a1,
-                },
-                Self::BargeInChanged {
-                    run_id: r2,
-                    active: a2,
-                },
-            ) => r1 == r2 && a1 == a2,
-            (
-                Self::InputLevel {
-                    run_id: r1,
-                    level: l1,
-                },
-                Self::InputLevel {
-                    run_id: r2,
-                    level: l2,
-                },
-            ) => r1 == r2 && l1 == l2,
-            (
-                Self::OutputLipSync {
-                    run_id: r1,
-                    sample: s1,
-                },
-                Self::OutputLipSync {
-                    run_id: r2,
-                    sample: s2,
-                },
-            ) => r1 == r2 && s1 == s2,
-            (
-                Self::AvatarCommand {
-                    run_id: r1,
-                    command: c1,
-                },
-                Self::AvatarCommand {
-                    run_id: r2,
-                    command: c2,
-                },
-            ) => r1 == r2 && c1 == c2,
-            (Self::CursorSample(a), Self::CursorSample(b)) => a == b,
-            (
-                Self::ScreenStateChanged {
-                    run_id: r1,
-                    active: a1,
-                },
-                Self::ScreenStateChanged {
-                    run_id: r2,
-                    active: a2,
-                },
-            ) => r1 == r2 && a1 == a2,
-            (
-                Self::Notice {
-                    run_id: r1,
-                    notice: n1,
-                },
-                Self::Notice {
-                    run_id: r2,
-                    notice: n2,
-                },
-            ) => r1 == r2 && n1 == n2,
-            (Self::Stopped { run_id: r1 }, Self::Stopped { run_id: r2 }) => r1 == r2,
-            _ => false,
-        }
-    }
-}
-
 #[derive(Clone)]
 pub struct RuntimeConfig {
     pub app_config: Option<AppConfig>,
@@ -256,23 +119,6 @@ pub fn format_go_away_notice(time_left: Option<&str>) -> String {
         Some(t) => format!("Cuộc trò chuyện sắp tự làm mới... (còn {t})"),
         None => "Cuộc trò chuyện sắp tự làm mới...".to_string(),
     }
-}
-
-/// Throttle input level UI updates to ~50 ms and significant deltas, while always emitting drops to `0.0`.
-pub fn should_emit_input_level(
-    last_level: f32,
-    last_emitted_at: Option<Instant>,
-    next_level: f32,
-    now: Instant,
-) -> bool {
-    if next_level <= 0.0 && last_level > 0.0 {
-        return true;
-    }
-    let elapsed_ok = match last_emitted_at {
-        None => true,
-        Some(prev) => now.saturating_duration_since(prev) >= INPUT_LEVEL_THROTTLE,
-    };
-    elapsed_ok && (next_level - last_level).abs() >= INPUT_LEVEL_DELTA_THRESHOLD
 }
 
 pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -306,10 +152,6 @@ impl RuntimeBridge {
 
     pub fn command_sender(&self) -> Option<mpsc::UnboundedSender<ControllerCommand>> {
         self.cmd_tx.clone()
-    }
-
-    pub fn try_recv_event(&mut self) -> Option<UiRuntimeEvent> {
-        self.event_rx.try_recv().ok()
     }
 
     pub fn drain_events(&mut self) -> Vec<UiRuntimeEvent> {
@@ -462,23 +304,7 @@ pub async fn run_controller_loop(
                     }
                     RuntimeStep::Continue
                 }
-                Some(AudioEvent::InputLevel(level)) => {
-                    let now = Instant::now();
-                    if should_emit_input_level(rt.last_level, rt.last_level_at, level, now) {
-                        rt.last_level = level;
-                        rt.last_level_at = Some(now);
-                        emit_ui_event(
-                            &event_tx,
-                            wake.as_ref(),
-                            UiRuntimeEvent::InputLevel {
-                                run_id: rt.run_id,
-                                level,
-                            },
-                        )
-                    } else {
-                        RuntimeStep::Continue
-                    }
-                }
+                Some(AudioEvent::InputLevel(_)) => RuntimeStep::Continue,
                 Some(AudioEvent::PlaybackReferenceChunk {
                     sample_rate,
                     samples,
@@ -604,7 +430,7 @@ pub async fn run_controller_loop(
                 }
             },
             session_ev = rt.session_rx.recv() => match session_ev {
-                Some(SessionEvent::Ready { model, voice, web_search_enabled }) => {
+                Some(SessionEvent::Ready { .. }) => {
                     rt.ready = true;
                     if let Some(screen) = &rt.screen {
                         screen.request_immediate_frame();
@@ -612,12 +438,7 @@ pub async fn run_controller_loop(
                     let step = emit_ui_event(
                         &event_tx,
                         wake.as_ref(),
-                        UiRuntimeEvent::SessionReady {
-                            run_id: rt.run_id,
-                            model,
-                            voice,
-                            web_search_enabled,
-                        },
+                        UiRuntimeEvent::SessionReady { run_id: rt.run_id },
                     );
                     if matches!(step, RuntimeStep::Exit) {
                         step
@@ -924,9 +745,46 @@ struct ActiveRuntime {
     cursor_tracker: GlobalCursorTracker,
     cursor_rx: watch::Receiver<Option<GlobalCursorSample>>,
     avatar_state_rx: Option<broadcast::Receiver<AvatarStateCommand>>,
-    last_level: f32,
-    last_level_at: Option<Instant>,
     screen_off_sentinel: Option<Bytes>,
+}
+
+fn spawn_stop_pending_audio(audio_join: JoinHandle<anyhow::Result<VoiceAudioEngine>>) {
+    tokio::spawn(async move {
+        if let Ok(Ok(engine)) = audio_join.await {
+            let _ = tokio::task::spawn_blocking(move || engine.stop()).await;
+        }
+    });
+}
+
+fn emit_startup_error_and_stopped(
+    event_tx: &mpsc::UnboundedSender<UiRuntimeEvent>,
+    wake: Option<&WakeCallback>,
+    run_id: u64,
+    message: String,
+) -> StartOutcome {
+    if matches!(
+        emit_ui_event(
+            event_tx,
+            wake,
+            UiRuntimeEvent::Notice {
+                run_id: Some(run_id),
+                notice: NoticeBanner {
+                    kind: NoticeKind::Error,
+                    message,
+                },
+            },
+        ),
+        RuntimeStep::Exit
+    ) {
+        return StartOutcome::ChannelClosed;
+    }
+    if matches!(
+        emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
+        RuntimeStep::Exit
+    ) {
+        return StartOutcome::ChannelClosed;
+    }
+    StartOutcome::Done
 }
 
 async fn start_runtime(
@@ -942,29 +800,7 @@ async fn start_runtime(
         let message = runtime_cfg.startup_error.clone().unwrap_or_else(|| {
             "Chưa tìm thấy cấu hình kết nối. Bạn vui lòng kiểm tra lại tệp .env trước khi bấm Bắt đầu.".to_string()
         });
-        if matches!(
-            emit_ui_event(
-                event_tx,
-                wake,
-                UiRuntimeEvent::Notice {
-                    run_id: Some(run_id),
-                    notice: NoticeBanner {
-                        kind: NoticeKind::Error,
-                        message,
-                    },
-                },
-            ),
-            RuntimeStep::Exit
-        ) {
-            return StartOutcome::ChannelClosed;
-        }
-        if matches!(
-            emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
-            RuntimeStep::Exit
-        ) {
-            return StartOutcome::ChannelClosed;
-        }
-        return StartOutcome::Done;
+        return emit_startup_error_and_stopped(event_tx, wake, run_id, message);
     };
 
     let (audio_tx, audio_rx) = mpsc::channel::<AudioEvent>(MEDIA_CHANNEL_CAPACITY);
@@ -985,75 +821,33 @@ async fn start_runtime(
                 match res {
                     Ok(Ok(engine)) => break engine,
                     Ok(Err(err)) => {
-                        if matches!(
-                            emit_ui_event(
-                                event_tx,
-                                wake,
-                                UiRuntimeEvent::Notice {
-                                    run_id: Some(run_id),
-                                    notice: NoticeBanner {
-                                        kind: NoticeKind::Error,
-                                        message: err.to_string(),
-                                    },
-                                },
-                            ),
-                            RuntimeStep::Exit
-                        ) {
-                            return StartOutcome::ChannelClosed;
-                        }
-                        if matches!(
-                            emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
-                            RuntimeStep::Exit
-                        ) {
-                            return StartOutcome::ChannelClosed;
-                        }
-                        return StartOutcome::Done;
+                        return emit_startup_error_and_stopped(
+                            event_tx,
+                            wake,
+                            run_id,
+                            err.to_string(),
+                        );
                     }
                     Err(join_err) => {
-                        if matches!(
-                            emit_ui_event(
-                                event_tx,
-                                wake,
-                                UiRuntimeEvent::Notice {
-                                    run_id: Some(run_id),
-                                    notice: NoticeBanner {
-                                        kind: NoticeKind::Error,
-                                        message: format!("Không thể khởi tạo thiết bị âm thanh: {join_err}"),
-                                    },
-                                },
-                            ),
-                            RuntimeStep::Exit
-                        ) {
-                            return StartOutcome::ChannelClosed;
-                        }
-                        if matches!(
-                            emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
-                            RuntimeStep::Exit
-                        ) {
-                            return StartOutcome::ChannelClosed;
-                        }
-                        return StartOutcome::Done;
+                        return emit_startup_error_and_stopped(
+                            event_tx,
+                            wake,
+                            run_id,
+                            format!("Không thể khởi tạo thiết bị âm thanh: {join_err}"),
+                        );
                     }
                 }
             }
             cmd = cmd_rx.recv() => match cmd {
                 None => {
-                    tokio::spawn(async move {
-                        if let Ok(Ok(engine)) = audio_join.await {
-                            let _ = tokio::task::spawn_blocking(move || engine.stop()).await;
-                        }
-                    });
+                    spawn_stop_pending_audio(audio_join);
                     return StartOutcome::ChannelClosed;
                 }
                 Some(ControllerCommand::SetMicMuted(m)) => {
                     mic_muted = m;
                 }
                 Some(ControllerCommand::Stop { run_id: stop_id }) if stop_id == run_id => {
-                    tokio::spawn(async move {
-                        if let Ok(Ok(engine)) = audio_join.await {
-                            let _ = tokio::task::spawn_blocking(move || engine.stop()).await;
-                        }
-                    });
+                    spawn_stop_pending_audio(audio_join);
                     if matches!(
                         emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
                         RuntimeStep::Exit
@@ -1063,11 +857,7 @@ async fn start_runtime(
                     return StartOutcome::Done;
                 }
                 Some(ControllerCommand::Start { run_id: new_id, mic_muted: new_muted }) => {
-                    tokio::spawn(async move {
-                        if let Ok(Ok(engine)) = audio_join.await {
-                            let _ = tokio::task::spawn_blocking(move || engine.stop()).await;
-                        }
-                    });
+                    spawn_stop_pending_audio(audio_join);
                     if matches!(
                         emit_ui_event(event_tx, wake, UiRuntimeEvent::Stopped { run_id }),
                         RuntimeStep::Exit
@@ -1164,44 +954,12 @@ async fn start_runtime(
             }
             (Some(engine), true)
         }
-        Ok(Err(err)) => {
-            let notice_step = emit_ui_event(
-                event_tx,
-                wake,
-                UiRuntimeEvent::Notice {
-                    run_id: Some(run_id),
-                    notice: NoticeBanner {
-                        kind: NoticeKind::Warning,
-                        message: err.to_string(),
-                    },
-                },
-            );
-            let screen_step = if matches!(notice_step, RuntimeStep::Exit) {
-                RuntimeStep::Exit
-            } else {
-                emit_ui_event(
-                    event_tx,
-                    wake,
-                    UiRuntimeEvent::ScreenStateChanged {
-                        run_id,
-                        active: false,
-                    },
-                )
+        err_res => {
+            let message = match err_res {
+                Ok(Err(err)) => err.to_string(),
+                Err(join_err) => format!("Chưa bật được chia sẻ màn hình: {join_err}"),
+                Ok(Ok(_)) => unreachable!(),
             };
-            if matches!(screen_step, RuntimeStep::Exit) {
-                let _ = tokio::time::timeout(
-                    MEDIA_STOP_TIMEOUT,
-                    tokio::task::spawn_blocking(move || {
-                        cursor_tracker.stop();
-                        audio.stop();
-                    }),
-                )
-                .await;
-                return StartOutcome::ChannelClosed;
-            }
-            (None, false)
-        }
-        Err(join_err) => {
             let notice_step = emit_ui_event(
                 event_tx,
                 wake,
@@ -1209,7 +967,7 @@ async fn start_runtime(
                     run_id: Some(run_id),
                     notice: NoticeBanner {
                         kind: NoticeKind::Warning,
-                        message: format!("Chưa bật được chia sẻ màn hình: {join_err}"),
+                        message,
                     },
                 },
             );
@@ -1274,8 +1032,6 @@ async fn start_runtime(
         cursor_tracker,
         cursor_rx,
         avatar_state_rx: runtime_cfg.avatar_state_tx.as_ref().map(|tx| tx.subscribe()),
-        last_level: 0.0,
-        last_level_at: None,
         screen_off_sentinel: None,
     }))
 }
@@ -1333,6 +1089,8 @@ async fn teardown_active(rt: ActiveRuntime) {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -1349,49 +1107,6 @@ mod tests {
             format_go_away_notice(None),
             "Cuộc trò chuyện sắp tự làm mới..."
         );
-    }
-
-    #[test]
-    fn should_emit_input_level_throttles_and_allows_zero_drop() {
-        let t0 = Instant::now();
-
-        // First emission with tiny delta is ignored
-        assert!(!should_emit_input_level(0.0, None, 0.01, t0));
-
-        // First emission with >= 0.015 delta is emitted
-        assert!(should_emit_input_level(0.0, None, 0.2, t0));
-
-        // < 50 ms ignored even with large delta
-        assert!(!should_emit_input_level(
-            0.2,
-            Some(t0),
-            0.8,
-            t0 + Duration::from_millis(30)
-        ));
-
-        // >= 50 ms but tiny delta (< 0.015) is ignored
-        assert!(!should_emit_input_level(
-            0.2,
-            Some(t0),
-            0.21,
-            t0 + Duration::from_millis(60)
-        ));
-
-        // >= 50 ms and >= 0.015 delta is emitted
-        assert!(should_emit_input_level(
-            0.2,
-            Some(t0),
-            0.25,
-            t0 + Duration::from_millis(60)
-        ));
-
-        // Immediate drop to 0.0 is always emitted even < 50 ms
-        assert!(should_emit_input_level(
-            0.2,
-            Some(t0),
-            0.0,
-            t0 + Duration::from_millis(5)
-        ));
     }
 
     #[tokio::test]

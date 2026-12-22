@@ -42,11 +42,6 @@ pub fn create_transparent_wgpu_instance_with_backends() -> (wgpu::Instance, wgpu
     (wgpu::Instance::new(&desc), backends)
 }
 
-/// Create a `wgpu::Instance` configured for transparent window surfaces.
-pub fn create_transparent_wgpu_instance() -> wgpu::Instance {
-    create_transparent_wgpu_instance_with_backends().0
-}
-
 /// Select the best available composite alpha mode for transparent window presentation.
 pub fn select_transparent_alpha_mode(
     alpha_modes: &[wgpu::CompositeAlphaMode],
@@ -80,23 +75,6 @@ pub fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::Te
         }
     }
     formats.first().copied()
-}
-
-/// Compute the adaptive offscreen render target dimensions and blit filter radius.
-pub fn compute_vrm_offscreen_size(
-    base_w: u32,
-    base_h: u32,
-    pixels_per_point: f32,
-    max_tex_dim: u32,
-    ssaa_override: Option<u32>,
-) -> (u32, u32, f32) {
-    avatar_wgpu::compute_offscreen_size(
-        base_w,
-        base_h,
-        pixels_per_point,
-        max_tex_dim,
-        ssaa_override,
-    )
 }
 
 /// Native `wgpu` + `egui-wgpu` rendering engine for transparent desktop windows.
@@ -292,18 +270,6 @@ impl NativeRenderer {
             avatar_pipeline,
             egui_renderer,
         })
-    }
-
-    pub fn surface_format(&self) -> wgpu::TextureFormat {
-        self.surface_config.format
-    }
-
-    pub fn alpha_mode(&self) -> wgpu::CompositeAlphaMode {
-        self.surface_config.alpha_mode
-    }
-
-    pub fn size_px(&self) -> (u32, u32) {
-        (self.surface_config.width, self.surface_config.height)
     }
 
     pub fn cached_avatar_model_id(&self) -> Option<u64> {
@@ -520,51 +486,5 @@ mod tests {
             Some(wgpu::TextureFormat::Bgra8UnormSrgb)
         );
         assert_eq!(select_surface_format(&[]), None);
-    }
-
-    #[test]
-    fn compute_vrm_offscreen_size_cases() {
-        // Low-DPI small viewport -> 2x SSAA with 0.5 filter radius
-        assert_eq!(
-            compute_vrm_offscreen_size(260, 320, 1.0, 2048, None),
-            (520, 640, 0.5)
-        );
-        // HiDPI viewport -> 1x with crisp 0.0 filter radius
-        assert_eq!(
-            compute_vrm_offscreen_size(520, 640, 2.0, 2048, None),
-            (520, 640, 0.0)
-        );
-        // Large viewport -> 1x with crisp 0.0 filter radius
-        assert_eq!(
-            compute_vrm_offscreen_size(1000, 1200, 1.0, 2048, None),
-            (1000, 1200, 0.0)
-        );
-        // Explicit override Some(1) / Some(2)
-        assert_eq!(
-            compute_vrm_offscreen_size(260, 320, 1.0, 2048, Some(1)),
-            (260, 320, 0.0)
-        );
-        assert_eq!(
-            compute_vrm_offscreen_size(520, 640, 2.0, 2048, Some(2)),
-            (1040, 1280, 0.5)
-        );
-        // Clamping to max_tex_dim
-        assert_eq!(
-            compute_vrm_offscreen_size(600, 700, 1.0, 1024, Some(2)),
-            (1024, 1024, 0.5)
-        );
-        assert_eq!(
-            compute_vrm_offscreen_size(1500, 1500, 1.0, 1024, None),
-            (1024, 1024, 0.0)
-        );
-        // Non-finite ppp & zero dimensions
-        assert_eq!(
-            compute_vrm_offscreen_size(260, 320, f32::NAN, 2048, None),
-            (520, 640, 0.5)
-        );
-        assert_eq!(
-            compute_vrm_offscreen_size(0, 0, 1.0, 2048, None),
-            (2, 2, 0.5)
-        );
     }
 }

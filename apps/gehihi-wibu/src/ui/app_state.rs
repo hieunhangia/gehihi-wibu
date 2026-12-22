@@ -25,13 +25,12 @@ pub struct AvatarAppState {
     controller_tx: Option<mpsc::UnboundedSender<ControllerCommand>>,
     current_run_id: u64,
     ui_state: DesktopUiState,
-    input_level: f32,
     notice: Option<NoticeBanner>,
-    web_search_enabled: bool,
     avatar_animator: AvatarAnimator,
     avatar_pose: AvatarPose,
     avatar_anchor: AvatarAnchor,
     avatar_backend: Option<AvatarBackend>,
+    #[cfg(test)]
     vrma_library: Arc<VrmaLibrary>,
     window_scale: theme::WindowScalePreset,
     display_scale: f32,
@@ -62,6 +61,7 @@ impl AvatarAppState {
             active: true,
         });
         let avatar_pose = avatar_animator.pose();
+        #[cfg(test)]
         let mut vrma_library = Arc::new(VrmaLibrary::new());
         let mut avatar_backend = None;
 
@@ -77,7 +77,11 @@ impl AvatarAppState {
                         (dir, Arc::new(lib))
                     }
                 };
-                vrma_library = loaded_vrma;
+                #[cfg(test)]
+                {
+                    vrma_library = Arc::clone(&loaded_vrma);
+                }
+                let vrma_library = loaded_vrma;
 
                 match catalog.resolve_selected_entry(
                     runtime_cfg.avatar_config.avatar_model.as_deref(),
@@ -103,6 +107,7 @@ impl AvatarAppState {
                                     model,
                                     &avatar_pose,
                                     &vrma_library,
+                                    theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT,
                                 ));
                             }
                         }
@@ -156,13 +161,12 @@ impl AvatarAppState {
             controller_tx: None,
             current_run_id: 0,
             ui_state: DesktopUiState::default(),
-            input_level: 0.0,
             notice,
-            web_search_enabled: false,
             avatar_animator,
             avatar_pose,
             avatar_anchor: AvatarAnchor::TopRight,
             avatar_backend,
+            #[cfg(test)]
             vrma_library,
             window_scale: theme::WindowScalePreset::OneX,
             display_scale: 1.0,
@@ -181,12 +185,7 @@ impl AvatarAppState {
 
     pub fn set_avatar_anchor(&mut self, anchor: AvatarAnchor) {
         self.avatar_anchor = anchor;
-        if self.ui_state.connection == ConnectionPhase::Active
-            && let Some(sample) = self.last_global_cursor_sample
-            && sample.window_rect.is_none()
-        {
-            self.apply_global_cursor_sample(sample);
-        }
+        self.reapply_anchored_cursor_if_needed();
     }
 
     pub fn set_display_scale(&mut self, scale: f32) {
@@ -198,16 +197,7 @@ impl AvatarAppState {
             return;
         }
         self.display_scale = clamped;
-        if self.ui_state.connection == ConnectionPhase::Active
-            && let Some(sample) = self.last_global_cursor_sample
-            && sample.window_rect.is_none()
-        {
-            self.apply_global_cursor_sample(sample);
-        }
-    }
-
-    pub fn display_scale(&self) -> f32 {
-        self.display_scale
+        self.reapply_anchored_cursor_if_needed();
     }
 
     pub fn window_scale(&self) -> theme::WindowScalePreset {
@@ -219,56 +209,35 @@ impl AvatarAppState {
         (w as f32, h as f32)
     }
 
-    pub fn cycle_window_scale(&mut self) -> theme::WindowScalePreset {
-        self.window_scale = self.window_scale.next();
-        if self.ui_state.connection == ConnectionPhase::Active
-            && let Some(sample) = self.last_global_cursor_sample
-            && sample.window_rect.is_none()
-        {
-            self.apply_global_cursor_sample(sample);
-        }
-        self.window_scale
-    }
-
-    pub fn set_avatar_model(&mut self, model: Arc<AvatarModel>) {
-        let mut rig = AvatarRig::new(&model);
-        rig.set_vrma_library(Arc::clone(&self.vrma_library));
+    fn window_aspect(&self) -> f32 {
         let (w, h) = self.window_size_logical();
-        let aspect = if h > 0.0 {
+        if h > 0.0 {
             w / h
         } else {
             theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT
-        };
-        let _ = rig.evaluate(&model, &self.avatar_pose, 1.0 / 60.0, aspect);
-        self.avatar_backend = Some(AvatarBackend {
-            model,
-            rig: Box::new(rig),
-        });
-    }
-
-    pub fn avatar_pose(&self) -> AvatarPose {
-        self.avatar_pose
-    }
-
-    pub fn hud_view_state(
-        &self,
-        show_corner_button: bool,
-        focus_text_input: bool,
-        ime_preedit_active: bool,
-    ) -> HudViewState<'_> {
-        let status = self.ui_state.derive_status();
-        HudViewState {
-            status_kind: status.kind,
-            status_tone: status.tone,
-            connection: self.ui_state.connection,
-            mic_muted: self.ui_state.mic_muted,
-            notice: self.notice.as_ref(),
-            window_scale: self.window_scale,
-            show_corner_button,
-            text_input_open: self.text_input_open,
-            focus_text_input,
-            ime_preedit_active,
         }
+    }
+
+    pub fn cycle_window_scale(&mut self) -> theme::WindowScalePreset {
+        self.window_scale = self.window_scale.next();
+        self.reapply_anchored_cursor_if_needed();
+        self.window_scale
+    }
+
+    #[cfg(test)]
+    fn set_avatar_model(&mut self, model: Arc<AvatarModel>) {
+        let aspect = self.window_aspect();
+        self.avatar_backend = Some(build_avatar_backend(
+            model,
+            &self.avatar_pose,
+            &self.vrma_library,
+            aspect,
+        ));
+    }
+
+    #[cfg(test)]
+    fn avatar_pose(&self) -> AvatarPose {
+        self.avatar_pose
     }
 
     pub fn hud_view_state_and_draft_mut(
@@ -353,7 +322,6 @@ impl AvatarAppState {
                 self.current_run_id = self.current_run_id.wrapping_add(1);
                 let run_id = self.current_run_id;
                 self.notice = None;
-                self.input_level = 0.0;
                 self.ui_state.on_connect_started();
 
                 if tx
@@ -373,7 +341,6 @@ impl AvatarAppState {
             }
             ConnectionPhase::Connecting | ConnectionPhase::Active => {
                 self.ui_state.on_stopping();
-                self.input_level = 0.0;
                 if let Some(tx) = self.controller_tx.as_ref() {
                     let _ = tx.send(ControllerCommand::Stop {
                         run_id: self.current_run_id,
@@ -391,9 +358,6 @@ impl AvatarAppState {
         }
         let next_muted = !self.ui_state.mic_muted;
         self.ui_state.on_mic_muted_changed(next_muted);
-        if next_muted {
-            self.input_level = 0.0;
-        }
         if let Some(tx) = self.controller_tx.as_ref() {
             let _ = tx.send(ControllerCommand::SetMicMuted(next_muted));
         }
@@ -422,11 +386,13 @@ impl AvatarAppState {
         std::mem::take(&mut self.focus_text_input_requested)
     }
 
-    pub fn text_draft(&self) -> &str {
+    #[cfg(test)]
+    fn text_draft(&self) -> &str {
         &self.text_draft
     }
 
-    pub fn text_draft_mut(&mut self) -> &mut String {
+    #[cfg(test)]
+    fn text_draft_mut(&mut self) -> &mut String {
         &mut self.text_draft
     }
 
@@ -498,12 +464,7 @@ impl AvatarAppState {
         });
         self.last_tick = Some(now);
         self.avatar_pose = self.avatar_animator.step(dt);
-        let (w, h) = self.window_size_logical();
-        let aspect = if h > 0.0 {
-            w / h
-        } else {
-            theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT
-        };
+        let aspect = self.window_aspect();
         if let Some(backend) = &mut self.avatar_backend {
             let _ = backend
                 .rig
@@ -535,18 +496,10 @@ impl AvatarAppState {
 
     pub fn handle_runtime_event(&mut self, event: UiRuntimeEvent) {
         match event {
-            UiRuntimeEvent::ControllerReady(tx) => {
-                self.controller_tx = Some(tx);
-            }
-            UiRuntimeEvent::SessionReady {
-                run_id,
-                web_search_enabled,
-                ..
-            } => {
+            UiRuntimeEvent::SessionReady { run_id } => {
                 if run_id != self.current_run_id {
                     return;
                 }
-                self.web_search_enabled = web_search_enabled;
                 self.ui_state.on_ready();
                 self.sync_animator_activity();
             }
@@ -604,16 +557,6 @@ impl AvatarAppState {
                 self.ui_state.on_barge_in_changed(active);
                 self.sync_animator_activity();
             }
-            UiRuntimeEvent::InputLevel { run_id, level } => {
-                if run_id != self.current_run_id {
-                    return;
-                }
-                self.input_level = if self.ui_state.mic_muted {
-                    0.0
-                } else {
-                    level.clamp(0.0, 1.0)
-                };
-            }
             UiRuntimeEvent::OutputLipSync { run_id, sample } => {
                 if run_id != self.current_run_id {
                     return;
@@ -657,7 +600,6 @@ impl AvatarAppState {
                 if run_id != self.current_run_id {
                     return;
                 }
-                self.input_level = 0.0;
                 self.last_global_cursor_at = None;
                 self.last_global_cursor_sample = None;
                 self.ui_state.on_stopped();
@@ -669,15 +611,18 @@ impl AvatarAppState {
 
     fn avatar_eye_viewport_uv(&self) -> (f32, f32) {
         if let Some(backend) = &self.avatar_backend {
-            let (w, h) = self.window_size_logical();
-            let aspect = if h > 0.0 {
-                w / h
-            } else {
-                theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT
-            };
-            backend.model.framing.eye_viewport_uv(aspect)
+            backend.model.framing.eye_viewport_uv(self.window_aspect())
         } else {
             DEFAULT_EYE_VIEWPORT_UV
+        }
+    }
+
+    fn reapply_anchored_cursor_if_needed(&mut self) {
+        if self.ui_state.connection == ConnectionPhase::Active
+            && let Some(sample) = self.last_global_cursor_sample
+            && sample.window_rect.is_none()
+        {
+            self.apply_global_cursor_sample(sample);
         }
     }
 
@@ -730,15 +675,11 @@ fn build_avatar_backend(
     model: Arc<AvatarModel>,
     pose: &AvatarPose,
     vrma_library: &Arc<VrmaLibrary>,
+    aspect: f32,
 ) -> AvatarBackend {
     let mut rig = AvatarRig::new(&model);
     rig.set_vrma_library(Arc::clone(vrma_library));
-    let _ = rig.evaluate(
-        &model,
-        pose,
-        1.0 / 60.0,
-        theme::WINDOW_WIDTH / theme::WINDOW_HEIGHT,
-    );
+    let _ = rig.evaluate(&model, pose, 1.0 / 60.0, aspect);
     AvatarBackend {
         model,
         rig: Box::new(rig),
@@ -878,14 +819,9 @@ mod tests {
 
     fn activate_test_app(app: &mut AvatarAppState) {
         let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel();
-        app.handle_runtime_event(UiRuntimeEvent::ControllerReady(cmd_tx));
+        app.set_controller_sender(cmd_tx);
         app.toggle_session();
-        app.handle_runtime_event(UiRuntimeEvent::SessionReady {
-            run_id: 1,
-            model: "m".to_string(),
-            voice: "v".to_string(),
-            web_search_enabled: false,
-        });
+        app.handle_runtime_event(UiRuntimeEvent::SessionReady { run_id: 1 });
     }
 
     #[test]
@@ -907,7 +843,7 @@ mod tests {
         let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
 
-        app.handle_runtime_event(UiRuntimeEvent::ControllerReady(cmd_tx));
+        app.set_controller_sender(cmd_tx);
 
         // Start session -> Connecting, bumps run_id = 1, sends Start command
         app.toggle_session();
@@ -927,24 +863,12 @@ mod tests {
         }
 
         // Stale event from run_id = 99 must be ignored
-        app.handle_runtime_event(UiRuntimeEvent::SessionReady {
-            run_id: 99,
-            model: "m".to_string(),
-            voice: "v".to_string(),
-            web_search_enabled: true,
-        });
+        app.handle_runtime_event(UiRuntimeEvent::SessionReady { run_id: 99 });
         assert_eq!(app.ui_state.connection, ConnectionPhase::Connecting);
-        assert!(!app.web_search_enabled);
 
         // Matching SessionReady -> Active
-        app.handle_runtime_event(UiRuntimeEvent::SessionReady {
-            run_id: 1,
-            model: "m".to_string(),
-            voice: "v".to_string(),
-            web_search_enabled: true,
-        });
+        app.handle_runtime_event(UiRuntimeEvent::SessionReady { run_id: 1 });
         assert_eq!(app.ui_state.connection, ConnectionPhase::Active);
-        assert!(app.web_search_enabled);
         assert_eq!(app.ui_state.derive_status().kind, UiStatusKind::Listening);
 
         // ToolRunning activity displays tool label
@@ -1884,7 +1808,7 @@ mod tests {
         let mut app = AvatarAppState::new(test_runtime_cfg(&tmp.path, None));
         app.notice = None;
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
-        app.handle_runtime_event(UiRuntimeEvent::ControllerReady(cmd_tx));
+        app.set_controller_sender(cmd_tx);
 
         // Blank draft is a no-op
         *app.text_draft_mut() = "   \n\t  ".to_string();
@@ -1908,12 +1832,7 @@ mod tests {
         assert!(cmd_rx.try_recv().is_err());
 
         // Active sends trimmed text, clears draft, clears Info notice, requests focus
-        app.handle_runtime_event(UiRuntimeEvent::SessionReady {
-            run_id: 1,
-            model: "m".to_string(),
-            voice: "v".to_string(),
-            web_search_enabled: false,
-        });
+        app.handle_runtime_event(UiRuntimeEvent::SessionReady { run_id: 1 });
         app.submit_text_draft();
         assert!(app.text_draft().is_empty());
         assert!(app.notice.is_none());
