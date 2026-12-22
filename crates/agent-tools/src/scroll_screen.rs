@@ -7,7 +7,7 @@ use desktop_io::control::{
     DEFAULT_VLM_JPEG_QUALITY, DEFAULT_VLM_MAX_DIMENSION, MAX_SCROLL_TICKS, NormalizedPoint,
     PointerPort, ScreenSnapshotPort, ScrollDirection,
 };
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 use vlm_client::GroundingPoint;
 
@@ -124,7 +124,6 @@ impl Tool for ScrollScreenTool {
                 "properties": properties,
                 "required": ["direction"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -450,7 +449,6 @@ mod tests {
             Arc::new(MockPointer::ok()),
         );
         let decl_without = without.declaration();
-        assert_eq!(decl_without.behavior, Some(FunctionBehavior::Blocking));
         assert_eq!(decl_without.parameters["required"], json!(["direction"]));
         let props_without = decl_without.parameters["properties"].as_object().unwrap();
         assert!(props_without.contains_key("direction"));

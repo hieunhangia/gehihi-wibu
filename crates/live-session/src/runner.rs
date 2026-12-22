@@ -294,6 +294,10 @@ async fn sleep_until_opt(deadline: Option<Instant>) {
     }
 }
 
+fn expects_model_followup(scheduling: Option<FunctionResponseScheduling>) -> bool {
+    !matches!(scheduling, Some(FunctionResponseScheduling::Silent))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_tool_execution(
     call: FunctionCall,
@@ -666,6 +670,7 @@ async fn run_session_inner(
                     if let Some(sig) = entry.signature {
                         let _ = session_guard.after_call(sig, false, None);
                     }
+                    let followup = expects_model_followup(entry.scheduling);
                     let payload = FunctionResponsePayload {
                         id: entry.call.id,
                         name: entry.call.name,
@@ -698,15 +703,18 @@ async fn run_session_inner(
                             immediate_first_attempt: false,
                             emit_error_if_unresumable: true,
                         }
-                    } else if !flush_activity(&mut session_state, event_tx).await {
-                        LoopStep::Break
-                    } else if session_state.should_reconnect_for_go_away() {
-                        LoopStep::Reconnect {
-                            immediate_first_attempt: true,
-                            emit_error_if_unresumable: true,
-                        }
                     } else {
-                        LoopStep::Continue
+                        session_state.on_tool_response_sent(followup);
+                        if !flush_activity(&mut session_state, event_tx).await {
+                            LoopStep::Break
+                        } else if session_state.should_reconnect_for_go_away() {
+                            LoopStep::Reconnect {
+                                immediate_first_attempt: true,
+                                emit_error_if_unresumable: true,
+                            }
+                        } else {
+                            LoopStep::Continue
+                        }
                     }
                 } else {
                     LoopStep::Continue
@@ -728,6 +736,7 @@ async fn run_session_inner(
                                     inject_guardrail_warning(&mut msg.payload.response, warning);
                                 }
                                 let tool_name = msg.payload.name.clone();
+                                let followup = expects_model_followup(msg.payload.scheduling);
                                 let write_res = if let Some(tx) = active_tx.as_mut() {
                                     match send_post_action_frame_if_allowed(
                                         tx,
@@ -748,6 +757,7 @@ async fn run_session_inner(
 
                                 match write_res {
                                     Ok(()) => {
+                                        session_state.on_tool_response_sent(followup);
                                         if let Some(message) = msg.error_notice
                                             && !emit_event(
                                                 event_tx,
@@ -788,6 +798,7 @@ async fn run_session_inner(
                             {
                                 inject_guardrail_warning(&mut msg.payload.response, warning);
                             }
+                            let followup = expects_model_followup(msg.payload.scheduling);
                             let write_res = if let Some(tx) = active_tx.as_mut() {
                                 match send_post_action_frame_if_allowed(
                                     tx,
@@ -808,6 +819,7 @@ async fn run_session_inner(
 
                             match write_res {
                                 Ok(()) => {
+                                    session_state.on_tool_response_sent(followup);
                                     if session_state.should_reconnect_for_go_away() {
                                         LoopStep::Reconnect {
                                             immediate_first_attempt: true,
@@ -982,6 +994,7 @@ async fn handle_command(
             if trimmed.is_empty() {
                 Ok(())
             } else {
+                session_state.clear_pending_tool_followup();
                 session_guard.on_user_input();
                 send_with_timeout(tx.send_text(trimmed)).await
             }
@@ -1045,6 +1058,7 @@ async fn handle_command(
             if let Some(sig) = entry.signature {
                 let _ = session_guard.after_call(sig, false, None);
             }
+            let followup = expects_model_followup(entry.scheduling);
             let payload = FunctionResponsePayload {
                 id: entry.call.id,
                 name: entry.call.name,
@@ -1060,6 +1074,9 @@ async fn handle_command(
                 scheduling: entry.scheduling,
             };
             let res = send_with_timeout(tx.send_tool_response(&[payload])).await;
+            if res.is_ok() {
+                session_state.on_tool_response_sent(followup);
+            }
             if !flush_activity(session_state, event_tx).await {
                 return LoopStep::Break;
             }
@@ -1098,6 +1115,7 @@ async fn handle_command(
                 });
             }
             session_state.clear_all_tools();
+            session_state.clear_pending_tool_followup();
             session_guard.on_user_input();
             let res = if cancelled_responses.is_empty() {
                 Ok(())
@@ -1180,6 +1198,7 @@ async fn handle_gemini_events(
             }
             GeminiEvent::InputTranscript { text } => {
                 if !text.trim().is_empty() {
+                    session_state.clear_pending_tool_followup();
                     session_guard.on_user_input();
                 }
             }
@@ -1192,7 +1211,9 @@ async fn handle_gemini_events(
             }
             GeminiEvent::TurnComplete => {
                 session_state.on_turn_complete();
-                session_guard.on_turn_complete(session_state.active_tool_count());
+                if !session_state.has_pending_tool_followup() {
+                    session_guard.on_turn_complete(session_state.active_tool_count());
+                }
                 if !emit_event(event_tx, SessionEvent::TurnComplete).await {
                     return LoopStep::Break;
                 }
@@ -1305,14 +1326,20 @@ async fn handle_gemini_events(
 
                 if !blocked_responses.is_empty()
                     && let Some(tx) = active_tx.as_mut()
-                    && let Err(err) =
-                        send_with_timeout(tx.send_tool_response(&blocked_responses)).await
                 {
-                    tracing::warn!(error = %err, "Failed to send blocked toolResponse to Gemini");
-                    return LoopStep::Reconnect {
-                        immediate_first_attempt: false,
-                        emit_error_if_unresumable: true,
-                    };
+                    let any_followup = blocked_responses
+                        .iter()
+                        .any(|r| expects_model_followup(r.scheduling));
+                    if let Err(err) =
+                        send_with_timeout(tx.send_tool_response(&blocked_responses)).await
+                    {
+                        tracing::warn!(error = %err, "Failed to send blocked toolResponse to Gemini");
+                        return LoopStep::Reconnect {
+                            immediate_first_attempt: false,
+                            emit_error_if_unresumable: true,
+                        };
+                    }
+                    session_state.on_tool_response_sent(any_followup);
                 }
             }
             GeminiEvent::ToolCallCancellation { ids } => {
@@ -1512,7 +1539,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     use super::*;
-    use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration, ThinkingLevel};
+    use gemini_live::protocol::{FunctionDeclaration, ThinkingLevel};
     use crate::tool::{BoxFuture, Tool, ToolOutcome};
 
     fn test_session_config(ws_url: String) -> GeminiSessionConfig {
@@ -1565,7 +1592,6 @@ mod tests {
                 name: self.name.to_string(),
                 description: "mock tool".to_string(),
                 parameters: json!({ "type": "object", "properties": {} }),
-                behavior: Some(FunctionBehavior::NonBlocking),
             }
         }
 
@@ -2508,11 +2534,10 @@ mod tests {
                         },
                         "required": ["mode"]
                     }),
-                    behavior: Some(FunctionBehavior::NonBlocking),
                 }
             }
 
-            fn non_blocking_scheduling(&self) -> FunctionResponseScheduling {
+            fn response_scheduling(&self) -> FunctionResponseScheduling {
                 FunctionResponseScheduling::Silent
             }
 
@@ -2677,7 +2702,6 @@ mod tests {
                     name: self.name.to_string(),
                     description: "visual tool".to_string(),
                     parameters: json!({ "type": "object", "properties": {} }),
-                    behavior: Some(FunctionBehavior::NonBlocking),
                 }
             }
 
@@ -2942,7 +2966,6 @@ mod tests {
                     name: self.name.to_string(),
                     description: "counting tool".to_string(),
                     parameters: json!({ "type": "object", "properties": {} }),
-                    behavior: Some(FunctionBehavior::NonBlocking),
                 }
             }
 
@@ -3207,7 +3230,6 @@ mod tests {
                     name: "gated_tool".to_string(),
                     description: "gated".to_string(),
                     parameters: json!({ "type": "object", "properties": {} }),
-                    behavior: Some(FunctionBehavior::Blocking),
                 }
             }
             fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
@@ -3373,7 +3395,6 @@ mod tests {
                     name: "slow_tool".to_string(),
                     description: "slow".to_string(),
                     parameters: json!({ "type": "object", "properties": {} }),
-                    behavior: Some(FunctionBehavior::Blocking),
                 }
             }
             fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
@@ -3451,5 +3472,155 @@ mod tests {
             val["toolResponse"]["functionResponses"][0]["response"]["policy"]["action"],
             "cancelled_by_user"
         );
+    }
+
+    #[tokio::test]
+    async fn filler_turn_complete_does_not_reset_guard_when_tool_followup_is_pending() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FastNonBlockingTool(Arc<AtomicUsize>);
+        impl Tool for FastNonBlockingTool {
+            fn name(&self) -> &'static str {
+                "fast_nb"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "fast_nb".to_string(),
+                    description: "fast non-blocking".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    ToolOutcome::ok(json!({ "ok": true }))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let exec_count_srv = Arc::clone(&exec_count);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _setup = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into()))
+                .await
+                .unwrap();
+
+            // 1. Model starts filler speech AND emits a non-blocking tool call
+            ws.send(Message::Text(
+                json!({
+                    "serverContent": {
+                        "modelTurn": {
+                            "parts": [{ "text": "Đợi em xíu, em đang mở nè!" }]
+                        }
+                    },
+                    "toolCall": {
+                        "functionCalls": [{ "id": "nb-1", "name": "fast_nb", "args": {} }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Wait for toolResponse (sent while filler speech turn is still in progress)
+            let r1: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            assert_eq!(r1["toolResponse"]["functionResponses"][0]["id"], "nb-1");
+            assert_eq!(
+                r1["toolResponse"]["functionResponses"][0]["response"]["ok"],
+                true
+            );
+            assert_eq!(
+                r1["toolResponse"]["functionResponses"][0]["scheduling"],
+                "WHEN_IDLE"
+            );
+
+            // 2. Filler turn finishes AFTER toolResponse was already sent
+            ws.send(Message::Text(
+                json!({ "serverContent": { "turnComplete": true } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 3. On the follow-up turn, model tries to call another tool past max_tool_calls_per_turn=1.
+            // Because pending_tool_followup kept SessionGuard from resetting on filler TurnComplete,
+            // this second call MUST be blocked with budget_exhausted.
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [{ "id": "nb-2", "name": "fast_nb", "args": {} }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let r2: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            assert_eq!(r2["toolResponse"]["functionResponses"][0]["id"], "nb-2");
+            assert_eq!(
+                r2["toolResponse"]["functionResponses"][0]["response"]["guardrail"]["action"],
+                "stop"
+            );
+            assert_eq!(
+                r2["toolResponse"]["functionResponses"][0]["response"]["guardrail"]["reason"],
+                "budget_exhausted"
+            );
+            assert_eq!(exec_count_srv.load(Ordering::SeqCst), 1);
+
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(FastNonBlockingTool(Arc::clone(&exec_count)))
+            .unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                guard_config: SessionGuardConfig {
+                    max_tool_calls_per_turn: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(_)
+        ));
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::TurnComplete);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+        assert_eq!(exec_count.load(Ordering::SeqCst), 1);
     }
 }

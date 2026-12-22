@@ -124,6 +124,7 @@ pub struct SessionState {
     turn_in_progress: bool,
     interaction_in_progress: bool,
     pending_go_away_reconnect: bool,
+    pending_tool_followup: bool,
     screen_active: bool,
     active_tools: Vec<ActiveTool>,
     pending_approvals: Vec<PendingApprovalState>,
@@ -145,6 +146,7 @@ impl fmt::Debug for SessionState {
             .field("turn_in_progress", &self.turn_in_progress)
             .field("interaction_in_progress", &self.interaction_in_progress)
             .field("pending_go_away_reconnect", &self.pending_go_away_reconnect)
+            .field("pending_tool_followup", &self.pending_tool_followup)
             .field("screen_active", &self.screen_active)
             .field("active_tools_len", &self.active_tools.len())
             .field("last_emitted_activity", &self.last_emitted_activity)
@@ -165,6 +167,7 @@ impl SessionState {
             turn_in_progress: false,
             interaction_in_progress: false,
             pending_go_away_reconnect: false,
+            pending_tool_followup: false,
             screen_active,
             active_tools: Vec::new(),
             pending_approvals: Vec::new(),
@@ -220,7 +223,24 @@ impl SessionState {
         self.pending_approvals.clear();
     }
 
+    pub fn has_pending_tool_followup(&self) -> bool {
+        self.pending_tool_followup
+    }
+
+    pub fn on_tool_response_sent(&mut self, expects_model_followup: bool) {
+        if expects_model_followup && self.turn_in_progress {
+            self.pending_tool_followup = true;
+        }
+    }
+
+    pub fn clear_pending_tool_followup(&mut self) {
+        self.pending_tool_followup = false;
+    }
+
     pub fn on_model_output(&mut self) {
+        if !self.turn_in_progress {
+            self.pending_tool_followup = false;
+        }
         self.turn_in_progress = true;
     }
 
@@ -233,6 +253,7 @@ impl SessionState {
     pub fn on_interrupted(&mut self) {
         self.turn_in_progress = false;
         self.interaction_in_progress = false;
+        self.pending_tool_followup = false;
     }
 
     pub fn on_interaction_status(&mut self, status: InteractionStatus) {
@@ -269,6 +290,8 @@ impl SessionState {
             && !self.turn_in_progress
             && !self.interaction_in_progress
             && self.active_tools.is_empty()
+            && self.pending_approvals.is_empty()
+            && !self.pending_tool_followup
             && self.resumption_resumable
             && self.resumption_handle.is_some()
     }
@@ -296,6 +319,7 @@ impl SessionState {
                 .map(|pos| self.active_tools.remove(pos).run_id)
         });
 
+        self.pending_tool_followup = false;
         let run_id = self.alloc_tool_run_id();
         self.active_tools.push(ActiveTool {
             run_id,
@@ -354,6 +378,7 @@ impl SessionState {
         self.interaction_in_progress = false;
         self.resumption_resumable = false;
         self.pending_go_away_reconnect = false;
+        self.pending_tool_followup = false;
         self.reconnecting = true;
         Some(handle)
     }
@@ -623,5 +648,43 @@ mod tests {
                 "label": "Đang tra cứu..."
             })
         );
+    }
+
+    #[test]
+    fn pending_tool_followup_tracks_filler_turn_completion_and_go_away() {
+        let mut state = SessionState::new(true, true);
+        state.on_resumption_update(Some("handle-followup".to_string()), true);
+        assert_eq!(state.on_go_away(), GoAwayDecision::DeferReconnect);
+        assert!(!state.has_pending_tool_followup());
+
+        // Filler speech starts while tool runs
+        state.on_model_output();
+        let sgen = state.session_gen();
+        let t = state.start_tool(Some("c1".to_string()), "open_target", "Opening");
+        assert!(state.finish_tool(sgen, t.run_id));
+        state.on_tool_response_sent(true);
+        assert!(state.has_pending_tool_followup());
+
+        // Continuation audio chunks of the SAME filler turn must NOT clear pending_tool_followup
+        state.on_model_output();
+        assert!(state.has_pending_tool_followup());
+
+        // Filler TurnComplete ends turn_in_progress, but follow-up is still pending
+        state.on_turn_complete();
+        assert!(state.has_pending_tool_followup());
+        assert!(!state.should_reconnect_for_go_away());
+
+        // New follow-up model output (false -> true transition) clears pending_tool_followup
+        state.on_model_output();
+        assert!(!state.has_pending_tool_followup());
+        state.on_turn_complete();
+        assert!(state.should_reconnect_for_go_away());
+
+        // Silent tool response does NOT set pending_tool_followup
+        state.on_model_output();
+        state.on_tool_response_sent(false);
+        assert!(!state.has_pending_tool_followup());
+        state.on_turn_complete();
+        assert!(state.should_reconnect_for_go_away());
     }
 }

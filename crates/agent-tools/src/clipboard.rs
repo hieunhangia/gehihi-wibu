@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use desktop_io::typing::ClipboardPort;
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 
 pub const CLIPBOARD_TOOL_NAME: &str = "clipboard";
@@ -81,7 +81,6 @@ impl Tool for ClipboardTool {
                 },
                 "required": ["action"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -278,7 +277,6 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, CLIPBOARD_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::Blocking));
         assert_eq!(decl.parameters["type"], "object");
         assert_eq!(decl.parameters["required"], json!(["action"]));
 
@@ -296,7 +294,10 @@ mod tests {
 
         let mut reg = ToolRegistry::new();
         reg.register(tool).unwrap();
-        assert_eq!(reg.resolve_scheduling(CLIPBOARD_TOOL_NAME, None), None);
+        assert_eq!(
+            reg.resolve_scheduling(CLIPBOARD_TOOL_NAME, None),
+            Some(gemini_live::protocol::FunctionResponseScheduling::WhenIdle)
+        );
     }
 
     #[tokio::test]

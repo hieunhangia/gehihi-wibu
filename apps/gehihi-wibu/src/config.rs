@@ -569,7 +569,6 @@ mod tests {
             name: "search_web".to_string(),
             description: "desc".to_string(),
             parameters: json!({}),
-            behavior: None,
         });
 
         assert_eq!(session_cfg.ws_url, app_cfg.gemini_ws_url);

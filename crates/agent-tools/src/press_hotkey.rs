@@ -9,7 +9,7 @@ use crate::verification::{
 };
 use desktop_io::control::ScreenSnapshotPort;
 use desktop_io::typing::{KeyCombo, KeyboardPort};
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
 
 pub const PRESS_HOTKEY_TOOL_NAME: &str = "press_hotkey";
@@ -106,7 +106,6 @@ impl Tool for PressHotkeyTool {
                 },
                 "required": ["keys"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -294,7 +293,6 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, PRESS_HOTKEY_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::Blocking));
         assert_eq!(decl.parameters["type"], "object");
         assert_eq!(decl.parameters["required"], json!(["keys"]));
 
@@ -316,7 +314,10 @@ mod tests {
 
         let mut reg = ToolRegistry::new();
         reg.register(tool).unwrap();
-        assert_eq!(reg.resolve_scheduling(PRESS_HOTKEY_TOOL_NAME, None), None);
+        assert_eq!(
+            reg.resolve_scheduling(PRESS_HOTKEY_TOOL_NAME, None),
+            Some(gemini_live::protocol::FunctionResponseScheduling::WhenIdle)
+        );
     }
 
     #[tokio::test]

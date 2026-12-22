@@ -7,7 +7,7 @@ Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết
 - **Thoại 2 chiều & chia sẻ màn hình:** Giao tiếp giọng nói độ trễ thấp với Gemini 4 Live (hỗ trợ ngắt lời barge-in, chào theo khung giờ) cùng chia sẻ màn hình ~1 FPS trên Wayland, X11 và Windows.
 - **Âm thanh thuần Rust:** Khử tiếng vọng WebRTC AEC3 / NS / AGC2 (`sonora`) và biến đổi giọng anime thời gian thực (`Voice FX`).
 - **Nhân vật 3D VRM & PMX + `.vrma`:** Lớp phủ trong suốt `wgpu` + `egui` luôn nổi (`Always-on-Top` / `wlr-layer-shell`), hỗ trợ VRM 0.0/1.0, PMX 2.0/2.1, lip-sync, theo dõi con trỏ chuột và SpringBone có va chạm.
-- **Mở rộng Plugin Tool:** Kiến trúc 9 crates sạch sẽ với `Tool` / `ToolRegistry` (tích hợp sẵn `web_search`, `type_text`, `set_avatar_state`).
+- **Mở rộng Plugin Tool:** Kiến trúc 9 crates sạch sẽ với `Tool` / `ToolRegistry`; mọi tool chạy bất đồng bộ (`NON_BLOCKING`) để trợ lý vừa nói vừa làm (tích hợp sẵn `web_search`, điều khiển desktop/cửa sổ/hệ thống, `run_shell`, `file_ops`, và `set_avatar_state`).
 
 ## Khởi động nhanh
 

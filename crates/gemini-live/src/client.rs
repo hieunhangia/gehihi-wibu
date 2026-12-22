@@ -290,7 +290,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     use super::*;
-    use crate::protocol::{FunctionBehavior, FunctionCall, FunctionResponseScheduling};
+    use crate::protocol::{FunctionCall, FunctionResponseScheduling};
 
     fn test_session_config(ws_url: String) -> GeminiSessionConfig {
         GeminiSessionConfig {
@@ -304,7 +304,6 @@ mod tests {
                 name: "get_time".to_string(),
                 description: "Get current time".to_string(),
                 parameters: json!({ "type": "object" }),
-                behavior: Some(FunctionBehavior::Blocking),
             }],
             thinking_level: Some(ThinkingLevel::Low),
             proactive_video: true,
@@ -322,7 +321,6 @@ mod tests {
             name: "search_web".to_string(),
             description: "desc".to_string(),
             parameters: json!({}),
-            behavior: None,
         });
 
         let dbg = format!("{session_cfg:?}");

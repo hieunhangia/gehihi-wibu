@@ -1,8 +1,9 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 
 pub const WAIT_TOOL_NAME: &str = "wait";
@@ -14,12 +15,28 @@ pub const MAX_WAIT_MS: u64 = 10_000;
 const WAIT_SYSTEM_INSTRUCTION: &str = "\
 Use wait to pause briefly while an application or webpage loads before taking the next step.";
 
-#[derive(Debug, Default, Clone, Copy)]
-pub struct WaitTool;
+#[derive(Debug, Clone)]
+pub struct WaitTool {
+    exec_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for WaitTool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl WaitTool {
     pub fn new() -> Self {
-        Self
+        Self {
+            exec_lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
+    }
+
+    /// Share an execution mutex with other desktop-mutating tools so waits serialize cleanly.
+    pub fn with_exec_lock(mut self, exec_lock: Arc<tokio::sync::Mutex<()>>) -> Self {
+        self.exec_lock = exec_lock;
+        self
     }
 }
 
@@ -48,7 +65,6 @@ impl Tool for WaitTool {
                 },
                 "required": ["duration_ms"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -78,6 +94,7 @@ impl Tool for WaitTool {
                 ));
             }
 
+            let _guard = self.exec_lock.lock().await;
             tokio::time::sleep(Duration::from_millis(duration_ms)).await;
             ToolOutcome::ok(json!({ "ok": true, "waited_ms": duration_ms }))
         })
@@ -99,7 +116,6 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, WAIT_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::Blocking));
         assert_eq!(decl.parameters["type"], "object");
         assert_eq!(decl.parameters["required"], json!(["duration_ms"]));
 
@@ -116,7 +132,10 @@ mod tests {
 
         let mut reg = ToolRegistry::new();
         reg.register(tool).unwrap();
-        assert_eq!(reg.resolve_scheduling(WAIT_TOOL_NAME, None), None);
+        assert_eq!(
+            reg.resolve_scheduling(WAIT_TOOL_NAME, None),
+            Some(gemini_live::protocol::FunctionResponseScheduling::WhenIdle)
+        );
     }
 
     #[tokio::test]

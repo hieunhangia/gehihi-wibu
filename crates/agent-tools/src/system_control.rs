@@ -3,7 +3,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use desktop_io::control::{MediaAction, SystemControlPort, create_platform_system_control};
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 
 pub const SYSTEM_CONTROL_TOOL_NAME: &str = "system_control";
@@ -130,7 +130,6 @@ impl Tool for SystemControlTool {
                 },
                 "required": ["action"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -374,6 +373,15 @@ mod tests {
                 }),
             })
         }
+    }
+
+    #[test]
+    fn declaration_serializes_non_blocking() {
+        let tool = SystemControlTool::new(Arc::new(MockSystemControl::new()));
+        let decl = tool.declaration();
+        assert_eq!(decl.name, SYSTEM_CONTROL_TOOL_NAME);
+        let wire = serde_json::to_value(&decl).unwrap();
+        assert_eq!(wire["behavior"], "NON_BLOCKING");
     }
 
     #[tokio::test]

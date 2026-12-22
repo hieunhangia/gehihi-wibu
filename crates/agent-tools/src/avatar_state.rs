@@ -6,9 +6,7 @@ use avatar_core::{
     DEFAULT_EMOTION_INTENSITY, MAX_EMOTION_DURATION_SEC, MIN_EMOTION_DURATION_SEC,
     normalize_clip_key,
 };
-use gemini_live::protocol::{
-    FunctionBehavior, FunctionDeclaration, FunctionResponseScheduling,
-};
+use gemini_live::protocol::{FunctionDeclaration, FunctionResponseScheduling};
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 
 pub const SET_AVATAR_STATE_TOOL_NAME: &str = "set_avatar_state";
@@ -230,7 +228,6 @@ impl Tool for SetAvatarStateTool {
                 },
                 "required": ["emotion"]
             }),
-            behavior: Some(FunctionBehavior::NonBlocking),
         }
     }
 
@@ -242,7 +239,7 @@ impl Tool for SetAvatarStateTool {
         ""
     }
 
-    fn non_blocking_scheduling(&self) -> FunctionResponseScheduling {
+    fn response_scheduling(&self) -> FunctionResponseScheduling {
         FunctionResponseScheduling::Silent
     }
 
@@ -304,9 +301,8 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, SET_AVATAR_STATE_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::NonBlocking));
         assert_eq!(
-            tool.non_blocking_scheduling(),
+            tool.response_scheduling(),
             FunctionResponseScheduling::Silent
         );
         assert_eq!(tool.busy_status_text(), "");

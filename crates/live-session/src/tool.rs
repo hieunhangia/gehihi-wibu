@@ -9,7 +9,7 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 
 use gemini_live::protocol::{
-    FunctionBehavior, FunctionCall, FunctionDeclaration, FunctionResponseScheduling, ThinkingLevel,
+    FunctionCall, FunctionDeclaration, FunctionResponseScheduling, ThinkingLevel,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -89,7 +89,7 @@ pub trait Tool: Send + Sync {
         DEFAULT_TOOL_ERROR_NOTICE_TEXT
     }
 
-    fn non_blocking_scheduling(&self) -> FunctionResponseScheduling {
+    fn response_scheduling(&self) -> FunctionResponseScheduling {
         FunctionResponseScheduling::WhenIdle
     }
 
@@ -194,7 +194,7 @@ impl ToolRegistry {
             .is_none_or(|t| t.counts_toward_budget())
     }
 
-    /// Determine response scheduling for a tool call based on thinking level and behavior.
+    /// Determine response scheduling for a tool call based on thinking level.
     pub fn resolve_scheduling(
         &self,
         name: &str,
@@ -203,12 +203,7 @@ impl ToolRegistry {
         if thinking_level.is_some_and(ThinkingLevel::is_background_thinking) {
             return None;
         }
-        let tool = self.by_name.get(name)?;
-        if tool.declaration().behavior == Some(FunctionBehavior::NonBlocking) {
-            Some(tool.non_blocking_scheduling())
-        } else {
-            None
-        }
+        Some(self.by_name.get(name)?.response_scheduling())
     }
 
     /// Dispatch a `FunctionCall` to the registered tool, returning an error payload if unknown.
@@ -231,7 +226,6 @@ mod tests {
 
     struct DummyTool {
         name: &'static str,
-        behavior: Option<FunctionBehavior>,
         busy: &'static str,
         err_notice: &'static str,
         scheduling: FunctionResponseScheduling,
@@ -248,7 +242,6 @@ mod tests {
                 name: self.name.to_string(),
                 description: "dummy".to_string(),
                 parameters: json!({ "type": "object", "properties": {} }),
-                behavior: self.behavior,
             }
         }
 
@@ -264,7 +257,7 @@ mod tests {
             self.err_notice
         }
 
-        fn non_blocking_scheduling(&self) -> FunctionResponseScheduling {
+        fn response_scheduling(&self) -> FunctionResponseScheduling {
             self.scheduling
         }
 
@@ -279,7 +272,6 @@ mod tests {
         assert!(
             reg.register(DummyTool {
                 name: "   ",
-                behavior: None,
                 busy: "b",
                 err_notice: "e",
                 scheduling: FunctionResponseScheduling::WhenIdle,
@@ -290,7 +282,6 @@ mod tests {
 
         reg.register(DummyTool {
             name: "alpha",
-            behavior: Some(FunctionBehavior::NonBlocking),
             busy: "busy-alpha",
             err_notice: "err-alpha",
             scheduling: FunctionResponseScheduling::Silent,
@@ -300,7 +291,6 @@ mod tests {
 
         reg.register(DummyTool {
             name: "beta",
-            behavior: Some(FunctionBehavior::Blocking),
             busy: "busy-beta",
             err_notice: "err-beta",
             scheduling: FunctionResponseScheduling::WhenIdle,
@@ -311,7 +301,6 @@ mod tests {
         assert!(
             reg.register(DummyTool {
                 name: "alpha",
-                behavior: None,
                 busy: "b",
                 err_notice: "e",
                 scheduling: FunctionResponseScheduling::WhenIdle,
@@ -330,7 +319,6 @@ mod tests {
         let mut reg = ToolRegistry::new();
         reg.register(DummyTool {
             name: "ping",
-            behavior: None,
             busy: DEFAULT_TOOL_BUSY_STATUS_TEXT,
             err_notice: DEFAULT_TOOL_ERROR_NOTICE_TEXT,
             scheduling: FunctionResponseScheduling::WhenIdle,
@@ -364,7 +352,6 @@ mod tests {
         let mut reg = ToolRegistry::new();
         reg.register(DummyTool {
             name: "nb",
-            behavior: Some(FunctionBehavior::NonBlocking),
             busy: "Custom busy",
             err_notice: "Custom err",
             scheduling: FunctionResponseScheduling::Interrupt,
@@ -372,8 +359,7 @@ mod tests {
         })
         .unwrap();
         reg.register(DummyTool {
-            name: "blk",
-            behavior: Some(FunctionBehavior::Blocking),
+            name: "default_sched",
             busy: DEFAULT_TOOL_BUSY_STATUS_TEXT,
             err_notice: DEFAULT_TOOL_ERROR_NOTICE_TEXT,
             scheduling: FunctionResponseScheduling::WhenIdle,
@@ -401,7 +387,10 @@ mod tests {
         assert_eq!(reg.resolve_scheduling("nb", Some(ThinkingLevel::Medium)), None);
         assert_eq!(reg.resolve_scheduling("nb", Some(ThinkingLevel::High)), None);
 
-        assert_eq!(reg.resolve_scheduling("blk", None), None);
+        assert_eq!(
+            reg.resolve_scheduling("default_sched", None),
+            Some(FunctionResponseScheduling::WhenIdle)
+        );
         assert_eq!(reg.resolve_scheduling("unknown", None), None);
     }
 }

@@ -51,7 +51,7 @@
 ## Tự động nhận diện clip `.vrma` cho Gemini Live (`set_avatar_state`)
 
 - Khi khởi động, ứng dụng tự quét toàn bộ file `.vrma` trong `<avatar_dir>/animations/`, chuẩn hóa tên file (bỏ phân biệt hoa/thường, đổi khoảng trắng và `-` thành `_`), loại trừ 4 clip vòng lặp nền (`idle`, `listening`, `thinking`, `speaking`).
-- Danh sách clip hành động còn lại được nạp thẳng vào `enum` của tham số `animation_clip` và `system_instruction` của tool `set_avatar_state` (chế độ `NonBlocking` / `Silent`, không ngắt lời nói).
+- Danh sách clip hành động còn lại được nạp thẳng vào `enum` của tham số `animation_clip` và `system_instruction` của tool `set_avatar_state` (lịch phản hồi `Silent`, không ngắt lời nói).
 - Chỉ cần thả thêm file `.vrma` vào thư mục `animations/` rồi khởi động lại là Gemini Live tự biết gọi qua `animation_clip` mà không cần sửa mã nguồn Rust.
 
 ## Tối ưu Hiệu năng CPU / GPU

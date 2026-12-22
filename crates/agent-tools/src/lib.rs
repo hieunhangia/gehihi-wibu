@@ -199,6 +199,7 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
         let client = TavilyClient::new(api_key, &config.tavily_api_url)?;
         registry.register(WebSearchTool::new(client))?;
     }
+    let input_lock = Arc::new(tokio::sync::Mutex::new(()));
     let needs_control = config.enabled_tools.type_text
         || config.enabled_tools.press_hotkey
         || config.enabled_tools.clipboard
@@ -217,7 +218,6 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
                 }),
                 None => Arc::clone(&control_ports.pointer),
             };
-        let input_lock = Arc::new(tokio::sync::Mutex::new(()));
 
         if config.enabled_tools.type_text {
             registry.register(
@@ -270,12 +270,14 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
         if config.enabled_tools.open_target {
             registry.register(
                 OpenTargetTool::platform_default()
+                    .with_exec_lock(Arc::clone(&input_lock))
                     .with_snapshot(Arc::clone(&control_ports.snapshot)),
             )?;
         }
         if config.enabled_tools.window_control {
             registry.register(
                 WindowControlTool::platform_default()
+                    .with_exec_lock(Arc::clone(&input_lock))
                     .with_snapshot(Arc::clone(&control_ports.snapshot)),
             )?;
         }
@@ -290,7 +292,7 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
         registry.register(FileOpsTool::new())?;
     }
     if config.enabled_tools.wait {
-        registry.register(WaitTool::new())?;
+        registry.register(WaitTool::new().with_exec_lock(Arc::clone(&input_lock)))?;
     }
     let (avatar_state_tx, _avatar_rx) = broadcast::channel(32);
     if config.enabled_tools.set_avatar_state {
@@ -722,5 +724,44 @@ mod tests {
         guarded.click(outside, MouseButton::Left, false).unwrap();
         guarded.scroll(None, ScrollDirection::Down, 2).unwrap();
         assert_eq!(inner.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn all_registered_builtin_tools_are_non_blocking_with_expected_scheduling() {
+        let vlm_cfg = vlm_client::VlmClientConfig {
+            profile: vlm_client::GroundingProfile::Holo2_4b,
+            base_url: "http://127.0.0.1:8000/v1".to_string(),
+            model: None,
+            api_key: None,
+            timeout: vlm_client::DEFAULT_VLM_TIMEOUT,
+        };
+        let bundle = build_builtin_tools(&BuiltinToolsConfig {
+            tavily_api_key: Some("tvly-123".to_string()),
+            vlm: Some(vlm_cfg),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let decls = bundle.registry.declarations();
+        assert_eq!(decls.len(), 14);
+        for decl in &decls {
+            let wire = serde_json::to_value(decl).unwrap();
+            assert_eq!(
+                wire["behavior"], "NON_BLOCKING",
+                "expected tool '{}' to serialize as NON_BLOCKING",
+                decl.name
+            );
+            let expected_scheduling = if decl.name == SET_AVATAR_STATE_TOOL_NAME {
+                Some(FunctionResponseScheduling::Silent)
+            } else {
+                Some(FunctionResponseScheduling::WhenIdle)
+            };
+            assert_eq!(
+                bundle.registry.resolve_scheduling(&decl.name, None),
+                expected_scheduling,
+                "unexpected scheduling for tool '{}'",
+                decl.name
+            );
+        }
     }
 }

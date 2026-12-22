@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 
 pub const FILE_OPS_TOOL_NAME: &str = "file_ops";
@@ -249,7 +249,6 @@ impl Tool for FileOpsTool {
                 },
                 "required": ["action", "path"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -395,7 +394,6 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, FILE_OPS_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::Blocking));
         assert_eq!(decl.parameters["required"], json!(["action", "path"]));
         assert_eq!(
             decl.parameters["properties"]["action"]["enum"],

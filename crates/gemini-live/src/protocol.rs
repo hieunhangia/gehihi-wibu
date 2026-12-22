@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -35,13 +36,6 @@ impl ThinkingLevel {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
-pub enum FunctionBehavior {
-    Blocking,
-    NonBlocking,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum FunctionResponseScheduling {
     Silent,
     WhenIdle,
@@ -55,13 +49,23 @@ pub enum InteractionStatus {
     Idle,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Tool declaration sent to Gemini Live; always serializes `"behavior": "NON_BLOCKING"`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct FunctionDeclaration {
     pub name: String,
     pub description: String,
     pub parameters: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub behavior: Option<FunctionBehavior>,
+}
+
+impl Serialize for FunctionDeclaration {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("FunctionDeclaration", 4)?;
+        s.serialize_field("name", &self.name)?;
+        s.serialize_field("description", &self.description)?;
+        s.serialize_field("parameters", &self.parameters)?;
+        s.serialize_field("behavior", "NON_BLOCKING")?;
+        s.end()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -544,7 +548,6 @@ mod tests {
                 "properties": { "query": { "type": "string" } },
                 "required": ["query"]
             }),
-            behavior: Some(FunctionBehavior::NonBlocking),
         }
     }
 
@@ -600,6 +603,10 @@ mod tests {
         assert!(basic["setup"]["inputAudioTranscription"].is_object());
         assert!(basic["setup"]["outputAudioTranscription"].is_object());
         assert!(basic["setup"]["contextWindowCompression"]["slidingWindow"].is_object());
+        assert_eq!(
+            basic["setup"]["tools"][0]["functionDeclarations"][0]["behavior"],
+            "NON_BLOCKING"
+        );
 
         let custom = build_setup_message_with_options(&SetupOptions {
             model: "models/gemini-4-live",
@@ -665,6 +672,10 @@ mod tests {
         assert_eq!(
             msg["contextUpdate"]["tools"][0]["functionDeclarations"][0]["name"],
             "search_web"
+        );
+        assert_eq!(
+            msg["contextUpdate"]["tools"][0]["functionDeclarations"][0]["behavior"],
+            "NON_BLOCKING"
         );
 
         let clear_tools = build_context_update_message(Some("   "), Some(&[]));

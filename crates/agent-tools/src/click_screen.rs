@@ -7,7 +7,7 @@ use desktop_io::control::{
     DEFAULT_VLM_JPEG_QUALITY, DEFAULT_VLM_MAX_DIMENSION, NormalizedPoint, PointerPort,
     ScreenSnapshotPort,
 };
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 use vlm_client::GroundingPoint;
 
@@ -106,7 +106,6 @@ impl Tool for ClickScreenTool {
                 },
                 "required": ["target"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -465,7 +464,6 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, CLICK_SCREEN_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::Blocking));
         assert_eq!(decl.parameters["required"], json!(["target"]));
 
         let props = decl.parameters["properties"].as_object().unwrap();
@@ -485,7 +483,10 @@ mod tests {
 
         let mut reg = ToolRegistry::new();
         reg.register(tool).unwrap();
-        assert_eq!(reg.resolve_scheduling(CLICK_SCREEN_TOOL_NAME, None), None);
+        assert_eq!(
+            reg.resolve_scheduling(CLICK_SCREEN_TOOL_NAME, None),
+            Some(gemini_live::protocol::FunctionResponseScheduling::WhenIdle)
+        );
     }
 
     #[tokio::test]

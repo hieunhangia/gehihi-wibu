@@ -6,6 +6,6 @@ pub use client::{
     SETUP_TIMEOUT, UPSTREAM_MAX_FRAME_SIZE, UPSTREAM_MAX_MESSAGE_SIZE, connect_session,
 };
 pub use protocol::{
-    FunctionBehavior, FunctionCall, FunctionDeclaration, FunctionResponsePayload,
-    FunctionResponseScheduling, GeminiEvent, InteractionStatus, SetupOptions, ThinkingLevel,
+    FunctionCall, FunctionDeclaration, FunctionResponsePayload, FunctionResponseScheduling,
+    GeminiEvent, InteractionStatus, SetupOptions, ThinkingLevel,
 };

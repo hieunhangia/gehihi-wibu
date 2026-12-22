@@ -11,7 +11,7 @@ use desktop_io::control::{
     ScreenSnapshotPort, TargetOpenerPort, create_platform_target_opener, validate_launch_app,
     validate_open_url,
 };
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
 
 pub const OPEN_TARGET_TOOL_NAME: &str = "open_target";
@@ -51,6 +51,7 @@ impl TargetType {
 pub struct OpenTargetTool {
     opener: Arc<dyn TargetOpenerPort>,
     snapshot: Option<Arc<dyn ScreenSnapshotPort>>,
+    exec_lock: Arc<tokio::sync::Mutex<()>>,
     settle_delay: Duration,
 }
 
@@ -59,8 +60,15 @@ impl OpenTargetTool {
         Self {
             opener,
             snapshot: None,
+            exec_lock: Arc::new(tokio::sync::Mutex::new(())),
             settle_delay: DEFAULT_APP_SETTLE_DELAY,
         }
+    }
+
+    /// Share an execution mutex with other desktop-mutating tools so actions serialize cleanly.
+    pub fn with_exec_lock(mut self, exec_lock: Arc<tokio::sync::Mutex<()>>) -> Self {
+        self.exec_lock = exec_lock;
+        self
     }
 
     /// Attach a [`ScreenSnapshotPort`] for best-effort post-action visual verification.
@@ -110,7 +118,6 @@ impl Tool for OpenTargetTool {
                 },
                 "required": ["target_type", "target"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -182,6 +189,7 @@ impl Tool for OpenTargetTool {
                 },
             };
 
+            let _guard = self.exec_lock.lock().await;
             let before = match &self.snapshot {
                 Some(snapshot) => {
                     capture_snapshot_best_effort(
@@ -297,7 +305,6 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, OPEN_TARGET_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::Blocking));
         assert_eq!(decl.parameters["required"], json!(["target_type", "target"]));
         assert_eq!(
             decl.parameters["properties"]["target_type"]["enum"],

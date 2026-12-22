@@ -7,7 +7,7 @@ use desktop_io::control::{
     DEFAULT_VLM_JPEG_QUALITY, DEFAULT_VLM_MAX_DIMENSION, NormalizedPoint, PointerPort,
     ScreenSnapshotPort,
 };
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 use vlm_client::GroundingPoint;
 
@@ -108,7 +108,6 @@ impl Tool for DragScreenTool {
                 },
                 "required": ["from_target", "to_target"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -422,7 +421,6 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, DRAG_SCREEN_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::Blocking));
         assert_eq!(
             decl.parameters["required"],
             json!(["from_target", "to_target"])

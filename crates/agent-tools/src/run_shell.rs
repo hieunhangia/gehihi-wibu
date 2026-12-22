@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 
 pub const RUN_SHELL_TOOL_NAME: &str = "run_shell";
@@ -157,7 +157,6 @@ impl Tool for RunShellTool {
                 },
                 "required": ["command"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -349,7 +348,6 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, RUN_SHELL_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::Blocking));
         assert_eq!(decl.parameters["required"], json!(["command"]));
         assert_eq!(
             decl.parameters["properties"]["timeout_ms"]["minimum"],

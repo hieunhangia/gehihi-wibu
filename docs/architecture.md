@@ -44,9 +44,9 @@ Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "
 
 ## Hướng dẫn 2 bước thêm Plugin Tool mới
 
-1. **Tạo file tool mới tại `crates/agent-tools/src/<ten_tool>.rs`** và implement `trait live_session::Tool` (khai báo `name()`, `declaration()`, tùy chọn `system_instruction()`, `busy_status_text()`, `error_notice_text()`, `non_blocking_scheduling()`, `reports_busy_activity()`, và hàm `execute()`). Khai báo `pub mod <ten_tool>;` trong `crates/agent-tools/src/lib.rs`.
+1. **Tạo file tool mới tại `crates/agent-tools/src/<ten_tool>.rs`** và implement `trait live_session::Tool` (khai báo `name()`, `declaration()`, tùy chọn `system_instruction()`, `busy_status_text()`, `error_notice_text()`, `response_scheduling()`, `reports_busy_activity()`, và hàm `execute()`). Mọi `FunctionDeclaration` đều được `gemini-live` tự động serialize kèm `"behavior": "NON_BLOCKING"` để trợ lý vừa nói vừa thực hiện; tool chỉ cần tùy chỉnh `response_scheduling()` (mặc định `WhenIdle`, có thể đổi sang `Silent` hoặc `Interrupt`, tự động bỏ qua khi bật background thinking). Khai báo `pub mod <ten_tool>;` trong `crates/agent-tools/src/lib.rs`.
 2. **Đăng ký 1 dòng trong `build_builtin_tools`** (`crates/agent-tools/src/lib.rs`):
    ```rust
    registry.register(MyNewTool::new(/* ... */))?;
    ```
-   Không cần chỉnh sửa vòng lặp `live-session` hay mã nguồn `apps/gehihi-wibu/src/ui/` — hệ thống tự động gửi `FunctionDeclaration`, gộp `system_instruction`, hiển thị trạng thái bận và điều phối lời gọi hàm từ Gemini.
+   Nếu tool thao tác trực tiếp lên giao diện/chuột/bàn phím/cửa sổ, truyền thêm mutex dùng chung `input_lock` qua `with_exec_lock(...)` để các thao tác desktop luôn chạy tuần tự sạch sẽ. Không cần chỉnh sửa vòng lặp `live-session` hay mã nguồn `apps/gehihi-wibu/src/ui/` — hệ thống tự động gửi `FunctionDeclaration`, gộp `system_instruction`, hiển thị trạng thái bận và điều phối lời gọi hàm từ Gemini.

@@ -1,13 +1,13 @@
 use serde_json::{Value, json};
 
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use tavily_client::TavilyClient;
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 
 pub const WEB_SEARCH_TOOL_NAME: &str = "web_search";
 
 const WEB_SEARCH_SYSTEM_INSTRUCTION: &str = "\
-Call web_search (non-blocking) for up-to-date information or when uncertain about current events, prices, weather, schedules, or news. \
+Call web_search for up-to-date information or when uncertain about current events, prices, weather, schedules, or news. \
 While waiting for results, briefly let the user know you are checking. \
 Summarize results concisely and do not read raw URLs aloud.";
 
@@ -42,7 +42,6 @@ impl Tool for WebSearchTool {
                 },
                 "required": ["query"]
             }),
-            behavior: Some(FunctionBehavior::NonBlocking),
         }
     }
 
@@ -146,7 +145,6 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, WEB_SEARCH_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::NonBlocking));
         assert_eq!(decl.parameters["required"], json!(["query"]));
         assert_eq!(tool.busy_status_text(), "Đang tra cứu thông tin...");
         assert_eq!(

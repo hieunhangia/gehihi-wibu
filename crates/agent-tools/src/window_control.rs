@@ -11,7 +11,7 @@ use crate::verification::{
 use desktop_io::control::{
     ScreenSnapshotPort, WindowControlPort, create_platform_window_control,
 };
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
 
 pub const WINDOW_CONTROL_TOOL_NAME: &str = "window_control";
@@ -56,6 +56,7 @@ impl WindowAction {
 pub struct WindowControlTool {
     windows: Arc<dyn WindowControlPort>,
     snapshot: Option<Arc<dyn ScreenSnapshotPort>>,
+    exec_lock: Arc<tokio::sync::Mutex<()>>,
     settle_delay: Duration,
 }
 
@@ -64,8 +65,15 @@ impl WindowControlTool {
         Self {
             windows,
             snapshot: None,
+            exec_lock: Arc::new(tokio::sync::Mutex::new(())),
             settle_delay: DEFAULT_APP_SETTLE_DELAY,
         }
+    }
+
+    /// Share an execution mutex with other desktop-mutating tools so actions serialize cleanly.
+    pub fn with_exec_lock(mut self, exec_lock: Arc<tokio::sync::Mutex<()>>) -> Self {
+        self.exec_lock = exec_lock;
+        self
     }
 
     /// Attach a [`ScreenSnapshotPort`] for best-effort post-action visual verification on `focus`/`close`.
@@ -127,7 +135,6 @@ impl Tool for WindowControlTool {
                 },
                 "required": ["action"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -174,6 +181,7 @@ impl Tool for WindowControlTool {
                 );
             }
 
+            let _guard = self.exec_lock.lock().await;
             let before = if matches!(action, WindowAction::Focus | WindowAction::Close) {
                 match &self.snapshot {
                     Some(snapshot) => {
@@ -405,7 +413,6 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, WINDOW_CONTROL_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::Blocking));
         assert_eq!(decl.parameters["required"], json!(["action"]));
         assert_eq!(
             decl.parameters["properties"]["action"]["enum"],

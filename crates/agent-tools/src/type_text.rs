@@ -9,7 +9,7 @@ use crate::verification::{
 };
 use desktop_io::control::ScreenSnapshotPort;
 use desktop_io::typing::{PasteShortcut, TextTyper, TypeTextResult, validate_printable_text};
-use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
+use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
 
 pub const TYPE_TEXT_TOOL_NAME: &str = "type_text";
@@ -102,7 +102,6 @@ impl Tool for TypeTextTool {
                 },
                 "required": ["text"]
             }),
-            behavior: Some(FunctionBehavior::Blocking),
         }
     }
 
@@ -295,7 +294,6 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, TYPE_TEXT_TOOL_NAME);
-        assert_eq!(decl.behavior, Some(FunctionBehavior::Blocking));
         assert_eq!(decl.parameters["type"], "object");
         assert_eq!(decl.parameters["required"], json!(["text"]));
 
@@ -324,7 +322,10 @@ mod tests {
 
         let mut reg = ToolRegistry::new();
         reg.register(tool).unwrap();
-        assert_eq!(reg.resolve_scheduling(TYPE_TEXT_TOOL_NAME, None), None);
+        assert_eq!(
+            reg.resolve_scheduling(TYPE_TEXT_TOOL_NAME, None),
+            Some(gemini_live::protocol::FunctionResponseScheduling::WhenIdle)
+        );
     }
 
     #[tokio::test]
