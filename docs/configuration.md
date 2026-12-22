@@ -41,6 +41,7 @@ Tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/ge
 | `TOOL_WINDOW_CONTROL_ENABLED` | Không | `true` | Bật/tắt tool `window_control`. |
 | `TOOL_RUN_SHELL_ENABLED` | Không | `false` | Bật/tắt tool `run_shell` (mặc định tắt để an toàn). |
 | `TOOL_FILE_OPS_ENABLED` | Không | `false` | Bật/tắt tool `file_ops` (mặc định tắt để an toàn). |
+| `AGENT_MAX_TOOL_CALLS_PER_TURN` | Không | `50` | Giới hạn cứng số lượt gọi tool cho mỗi tác vụ/lượt trả lời (`1..=500`), hoạt động cùng các cơ chế chống lặp và trì trệ tích hợp sẵn. |
 | `GEHIHI_WINDOW_MODE` | Không | `auto` | Chế độ cửa sổ: `auto` (tự động), `standard` / `window` (cửa sổ chuẩn `AlwaysOnTop`), hoặc `layershell` / `layer` (ưu tiên `wlr-layer-shell` trên Wayland). |
 | `GEHIHI_HIDE_FROM_CAPTURE` | Không | `false` | *(Chỉ Windows)* Ẩn cửa sổ trợ lý khỏi ảnh chụp màn hình, quay màn hình và chia sẻ màn hình (`true`/`false`). |
 | `GEHIHI_GPU_MODE` | Không | `auto` | Ưu tiên chọn adapter GPU trên `wgpu`: `auto` (ưu tiên GPU rời hoạt động tốt, fallback iGPU), `discrete` (`high`/`dedicated`), hoặc `integrated` (`low`/`igpu`). |

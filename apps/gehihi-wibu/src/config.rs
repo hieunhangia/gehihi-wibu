@@ -6,6 +6,10 @@ use anyhow::{Context, Result};
 use agent_tools::ToolEnableConfig;
 use gemini_live::client::GeminiSessionConfig;
 use gemini_live::protocol::ThinkingLevel;
+use live_session::{
+    DEFAULT_MAX_TOOL_CALLS_PER_TURN, MAX_MAX_TOOL_CALLS_PER_TURN, MIN_MAX_TOOL_CALLS_PER_TURN,
+    SessionGuardConfig,
+};
 use vlm_client::{DEFAULT_VLM_TIMEOUT, GroundingProfile, VlmClient, VlmClientConfig};
 
 pub use gemini_live::DEFAULT_GEMINI_WS_URL;
@@ -26,6 +30,7 @@ pub struct AppConfig {
     pub gemini_greet_on_connect: bool,
     pub vlm: Option<VlmClientConfig>,
     pub enabled_tools: ToolEnableConfig,
+    pub session_guard: SessionGuardConfig,
 }
 
 impl fmt::Debug for AppConfig {
@@ -47,6 +52,7 @@ impl fmt::Debug for AppConfig {
             .field("gemini_greet_on_connect", &self.gemini_greet_on_connect)
             .field("vlm", &self.vlm)
             .field("enabled_tools", &self.enabled_tools)
+            .field("session_guard", &self.session_guard)
             .finish()
     }
 }
@@ -227,6 +233,27 @@ impl AppConfig {
             None
         };
 
+        let max_tool_calls_per_turn = match get_trimmed("AGENT_MAX_TOOL_CALLS_PER_TURN") {
+            Some(raw) => {
+                let value: usize = raw.parse().with_context(|| {
+                    format!(
+                        "invalid AGENT_MAX_TOOL_CALLS_PER_TURN value '{raw}': expected integer in {MIN_MAX_TOOL_CALLS_PER_TURN}..={MAX_MAX_TOOL_CALLS_PER_TURN}"
+                    )
+                })?;
+                if !(MIN_MAX_TOOL_CALLS_PER_TURN..=MAX_MAX_TOOL_CALLS_PER_TURN).contains(&value) {
+                    anyhow::bail!(
+                        "invalid AGENT_MAX_TOOL_CALLS_PER_TURN value '{value}': expected integer in {MIN_MAX_TOOL_CALLS_PER_TURN}..={MAX_MAX_TOOL_CALLS_PER_TURN}"
+                    );
+                }
+                value
+            }
+            None => DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+        };
+        let session_guard = SessionGuardConfig {
+            max_tool_calls_per_turn,
+            ..SessionGuardConfig::default()
+        };
+
         Ok(Self {
             gemini_api_key,
             gemini_model,
@@ -241,6 +268,7 @@ impl AppConfig {
             gemini_greet_on_connect,
             vlm,
             enabled_tools,
+            session_guard,
         })
     }
 
@@ -724,5 +752,75 @@ mod tests {
         assert!(!dbg.contains("super-secret-tavily-key"));
         assert!(!dbg.contains("super-secret-vlm-key"));
         assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("session_guard"));
+    }
+
+    #[test]
+    fn session_guard_defaults_on_missing_or_blank() {
+        let cfg_missing = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg_missing.session_guard, SessionGuardConfig::default());
+        assert_eq!(
+            cfg_missing.session_guard.max_tool_calls_per_turn,
+            DEFAULT_MAX_TOOL_CALLS_PER_TURN
+        );
+
+        let cfg_empty = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("AGENT_MAX_TOOL_CALLS_PER_TURN", ""),
+        ]))
+        .unwrap();
+        assert_eq!(cfg_empty.session_guard, SessionGuardConfig::default());
+
+        let cfg_ws = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("AGENT_MAX_TOOL_CALLS_PER_TURN", "   "),
+        ]))
+        .unwrap();
+        assert_eq!(cfg_ws.session_guard, SessionGuardConfig::default());
+    }
+
+    #[test]
+    fn session_guard_accepts_valid_overrides_and_boundaries() {
+        for (raw, expected) in [("1", 1), ("25", 25), ("500", 500)] {
+            let cfg = AppConfig::from_lookup(map_lookup(&[
+                ("GEMINI_API_KEY", "k"),
+                ("GEMINI_MODEL", "m"),
+                ("GEMINI_VOICE", "v"),
+                ("AGENT_MAX_TOOL_CALLS_PER_TURN", raw),
+            ]))
+            .unwrap();
+            assert_eq!(cfg.session_guard.max_tool_calls_per_turn, expected);
+        }
+    }
+
+    #[test]
+    fn session_guard_rejects_invalid_values() {
+        for raw in ["0", "501", "-1", "-5", "abc"] {
+            let err = AppConfig::from_lookup(map_lookup(&[
+                ("GEMINI_API_KEY", "k"),
+                ("GEMINI_MODEL", "m"),
+                ("GEMINI_VOICE", "v"),
+                ("AGENT_MAX_TOOL_CALLS_PER_TURN", raw),
+            ]))
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("AGENT_MAX_TOOL_CALLS_PER_TURN"),
+                "expected var name in error for '{raw}': {msg}"
+            );
+            assert!(
+                msg.contains("1..=500"),
+                "expected range 1..=500 in error for '{raw}': {msg}"
+            );
+        }
     }
 }
