@@ -1,9 +1,12 @@
-//! Platform-independent text validation and safe clipboard-paste typing orchestration.
+//! Platform-independent text validation, keyboard hotkey injection, and safe clipboard-paste typing orchestration.
 
+pub mod keys;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 #[cfg(target_os = "windows")]
 pub mod windows;
+
+pub use keys::{KeyCode, KeyCombo, PasteShortcut, send_key_combo_with};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -70,43 +73,41 @@ pub trait ClipboardPort: Send + Sync {
     fn clear(&self) -> Result<()>;
 }
 
-/// OS-agnostic paste-shortcut port used by [`ClipboardPasteTyper`].
-///
-/// Intentionally exposes only paste (`Ctrl+V`) with no submit, Enter, Tab, or arbitrary key capability.
-pub trait PasteKeyPort: Send + Sync {
-    /// Trigger the platform paste shortcut (`Ctrl+V`).
-    fn send_paste(&self) -> Result<()>;
+/// OS-agnostic keyboard shortcut injection port.
+pub trait KeyboardPort: Send + Sync {
+    /// Press and release the given key combination.
+    fn press_combo(&self, combo: &KeyCombo) -> Result<()>;
 }
 
 /// High-level text typing abstraction.
 pub trait TextTyper: Send + Sync {
-    /// Validate and type `text` into the currently focused application.
-    fn type_text(&self, text: &str) -> Result<TypeTextResult>;
+    /// Validate and type `text` into the currently focused application using `paste_shortcut`.
+    fn type_text(&self, text: &str, paste_shortcut: PasteShortcut) -> Result<TypeTextResult>;
 }
 
 /// Safe clipboard-paste orchestrator that backs up the clipboard, writes validated text,
 /// triggers paste, waits briefly for the target app to read it, and restores the clipboard.
 pub struct ClipboardPasteTyper {
     clipboard: Arc<dyn ClipboardPort>,
-    paste_key: Arc<dyn PasteKeyPort>,
+    keyboard: Arc<dyn KeyboardPort>,
     paste_restore_delay: Duration,
 }
 
 impl ClipboardPasteTyper {
     /// Create a [`ClipboardPasteTyper`] using [`DEFAULT_PASTE_RESTORE_DELAY`].
-    pub fn new(clipboard: Arc<dyn ClipboardPort>, paste_key: Arc<dyn PasteKeyPort>) -> Self {
-        Self::with_delay(clipboard, paste_key, DEFAULT_PASTE_RESTORE_DELAY)
+    pub fn new(clipboard: Arc<dyn ClipboardPort>, keyboard: Arc<dyn KeyboardPort>) -> Self {
+        Self::with_delay(clipboard, keyboard, DEFAULT_PASTE_RESTORE_DELAY)
     }
 
     /// Create a [`ClipboardPasteTyper`] with a custom post-paste restore delay.
     pub fn with_delay(
         clipboard: Arc<dyn ClipboardPort>,
-        paste_key: Arc<dyn PasteKeyPort>,
+        keyboard: Arc<dyn KeyboardPort>,
         paste_restore_delay: Duration,
     ) -> Self {
         Self {
             clipboard,
-            paste_key,
+            keyboard,
             paste_restore_delay,
         }
     }
@@ -128,7 +129,7 @@ impl ClipboardPasteTyper {
 }
 
 impl TextTyper for ClipboardPasteTyper {
-    fn type_text(&self, text: &str) -> Result<TypeTextResult> {
+    fn type_text(&self, text: &str, paste_shortcut: PasteShortcut) -> Result<TypeTextResult> {
         let chars_typed = validate_printable_text(text)?;
 
         let backup = match self.clipboard.get_text() {
@@ -147,7 +148,7 @@ impl TextTyper for ClipboardPasteTyper {
             return Err(err.context("failed to write text to clipboard"));
         }
 
-        let paste_res = self.paste_key.send_paste();
+        let paste_res = self.keyboard.press_combo(&paste_shortcut.to_key_combo());
 
         if paste_res.is_ok() && !self.paste_restore_delay.is_zero() {
             std::thread::sleep(self.paste_restore_delay);
@@ -161,31 +162,83 @@ impl TextTyper for ClipboardPasteTyper {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-struct UnsupportedPlatformTyper;
+/// Shared platform input ports backed by a single underlying session where applicable.
+#[derive(Clone)]
+pub struct DesktopInputPorts {
+    pub typer: Arc<dyn TextTyper>,
+    pub keyboard: Arc<dyn KeyboardPort>,
+    pub clipboard: Arc<dyn ClipboardPort>,
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-impl TextTyper for UnsupportedPlatformTyper {
-    fn type_text(&self, text: &str) -> Result<TypeTextResult> {
+struct UnsupportedPlatformInput;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+impl TextTyper for UnsupportedPlatformInput {
+    fn type_text(&self, text: &str, _paste_shortcut: PasteShortcut) -> Result<TypeTextResult> {
         validate_printable_text(text)?;
         bail!("Text typing is only supported on native Linux Wayland and Windows");
     }
 }
 
-/// Create the platform-appropriate [`TextTyper`] implementation.
-pub fn create_platform_typer() -> Arc<dyn TextTyper> {
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+impl KeyboardPort for UnsupportedPlatformInput {
+    fn press_combo(&self, _combo: &KeyCombo) -> Result<()> {
+        bail!("Keyboard hotkey injection is only supported on native Linux Wayland and Windows");
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+impl ClipboardPort for UnsupportedPlatformInput {
+    fn get_text(&self) -> Result<Option<String>> {
+        bail!("Clipboard access is only supported on native Linux Wayland and Windows");
+    }
+
+    fn set_text(&self, _text: &str) -> Result<()> {
+        bail!("Clipboard access is only supported on native Linux Wayland and Windows");
+    }
+
+    fn clear(&self) -> Result<()> {
+        bail!("Clipboard access is only supported on native Linux Wayland and Windows");
+    }
+}
+
+/// Create shared platform input ports ([`TextTyper`], [`KeyboardPort`], [`ClipboardPort`]).
+pub fn create_platform_input_ports() -> DesktopInputPorts {
     #[cfg(target_os = "linux")]
     {
-        Arc::new(wayland::LazyWaylandTyper::new())
+        let input = Arc::new(wayland::LazyWaylandInput::new());
+        DesktopInputPorts {
+            typer: Arc::clone(&input) as Arc<dyn TextTyper>,
+            keyboard: Arc::clone(&input) as Arc<dyn KeyboardPort>,
+            clipboard: input as Arc<dyn ClipboardPort>,
+        }
     }
     #[cfg(target_os = "windows")]
     {
-        Arc::new(windows::WindowsTyper::new())
+        let clipboard = Arc::new(windows::WindowsClipboard);
+        let keyboard = Arc::new(windows::WindowsKeyboard);
+        let typer = Arc::new(windows::WindowsTyper::new());
+        DesktopInputPorts {
+            typer: typer as Arc<dyn TextTyper>,
+            keyboard: keyboard as Arc<dyn KeyboardPort>,
+            clipboard: clipboard as Arc<dyn ClipboardPort>,
+        }
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        Arc::new(UnsupportedPlatformTyper)
+        let input = Arc::new(UnsupportedPlatformInput);
+        DesktopInputPorts {
+            typer: Arc::clone(&input) as Arc<dyn TextTyper>,
+            keyboard: Arc::clone(&input) as Arc<dyn KeyboardPort>,
+            clipboard: input as Arc<dyn ClipboardPort>,
+        }
     }
+}
+
+/// Create the platform-appropriate [`TextTyper`] implementation.
+pub fn create_platform_typer() -> Arc<dyn TextTyper> {
+    create_platform_input_ports().typer
 }
 
 #[cfg(test)]
@@ -199,7 +252,7 @@ mod tests {
         GetText,
         SetText(String),
         Clear,
-        SendPaste,
+        PressCombo(KeyCombo),
     }
 
     #[derive(Default)]
@@ -269,10 +322,10 @@ mod tests {
         }
     }
 
-    impl PasteKeyPort for MockPorts {
-        fn send_paste(&self) -> Result<()> {
+    impl KeyboardPort for MockPorts {
+        fn press_combo(&self, combo: &KeyCombo) -> Result<()> {
             let mut st = self.state.lock().unwrap();
-            st.ops.push(Op::SendPaste);
+            st.ops.push(Op::PressCombo(combo.clone()));
             if let Some(msg) = st.paste_error.as_ref() {
                 bail!("{msg}");
             }
@@ -351,7 +404,7 @@ mod tests {
             Duration::ZERO,
         );
 
-        assert!(typer.type_text("bad\ninput").is_err());
+        assert!(typer.type_text("bad\ninput", PasteShortcut::CtrlV).is_err());
         assert!(ports.ops().is_empty());
         assert_eq!(ports.clipboard().as_deref(), Some("keep me"));
     }
@@ -365,18 +418,47 @@ mod tests {
             Duration::ZERO,
         );
 
-        let res = typer.type_text("Xin chào!").unwrap();
+        let res = typer.type_text("Xin chào!", PasteShortcut::CtrlV).unwrap();
         assert_eq!(res, TypeTextResult { chars_typed: 9 });
         assert_eq!(
             ports.ops(),
             vec![
                 Op::GetText,
                 Op::SetText("Xin chào!".to_string()),
-                Op::SendPaste,
+                Op::PressCombo(PasteShortcut::CtrlV.to_key_combo()),
                 Op::SetText("old clipboard".to_string()),
             ]
         );
         assert_eq!(ports.clipboard().as_deref(), Some("old clipboard"));
+    }
+
+    #[test]
+    fn typer_sends_exact_combo_for_each_paste_shortcut() {
+        for shortcut in [
+            PasteShortcut::CtrlV,
+            PasteShortcut::CtrlShiftV,
+            PasteShortcut::ShiftInsert,
+        ] {
+            let ports = MockPorts::with_clipboard(Some("prev"));
+            let typer = ClipboardPasteTyper::with_delay(
+                Arc::new(ports.clone()),
+                Arc::new(ports.clone()),
+                Duration::ZERO,
+            );
+
+            let res = typer.type_text("echo hi", shortcut).unwrap();
+            assert_eq!(res, TypeTextResult { chars_typed: 7 });
+            assert_eq!(
+                ports.ops(),
+                vec![
+                    Op::GetText,
+                    Op::SetText("echo hi".to_string()),
+                    Op::PressCombo(shortcut.to_key_combo()),
+                    Op::SetText("prev".to_string()),
+                ]
+            );
+            assert_eq!(ports.clipboard().as_deref(), Some("prev"));
+        }
     }
 
     #[test]
@@ -388,14 +470,14 @@ mod tests {
             Duration::ZERO,
         );
 
-        let res = typer.type_text("hello").unwrap();
+        let res = typer.type_text("hello", PasteShortcut::CtrlV).unwrap();
         assert_eq!(res, TypeTextResult { chars_typed: 5 });
         assert_eq!(
             ports.ops(),
             vec![
                 Op::GetText,
                 Op::SetText("hello".to_string()),
-                Op::SendPaste,
+                Op::PressCombo(PasteShortcut::CtrlV.to_key_combo()),
                 Op::Clear,
             ]
         );
@@ -412,14 +494,14 @@ mod tests {
             Duration::ZERO,
         );
 
-        let res = typer.type_text("hello").unwrap();
+        let res = typer.type_text("hello", PasteShortcut::CtrlV).unwrap();
         assert_eq!(res, TypeTextResult { chars_typed: 5 });
         assert_eq!(
             ports.ops(),
             vec![
                 Op::GetText,
                 Op::SetText("hello".to_string()),
-                Op::SendPaste,
+                Op::PressCombo(PasteShortcut::CtrlV.to_key_combo()),
                 Op::Clear,
             ]
         );
@@ -441,7 +523,7 @@ mod tests {
             Duration::ZERO,
         );
 
-        let err = typer.type_text("hello").unwrap_err();
+        let err = typer.type_text("hello", PasteShortcut::CtrlV).unwrap_err();
         assert!(format!("{err:#}").contains("write failed"));
         assert_eq!(
             ports.ops(),
@@ -465,14 +547,14 @@ mod tests {
             Duration::ZERO,
         );
 
-        let err = typer.type_text("hello").unwrap_err();
+        let err = typer.type_text("hello", PasteShortcut::CtrlV).unwrap_err();
         assert!(format!("{err:#}").contains("paste failed"));
         assert_eq!(
             ports.ops(),
             vec![
                 Op::GetText,
                 Op::SetText("hello".to_string()),
-                Op::SendPaste,
+                Op::PressCombo(PasteShortcut::CtrlV.to_key_combo()),
                 Op::SetText("prior".to_string()),
             ]
         );
@@ -492,7 +574,9 @@ mod tests {
             Duration::ZERO,
         );
 
-        let err = typer_both_fail.type_text("hello").unwrap_err();
+        let err = typer_both_fail
+            .type_text("hello", PasteShortcut::CtrlV)
+            .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("paste failed"));
         assert!(!msg.contains("clear failed"));
@@ -501,7 +585,7 @@ mod tests {
             vec![
                 Op::GetText,
                 Op::SetText("hello".to_string()),
-                Op::SendPaste,
+                Op::PressCombo(PasteShortcut::CtrlV.to_key_combo()),
                 Op::Clear,
             ]
         );
@@ -521,14 +605,14 @@ mod tests {
             Duration::ZERO,
         );
 
-        let res = typer.type_text("hello").unwrap();
+        let res = typer.type_text("hello", PasteShortcut::CtrlV).unwrap();
         assert_eq!(res, TypeTextResult { chars_typed: 5 });
         assert_eq!(
             ports.ops(),
             vec![
                 Op::GetText,
                 Op::SetText("hello".to_string()),
-                Op::SendPaste,
+                Op::PressCombo(PasteShortcut::CtrlV.to_key_combo()),
                 Op::SetText("prior".to_string()),
             ]
         );

@@ -19,8 +19,8 @@ use zbus::{Connection, Proxy};
 
 use crate::token_store::{load_restore_token, save_restore_token};
 use crate::typing::{
-    ClipboardPasteTyper, ClipboardPort, DEFAULT_PASTE_RESTORE_DELAY, PasteKeyPort, TextTyper,
-    TypeTextResult, validate_printable_text,
+    ClipboardPasteTyper, ClipboardPort, DEFAULT_PASTE_RESTORE_DELAY, KeyCombo, KeyboardPort,
+    PasteShortcut, TextTyper, TypeTextResult, send_key_combo_with, validate_printable_text,
 };
 
 const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
@@ -32,9 +32,6 @@ const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 
 const PORTAL_DEVICE_KEYBOARD: u32 = 1;
 const PORTAL_PERSIST_UNTIL_REVOKED: u32 = 2;
-
-const KEY_LEFTCTRL: i32 = 29;
-const KEY_V: i32 = 47;
 
 const ADVERTISED_TEXT_MIMES: &[&str] = &[
     "text/plain;charset=utf-8",
@@ -51,7 +48,7 @@ const INPUT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const TRANSFER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SELECTION_WRITE_DONE_TIMEOUT: Duration = Duration::from_secs(2);
-const PASTE_KEY_HOLD_DELAY: Duration = Duration::from_millis(10);
+const KEY_HOLD_DELAY: Duration = Duration::from_millis(10);
 
 const APP_STATE_DIR: &str = "gehihi-wibu";
 const TYPING_TOKEN_FILE_NAME: &str = "wayland_typing_restore_token";
@@ -254,32 +251,6 @@ async fn write_owned_fd_with_timeout(
         .await
         .context("timed out writing clipboard fd")?
         .context("clipboard fd writer task panicked")?
-}
-
-fn send_ctrl_v_with<F>(hold_delay: Duration, mut send_key: F) -> Result<()>
-where
-    F: FnMut(i32, bool) -> Result<()>,
-{
-    send_key(KEY_LEFTCTRL, true).context("failed to press LeftCtrl")?;
-
-    if let Err(press_err) = send_key(KEY_V, true) {
-        let _ = send_key(KEY_LEFTCTRL, false);
-        return Err(press_err.context("failed to press V"));
-    }
-
-    if !hold_delay.is_zero() {
-        std::thread::sleep(hold_delay);
-    }
-
-    let release_v_res = send_key(KEY_V, false);
-    let release_ctrl_res = send_key(KEY_LEFTCTRL, false);
-
-    if let Err(err) = release_v_res {
-        return Err(err.context("failed to release V"));
-    }
-    release_ctrl_res.context("failed to release LeftCtrl")?;
-
-    Ok(())
 }
 
 #[derive(Default)]
@@ -900,22 +871,29 @@ impl ClipboardPort for WaylandPortalSession {
     }
 }
 
-impl PasteKeyPort for WaylandPortalSession {
-    fn send_paste(&self) -> Result<()> {
-        send_ctrl_v_with(PASTE_KEY_HOLD_DELAY, |keycode, pressed| {
+impl KeyboardPort for WaylandPortalSession {
+    fn press_combo(&self, combo: &KeyCombo) -> Result<()> {
+        let modifiers: Vec<i32> = combo
+            .modifiers
+            .iter()
+            .map(|k| k.to_evdev_keycode())
+            .collect();
+        let key = combo.key.to_evdev_keycode();
+        send_key_combo_with(&modifiers, key, KEY_HOLD_DELAY, |keycode, pressed| {
             self.send_key(keycode, pressed)
         })
     }
 }
 
-/// Lazily initialized native Wayland typer that validates text before opening any portal session.
-pub struct LazyWaylandTyper {
+/// Lazily initialized native Wayland input adapter sharing a single portal session
+/// for [`TextTyper`], [`KeyboardPort`], and [`ClipboardPort`].
+pub struct LazyWaylandInput {
     session: Mutex<Option<Arc<WaylandPortalSession>>>,
     paste_restore_delay: Duration,
 }
 
-impl LazyWaylandTyper {
-    /// Create a [`LazyWaylandTyper`] with [`DEFAULT_PASTE_RESTORE_DELAY`].
+impl LazyWaylandInput {
+    /// Create a [`LazyWaylandInput`] with [`DEFAULT_PASTE_RESTORE_DELAY`].
     pub fn new() -> Self {
         Self {
             session: Mutex::new(None),
@@ -927,7 +905,7 @@ impl LazyWaylandTyper {
         let mut guard = self
             .session
             .lock()
-            .map_err(|_| anyhow!("Wayland typer session mutex poisoned"))?;
+            .map_err(|_| anyhow!("Wayland input session mutex poisoned"))?;
 
         if let Some(existing) = guard.as_ref()
             && existing.is_alive()
@@ -953,14 +931,14 @@ impl LazyWaylandTyper {
     }
 }
 
-impl Default for LazyWaylandTyper {
+impl Default for LazyWaylandInput {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl TextTyper for LazyWaylandTyper {
-    fn type_text(&self, text: &str) -> Result<TypeTextResult> {
+impl TextTyper for LazyWaylandInput {
+    fn type_text(&self, text: &str, paste_shortcut: PasteShortcut) -> Result<TypeTextResult> {
         validate_printable_text(text)?;
 
         if !is_native_wayland() {
@@ -970,11 +948,75 @@ impl TextTyper for LazyWaylandTyper {
         let session = self.get_or_connect_session()?;
         let typer = ClipboardPasteTyper::with_delay(
             Arc::clone(&session) as Arc<dyn ClipboardPort>,
-            Arc::clone(&session) as Arc<dyn PasteKeyPort>,
+            Arc::clone(&session) as Arc<dyn KeyboardPort>,
             self.paste_restore_delay,
         );
 
-        let res = typer.type_text(text);
+        let res = typer.type_text(text, paste_shortcut);
+        if res.is_err() {
+            self.clear_if_dead(&session);
+        }
+        res
+    }
+}
+
+impl KeyboardPort for LazyWaylandInput {
+    fn press_combo(&self, combo: &KeyCombo) -> Result<()> {
+        if !is_native_wayland() {
+            bail!(
+                "Keyboard hotkey injection on Linux is only supported on native Wayland (X11 is not supported)"
+            );
+        }
+
+        let session = self.get_or_connect_session()?;
+        let res = session.press_combo(combo);
+        if res.is_err() {
+            self.clear_if_dead(&session);
+        }
+        res
+    }
+}
+
+impl ClipboardPort for LazyWaylandInput {
+    fn get_text(&self) -> Result<Option<String>> {
+        if !is_native_wayland() {
+            bail!(
+                "Clipboard access on Linux is only supported on native Wayland (X11 is not supported)"
+            );
+        }
+
+        let session = self.get_or_connect_session()?;
+        let res = session.get_text();
+        if res.is_err() {
+            self.clear_if_dead(&session);
+        }
+        res
+    }
+
+    fn set_text(&self, text: &str) -> Result<()> {
+        if !is_native_wayland() {
+            bail!(
+                "Clipboard access on Linux is only supported on native Wayland (X11 is not supported)"
+            );
+        }
+
+        let session = self.get_or_connect_session()?;
+        let res = session.set_text(text);
+        if res.is_err() {
+            self.clear_if_dead(&session);
+        }
+        res
+    }
+
+    fn clear(&self) -> Result<()> {
+        if !is_native_wayland() {
+            bail!(
+                "Clipboard access on Linux is only supported on native Wayland (X11 is not supported)"
+            );
+        }
+
+        let session = self.get_or_connect_session()?;
+        let res = session.clear();
         if res.is_err() {
             self.clear_if_dead(&session);
         }
@@ -1167,66 +1209,10 @@ mod tests {
     }
 
     #[test]
-    fn send_ctrl_v_with_handles_normal_and_partial_failures() {
-        let mut events = Vec::new();
-        send_ctrl_v_with(Duration::ZERO, |key, down| {
-            events.push((key, down));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(
-            events,
-            vec![
-                (KEY_LEFTCTRL, true),
-                (KEY_V, true),
-                (KEY_V, false),
-                (KEY_LEFTCTRL, false),
-            ]
-        );
-
-        // V press fails -> LeftCtrl must still be released
-        let mut press_fail_events = Vec::new();
-        let err = send_ctrl_v_with(Duration::ZERO, |key, down| {
-            press_fail_events.push((key, down));
-            if key == KEY_V && down {
-                bail!("v press failed");
-            }
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(format!("{err:#}").contains("v press failed"));
-        assert_eq!(
-            press_fail_events,
-            vec![(KEY_LEFTCTRL, true), (KEY_V, true), (KEY_LEFTCTRL, false)]
-        );
-
-        // V release fails -> LeftCtrl must still be released and V error preserved
-        let mut rel_fail_events = Vec::new();
-        let err = send_ctrl_v_with(Duration::ZERO, |key, down| {
-            rel_fail_events.push((key, down));
-            if key == KEY_V && !down {
-                bail!("v release failed");
-            }
-            Ok(())
-        })
-        .unwrap_err();
-        assert!(format!("{err:#}").contains("v release failed"));
-        assert_eq!(
-            rel_fail_events,
-            vec![
-                (KEY_LEFTCTRL, true),
-                (KEY_V, true),
-                (KEY_V, false),
-                (KEY_LEFTCTRL, false),
-            ]
-        );
-    }
-
-    #[test]
-    fn lazy_wayland_typer_rejects_invalid_text_before_portal() {
-        let typer = LazyWaylandTyper::new();
-        assert!(typer.type_text("a\nb").is_err());
-        assert!(typer.type_text("").is_err());
-        assert!(typer.type_text("   ").is_err());
+    fn lazy_wayland_input_rejects_invalid_text_before_portal() {
+        let input = LazyWaylandInput::new();
+        assert!(input.type_text("a\nb", PasteShortcut::CtrlV).is_err());
+        assert!(input.type_text("", PasteShortcut::CtrlShiftV).is_err());
+        assert!(input.type_text("   ", PasteShortcut::ShiftInsert).is_err());
     }
 }

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 
 use gemini_live::protocol::{FunctionBehavior, FunctionDeclaration};
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
-use desktop_io::typing::{TextTyper, TypeTextResult, validate_printable_text};
+use desktop_io::typing::{PasteShortcut, TextTyper, TypeTextResult, validate_printable_text};
 
 pub const TYPE_TEXT_TOOL_NAME: &str = "type_text";
 pub const TYPE_TEXT_BUSY_STATUS_TEXT: &str = "Đang gõ chữ...";
@@ -91,7 +91,7 @@ impl Tool for TypeTextTool {
             let owned_guard = exec_lock.lock_owned().await;
             let join_res = tokio::task::spawn_blocking(move || {
                 let _guard = owned_guard;
-                typer.type_text(&owned_text)
+                typer.type_text(&owned_text, PasteShortcut::CtrlV)
             })
             .await;
 
@@ -167,7 +167,11 @@ mod tests {
     }
 
     impl TextTyper for MockTyper {
-        fn type_text(&self, text: &str) -> anyhow::Result<TypeTextResult> {
+        fn type_text(
+            &self,
+            text: &str,
+            _paste_shortcut: PasteShortcut,
+        ) -> anyhow::Result<TypeTextResult> {
             let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_active.fetch_max(cur, Ordering::SeqCst);
 
@@ -311,7 +315,11 @@ mod tests {
         }
 
         impl TextTyper for GateTyper {
-            fn type_text(&self, text: &str) -> anyhow::Result<TypeTextResult> {
+            fn type_text(
+                &self,
+                text: &str,
+                _paste_shortcut: PasteShortcut,
+            ) -> anyhow::Result<TypeTextResult> {
                 self.events.lock().unwrap().push(format!("start:{text}"));
                 if text == "first" {
                     if let Some(tx) = self.first_started_tx.lock().unwrap().take() {

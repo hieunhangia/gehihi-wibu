@@ -1,4 +1,4 @@
-//! Native Windows typing backend using Win32 clipboard (`CF_UNICODETEXT`) and `SendInput` (`Ctrl+V`).
+//! Native Windows typing backend using Win32 clipboard (`CF_UNICODETEXT`) and `SendInput`.
 
 use std::mem::size_of;
 use std::ptr;
@@ -17,18 +17,19 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW,
-    SendInput, VK_CONTROL, VK_V,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+    MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
 };
 
 use crate::typing::{
-    ClipboardPasteTyper, ClipboardPort, PasteKeyPort, TextTyper, TypeTextResult,
+    ClipboardPasteTyper, ClipboardPort, KeyCombo, KeyboardPort, PasteShortcut, TextTyper,
+    TypeTextResult, send_key_combo_with,
 };
 
 const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 const CLIPBOARD_RETRY_ATTEMPTS: u32 = 10;
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(15);
-const PASTE_KEY_HOLD_DELAY: Duration = Duration::from_millis(10);
+const KEY_HOLD_DELAY: Duration = Duration::from_millis(10);
 
 fn encode_utf16_nul(text: &str) -> Result<Vec<u16>> {
     if text.contains('\0') {
@@ -261,10 +262,13 @@ impl ClipboardPort for WindowsClipboard {
     }
 }
 
-fn build_key_input(vk: u16, down: bool) -> INPUT {
+fn build_key_input(vk: u16, extended: bool, down: bool) -> INPUT {
     // SAFETY: `MapVirtualKeyW` translates a virtual-key code into a hardware scan code.
     let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
-    let flags = if down { 0 } else { KEYEVENTF_KEYUP };
+    let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
 
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -280,45 +284,36 @@ fn build_key_input(vk: u16, down: bool) -> INPUT {
     }
 }
 
-fn send_single_key(vk: u16, down: bool) -> Result<()> {
-    let input = build_key_input(vk, down);
+fn send_single_key(vk: u16, extended: bool, down: bool) -> Result<()> {
+    let input = build_key_input(vk, extended, down);
     // SAFETY: `&input` points to a single initialized `INPUT` struct of size `size_of::<INPUT>()`.
     let sent = unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
     if sent != 1 {
         // SAFETY: `GetLastError` reads the calling thread's last-error code.
         let err = unsafe { GetLastError() };
-        bail!("SendInput failed for vk={vk:#X} down={down} (Win32 error {err})");
+        bail!("SendInput failed for vk={vk:#X} extended={extended} down={down} (Win32 error {err})");
     }
     Ok(())
 }
 
-/// Win32 paste-only `SendInput` adapter (`Ctrl+V`).
-pub struct WindowsPasteKey;
+/// Win32 `SendInput` keyboard adapter.
+pub struct WindowsKeyboard;
 
-impl PasteKeyPort for WindowsPasteKey {
-    fn send_paste(&self) -> Result<()> {
-        send_single_key(VK_CONTROL, true).context("failed to press VK_CONTROL")?;
-
-        if let Err(press_err) = send_single_key(VK_V, true) {
-            let _ = send_single_key(VK_CONTROL, false);
-            return Err(press_err.context("failed to press VK_V"));
-        }
-
-        std::thread::sleep(PASTE_KEY_HOLD_DELAY);
-
-        let release_v_res = send_single_key(VK_V, false);
-        let release_ctrl_res = send_single_key(VK_CONTROL, false);
-
-        if let Err(err) = release_v_res {
-            return Err(err.context("failed to release VK_V"));
-        }
-        release_ctrl_res.context("failed to release VK_CONTROL")?;
-
-        Ok(())
+impl KeyboardPort for WindowsKeyboard {
+    fn press_combo(&self, combo: &KeyCombo) -> Result<()> {
+        let modifiers: Vec<(u16, bool)> = combo
+            .modifiers
+            .iter()
+            .map(|k| k.to_win32_vk())
+            .collect();
+        let key = combo.key.to_win32_vk();
+        send_key_combo_with(&modifiers, key, KEY_HOLD_DELAY, |(vk, extended), down| {
+            send_single_key(vk, extended, down)
+        })
     }
 }
 
-/// Native Windows [`TextTyper`] backed by [`WindowsClipboard`] and [`WindowsPasteKey`].
+/// Native Windows [`TextTyper`] backed by [`WindowsClipboard`] and [`WindowsKeyboard`].
 pub struct WindowsTyper {
     inner: ClipboardPasteTyper,
 }
@@ -327,7 +322,7 @@ impl WindowsTyper {
     /// Create a new [`WindowsTyper`].
     pub fn new() -> Self {
         Self {
-            inner: ClipboardPasteTyper::new(Arc::new(WindowsClipboard), Arc::new(WindowsPasteKey)),
+            inner: ClipboardPasteTyper::new(Arc::new(WindowsClipboard), Arc::new(WindowsKeyboard)),
         }
     }
 }
@@ -339,8 +334,8 @@ impl Default for WindowsTyper {
 }
 
 impl TextTyper for WindowsTyper {
-    fn type_text(&self, text: &str) -> Result<TypeTextResult> {
-        self.inner.type_text(text)
+    fn type_text(&self, text: &str, paste_shortcut: PasteShortcut) -> Result<TypeTextResult> {
+        self.inner.type_text(text, paste_shortcut)
     }
 }
 
