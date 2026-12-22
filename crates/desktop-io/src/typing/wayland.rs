@@ -1,5 +1,5 @@
-//! Native Linux Wayland typing backend using `xdg-desktop-portal`
-//! (`org.freedesktop.portal.RemoteDesktop` + `org.freedesktop.portal.Clipboard`).
+//! Native Linux Wayland typing and control backend using `xdg-desktop-portal` v2
+//! (`org.freedesktop.portal.RemoteDesktop` + `ConnectToEIS` via `reis`, with optional `org.freedesktop.portal.Clipboard`).
 
 use std::collections::HashMap;
 use std::env;
@@ -17,7 +17,8 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Str, Value};
 use zbus::{Connection, Proxy};
 
-use crate::token_store::{load_restore_token, save_restore_token};
+use crate::token_store::{clear_restore_token, load_restore_token, save_restore_token};
+use crate::typing::wayland_eis::{EisClient, PortalStreamInfo};
 use crate::typing::{
     ClipboardPasteTyper, ClipboardPort, DEFAULT_PASTE_RESTORE_DELAY, KeyCombo, KeyboardPort,
     PasteShortcut, TextTyper, TypeTextResult, send_key_combo_with, validate_printable_text,
@@ -27,8 +28,7 @@ use crate::control::wayland_pw::PipeWireSnapshotReceiver;
 #[cfg(feature = "control")]
 use crate::control::{
     DEFAULT_DRAG_STEPS, MouseButton, NormalizedPoint, PointerPort, ScreenSnapshot,
-    ScreenSnapshotPort, ScrollDirection, normalized_to_stream_coords, run_click_with,
-    run_drag_with, validate_scroll_ticks,
+    ScreenSnapshotPort, ScrollDirection, run_click_with, run_drag_with, validate_scroll_ticks,
 };
 #[cfg(feature = "control")]
 use crate::screen::frame::encode_frame_jpeg;
@@ -58,11 +58,12 @@ const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_PORTAL_START_TIMEOUT: Duration = Duration::from_secs(60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
-const INPUT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const TRANSFER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SELECTION_WRITE_DONE_TIMEOUT: Duration = Duration::from_secs(2);
 const KEY_HOLD_DELAY: Duration = Duration::from_millis(10);
+const CLIPBOARD_UNSUPPORTED_MSG: &str =
+    "Wayland portal clipboard is not supported or not granted by the active compositor portal";
 #[cfg(feature = "control")]
 const POINTER_SETTLE_DELAY: Duration = Duration::from_millis(20);
 #[cfg(feature = "control")]
@@ -189,7 +190,7 @@ fn extract_portal_mime_types(owned: &OwnedValue) -> Vec<String> {
 }
 
 #[cfg(feature = "control")]
-fn parse_portal_streams(owned: &OwnedValue) -> Option<(u32, Option<(u32, u32)>)> {
+fn parse_portal_streams(owned: &OwnedValue) -> Option<PortalStreamInfo> {
     let val: &Value<'_> = owned;
     let Value::Array(arr) = unwrap_value(val) else {
         return None;
@@ -203,29 +204,71 @@ fn parse_portal_streams(owned: &OwnedValue) -> Option<(u32, Option<(u32, u32)>)>
         Value::U32(id) => *id,
         _ => return None,
     };
-    let size = fields.get(1).and_then(|props_val| {
-        let Value::Dict(dict) = unwrap_value(props_val) else {
-            return None;
-        };
-        let size_key = Str::from("size");
-        let size_val = dict.get::<Str<'_>, Value<'_>>(&size_key).ok()??;
-        let Value::Structure(sz) = unwrap_value(&size_val) else {
-            return None;
-        };
-        let sz_fields = sz.fields();
-        let w = match unwrap_value(sz_fields.first()?) {
-            Value::I32(v) if *v > 0 => *v as u32,
-            Value::U32(v) if *v > 0 => *v,
-            _ => return None,
-        };
-        let h = match unwrap_value(sz_fields.get(1)?) {
-            Value::I32(v) if *v > 0 => *v as u32,
-            Value::U32(v) if *v > 0 => *v,
-            _ => return None,
-        };
-        Some((w, h))
-    });
-    Some((node_id, size))
+
+    let (logical_size, position, mapping_id) = match fields.get(1).map(unwrap_value) {
+        Some(Value::Dict(dict)) => {
+            let logical_size = dict
+                .get::<Str<'_>, Value<'_>>(&Str::from("size"))
+                .ok()
+                .flatten()
+                .and_then(|size_val| {
+                    let Value::Structure(sz) = unwrap_value(&size_val) else {
+                        return None;
+                    };
+                    let sz_fields = sz.fields();
+                    let w = match unwrap_value(sz_fields.first()?) {
+                        Value::I32(v) if *v > 0 => *v as u32,
+                        Value::U32(v) if *v > 0 => *v,
+                        _ => return None,
+                    };
+                    let h = match unwrap_value(sz_fields.get(1)?) {
+                        Value::I32(v) if *v > 0 => *v as u32,
+                        Value::U32(v) if *v > 0 => *v,
+                        _ => return None,
+                    };
+                    Some((w, h))
+                });
+
+            let position = dict
+                .get::<Str<'_>, Value<'_>>(&Str::from("position"))
+                .ok()
+                .flatten()
+                .and_then(|pos_val| {
+                    let Value::Structure(pos) = unwrap_value(&pos_val) else {
+                        return None;
+                    };
+                    let pos_fields = pos.fields();
+                    let x = match unwrap_value(pos_fields.first()?) {
+                        Value::I32(v) => *v,
+                        _ => return None,
+                    };
+                    let y = match unwrap_value(pos_fields.get(1)?) {
+                        Value::I32(v) => *v,
+                        _ => return None,
+                    };
+                    Some((x, y))
+                });
+
+            let mapping_id = dict
+                .get::<Str<'_>, Value<'_>>(&Str::from("mapping_id"))
+                .ok()
+                .flatten()
+                .and_then(|mid_val| match unwrap_value(&mid_val) {
+                    Value::Str(s) if !s.as_str().is_empty() => Some(s.as_str().to_string()),
+                    _ => None,
+                });
+
+            (logical_size, position, mapping_id)
+        }
+        _ => (None, None, None),
+    };
+
+    Some(PortalStreamInfo {
+        node_id,
+        logical_size,
+        position,
+        mapping_id,
+    })
 }
 
 fn select_preferred_text_mime(available: &[String]) -> Option<&str> {
@@ -337,27 +380,25 @@ struct ClipboardState {
 
 enum PortalCommand {
     KeyboardKeycode {
-        keycode: i32,
+        keycode: u32,
         pressed: bool,
         reply: oneshot::Sender<Result<()>>,
     },
     #[cfg(feature = "control")]
     PointerMotionAbsolute {
-        stream: u32,
-        x: f64,
-        y: f64,
+        point: NormalizedPoint,
         reply: oneshot::Sender<Result<()>>,
     },
     #[cfg(feature = "control")]
     PointerButton {
-        button: i32,
+        button: u32,
         pressed: bool,
         reply: oneshot::Sender<Result<()>>,
     },
     #[cfg(feature = "control")]
-    PointerAxisDiscrete {
-        axis: u32,
-        steps: i32,
+    PointerScrollDiscrete {
+        direction: ScrollDirection,
+        ticks: u32,
         reply: oneshot::Sender<Result<()>>,
     },
     ClipboardGetText {
@@ -439,12 +480,9 @@ async fn close_portal_session(conn: &Connection, session_path: &OwnedObjectPath)
 
 #[cfg(feature = "control")]
 struct ControlStreamState {
-    node_id: u32,
-    logical_size: Option<(u32, u32)>,
     pw_receiver: PipeWireSnapshotReceiver,
 }
 
-#[cfg(feature = "control")]
 fn is_portal_cancelled_error(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}");
     msg.contains("cancelled or denied")
@@ -453,36 +491,43 @@ fn is_portal_cancelled_error(err: &anyhow::Error) -> bool {
 struct PortalHandles {
     conn: Connection,
     session_path: OwnedObjectPath,
-    remote_desktop: Proxy<'static>,
+    eis: EisClient,
     clipboard: Proxy<'static>,
-    owner_changed: zbus::proxy::SignalStream<'static>,
-    transfer_req: zbus::proxy::SignalStream<'static>,
+    clipboard_enabled: bool,
+    owner_changed: Option<zbus::proxy::SignalStream<'static>>,
+    transfer_req: Option<zbus::proxy::SignalStream<'static>>,
     #[cfg(feature = "control")]
     control_stream: Option<ControlStreamState>,
 }
 
 async fn connect_portal_session(include_control: bool) -> Result<PortalHandles> {
     #[cfg(feature = "control")]
-    if include_control {
-        let saved_token = control_restore_token_path().and_then(|p| load_restore_token(&p));
-        return match try_connect_portal_session(true, saved_token.as_deref()).await {
-            Ok(handles) => Ok(handles),
-            Err(err) => {
-                if saved_token.is_some() && !is_portal_cancelled_error(&err) {
-                    tracing::warn!(
-                        error = %err,
-                        "Wayland control portal handshake with restore token failed; retrying once without restore token"
-                    );
-                    return try_connect_portal_session(true, None).await;
-                }
-                Err(err)
-            }
-        };
-    }
+    let token_path = if include_control {
+        control_restore_token_path()
+    } else {
+        typing_restore_token_path()
+    };
+    #[cfg(not(feature = "control"))]
+    let token_path = typing_restore_token_path();
 
-    let _ = include_control;
-    let saved_token = typing_restore_token_path().and_then(|p| load_restore_token(&p));
-    try_connect_portal_session(false, saved_token.as_deref()).await
+    let saved_token = token_path.as_ref().and_then(|p| load_restore_token(p));
+    match try_connect_portal_session(include_control, saved_token.as_deref()).await {
+        Ok(handles) => Ok(handles),
+        Err(err) => {
+            if saved_token.is_some() && !is_portal_cancelled_error(&err) {
+                if let Some(ref path) = token_path {
+                    clear_restore_token(path);
+                }
+                tracing::warn!(
+                    error = %err,
+                    include_control,
+                    "Wayland portal handshake with restore token failed; cleared stale token and retrying once"
+                );
+                return try_connect_portal_session(include_control, None).await;
+            }
+            Err(err)
+        }
+    }
 }
 
 async fn try_connect_portal_session(
@@ -533,8 +578,10 @@ async fn try_connect_portal_session(
         .context("invalid RemoteDesktop session_handle object path")?;
 
     struct InitHandles {
-        owner_changed: zbus::proxy::SignalStream<'static>,
-        transfer_req: zbus::proxy::SignalStream<'static>,
+        eis: EisClient,
+        clipboard_enabled: bool,
+        owner_changed: Option<zbus::proxy::SignalStream<'static>>,
+        transfer_req: Option<zbus::proxy::SignalStream<'static>>,
         #[cfg(feature = "control")]
         control_stream: Option<ControlStreamState>,
     }
@@ -594,13 +641,27 @@ async fn try_connect_portal_session(
         };
 
         let clip_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        tokio::time::timeout(
+        let clipboard_requested = match tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
             clipboard.call::<_, _, ()>("RequestClipboard", &(&session_path, clip_opts)),
         )
         .await
-        .context("timed out calling Clipboard.RequestClipboard")?
-        .context("Wayland portal Clipboard.RequestClipboard is required for typing")?;
+        {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "Clipboard.RequestClipboard is not supported by the active portal; continuing without portal clipboard"
+                );
+                false
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "timed out calling Clipboard.RequestClipboard; continuing without portal clipboard"
+                );
+                false
+            }
+        };
 
         let start_token = next_portal_token(&format!("{prefix}_start"));
         let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
@@ -616,11 +677,15 @@ async fn try_connect_portal_session(
         )
         .await?;
 
-        let clipboard_enabled = start_results
-            .get("clipboard_enabled")
-            .is_some_and(extract_bool_value);
+        let clipboard_enabled = clipboard_requested
+            && start_results
+                .get("clipboard_enabled")
+                .is_some_and(extract_bool_value);
         if !clipboard_enabled {
-            bail!("Wayland portal clipboard permission was not granted");
+            tracing::warn!(
+                clipboard_requested,
+                "Wayland portal clipboard is disabled for this session; keyboard/pointer input will continue without clipboard"
+            );
         }
 
         if let Some(new_token) = start_results
@@ -645,8 +710,8 @@ async fn try_connect_portal_session(
         }
 
         #[cfg(feature = "control")]
-        let control_stream = if let Some(sc) = screencast_proxy {
-            let (node_id, logical_size) = start_results
+        let (control_stream, stream_info) = if let Some(sc) = screencast_proxy {
+            let info = start_results
                 .get("streams")
                 .and_then(parse_portal_streams)
                 .context("RemoteDesktop.Start did not return any ScreenCast streams")?;
@@ -660,26 +725,46 @@ async fn try_connect_portal_session(
             .context("timed out calling ScreenCast.OpenPipeWireRemote")?
             .context("ScreenCast.OpenPipeWireRemote failed")?;
             let pw_fd: OwnedFd = zfd.into();
-            let pw_receiver = PipeWireSnapshotReceiver::start(pw_fd, node_id)?;
-            Some(ControlStreamState {
-                node_id,
-                logical_size,
-                pw_receiver,
-            })
+            let pw_receiver = PipeWireSnapshotReceiver::start(pw_fd, info.node_id)?;
+            (Some(ControlStreamState { pw_receiver }), Some(info))
         } else {
-            None
+            (None, None)
+        };
+        #[cfg(not(feature = "control"))]
+        let stream_info: Option<PortalStreamInfo> = None;
+
+        let eis_opts: HashMap<&str, Value<'_>> = HashMap::new();
+        let eis_zfd: ZOwnedFd = tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            remote_desktop.call("ConnectToEIS", &(&session_path, eis_opts)),
+        )
+        .await
+        .context("timed out calling RemoteDesktop.ConnectToEIS")?
+        .context(
+            "RemoteDesktop.ConnectToEIS failed; compositor portal must support XDG RemoteDesktop Portal v2 with EIS",
+        )?;
+        let eis_fd: OwnedFd = eis_zfd.into();
+        let eis = EisClient::connect(eis_fd, include_control, stream_info, HANDSHAKE_TIMEOUT)
+            .await
+            .context("failed to establish EIS input session")?;
+
+        let (owner_changed, transfer_req) = if clipboard_enabled {
+            let oc = clipboard
+                .receive_signal("SelectionOwnerChanged")
+                .await
+                .context("failed to subscribe to Clipboard.SelectionOwnerChanged")?;
+            let tr = clipboard
+                .receive_signal("SelectionTransfer")
+                .await
+                .context("failed to subscribe to Clipboard.SelectionTransfer")?;
+            (Some(oc), Some(tr))
+        } else {
+            (None, None)
         };
 
-        let owner_changed = clipboard
-            .receive_signal("SelectionOwnerChanged")
-            .await
-            .context("failed to subscribe to Clipboard.SelectionOwnerChanged")?;
-        let transfer_req = clipboard
-            .receive_signal("SelectionTransfer")
-            .await
-            .context("failed to subscribe to Clipboard.SelectionTransfer")?;
-
         Ok(InitHandles {
+            eis,
+            clipboard_enabled,
             owner_changed,
             transfer_req,
             #[cfg(feature = "control")]
@@ -692,8 +777,9 @@ async fn try_connect_portal_session(
         Ok(init) => Ok(PortalHandles {
             conn,
             session_path,
-            remote_desktop,
+            eis: init.eis,
             clipboard,
+            clipboard_enabled: init.clipboard_enabled,
             owner_changed: init.owner_changed,
             transfer_req: init.transfer_req,
             #[cfg(feature = "control")]
@@ -816,6 +902,15 @@ async fn handle_selection_transfer(
     .await;
 }
 
+async fn next_optional_signal(
+    stream: &mut Option<zbus::proxy::SignalStream<'static>>,
+) -> Option<zbus::Message> {
+    match stream {
+        Some(s) => s.next().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_portal_loop(
     mut handles: PortalHandles,
     mut cmd_rx: mpsc::UnboundedReceiver<PortalCommand>,
@@ -831,67 +926,29 @@ async fn run_portal_loop(
                 };
                 match cmd {
                     PortalCommand::KeyboardKeycode { keycode, pressed, reply } => {
-                        let key_state = if pressed { 1u32 } else { 0u32 };
-                        let opts: HashMap<&str, Value<'_>> = HashMap::new();
-                        let res = tokio::time::timeout(
-                            INPUT_CALL_TIMEOUT,
-                            handles.remote_desktop.call::<_, _, ()>(
-                                "NotifyKeyboardKeycode",
-                                &(&handles.session_path, opts, keycode, key_state),
-                            ),
-                        )
-                        .await
-                        .context("timed out calling NotifyKeyboardKeycode")
-                        .and_then(|r| r.context("NotifyKeyboardKeycode failed"));
+                        let res = handles.eis.send_key(keycode, pressed);
                         let _ = reply.send(res);
                     }
                     #[cfg(feature = "control")]
-                    PortalCommand::PointerMotionAbsolute { stream, x, y, reply } => {
-                        let opts: HashMap<&str, Value<'_>> = HashMap::new();
-                        let res = tokio::time::timeout(
-                            INPUT_CALL_TIMEOUT,
-                            handles.remote_desktop.call::<_, _, ()>(
-                                "NotifyPointerMotionAbsolute",
-                                &(&handles.session_path, opts, stream, x, y),
-                            ),
-                        )
-                        .await
-                        .context("timed out calling NotifyPointerMotionAbsolute")
-                        .and_then(|r| r.context("NotifyPointerMotionAbsolute failed"));
+                    PortalCommand::PointerMotionAbsolute { point, reply } => {
+                        let res = handles.eis.send_pointer_motion_absolute(point);
                         let _ = reply.send(res);
                     }
                     #[cfg(feature = "control")]
                     PortalCommand::PointerButton { button, pressed, reply } => {
-                        let state = if pressed { 1u32 } else { 0u32 };
-                        let opts: HashMap<&str, Value<'_>> = HashMap::new();
-                        let res = tokio::time::timeout(
-                            INPUT_CALL_TIMEOUT,
-                            handles.remote_desktop.call::<_, _, ()>(
-                                "NotifyPointerButton",
-                                &(&handles.session_path, opts, button, state),
-                            ),
-                        )
-                        .await
-                        .context("timed out calling NotifyPointerButton")
-                        .and_then(|r| r.context("NotifyPointerButton failed"));
+                        let res = handles.eis.send_pointer_button(button, pressed);
                         let _ = reply.send(res);
                     }
                     #[cfg(feature = "control")]
-                    PortalCommand::PointerAxisDiscrete { axis, steps, reply } => {
-                        let opts: HashMap<&str, Value<'_>> = HashMap::new();
-                        let res = tokio::time::timeout(
-                            INPUT_CALL_TIMEOUT,
-                            handles.remote_desktop.call::<_, _, ()>(
-                                "NotifyPointerAxisDiscrete",
-                                &(&handles.session_path, opts, axis, steps),
-                            ),
-                        )
-                        .await
-                        .context("timed out calling NotifyPointerAxisDiscrete")
-                        .and_then(|r| r.context("NotifyPointerAxisDiscrete failed"));
+                    PortalCommand::PointerScrollDiscrete { direction, ticks, reply } => {
+                        let res = handles.eis.send_pointer_scroll_discrete(direction, ticks);
                         let _ = reply.send(res);
                     }
                     PortalCommand::ClipboardGetText { timeout, reply } => {
+                        if !handles.clipboard_enabled {
+                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
+                            continue;
+                        }
                         let clipboard = handles.clipboard.clone();
                         let session_path = handles.session_path.clone();
                         let state = Arc::clone(&state);
@@ -901,6 +958,10 @@ async fn run_portal_loop(
                         });
                     }
                     PortalCommand::ClipboardSetText { text, timeout, reply } => {
+                        if !handles.clipboard_enabled {
+                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
+                            continue;
+                        }
                         let prev_state = {
                             let mut guard = state.lock().await;
                             let prev = (guard.owned_text.clone(), guard.session_is_owner, guard.available_mimes.clone());
@@ -929,6 +990,10 @@ async fn run_portal_loop(
                         let _ = reply.send(res);
                     }
                     PortalCommand::ClipboardClear { timeout, reply } => {
+                        if !handles.clipboard_enabled {
+                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
+                            continue;
+                        }
                         {
                             let mut guard = state.lock().await;
                             guard.owned_text = None;
@@ -952,7 +1017,13 @@ async fn run_portal_loop(
                     }
                 }
             }
-            sig = handles.owner_changed.next() => {
+            eis_res = handles.eis.next_event_and_handle() => {
+                if let Err(err) = eis_res {
+                    tracing::warn!(error = %err, "Wayland EIS event stream terminated");
+                    break;
+                }
+            }
+            sig = next_optional_signal(&mut handles.owner_changed) => {
                 let Some(msg) = sig else {
                     break;
                 };
@@ -969,7 +1040,7 @@ async fn run_portal_loop(
                     }
                 }
             }
-            sig = handles.transfer_req.next() => {
+            sig = next_optional_signal(&mut handles.transfer_req) => {
                 let Some(msg) = sig else {
                     break;
                 };
@@ -987,6 +1058,7 @@ async fn run_portal_loop(
         }
     }
 
+    handles.eis.shutdown();
     alive.store(false, Ordering::Release);
     close_portal_session(&handles.conn, &handles.session_path).await;
 }
@@ -1110,7 +1182,7 @@ impl WaylandPortalSession {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(PortalCommand::KeyboardKeycode {
-                keycode,
+                keycode: keycode as u32,
                 pressed,
                 reply: reply_tx,
             })
@@ -1128,37 +1200,14 @@ impl WaylandPortalSession {
     }
 
     #[cfg(feature = "control")]
-    fn resolve_pointer_dimensions(&self, stream: &ControlStreamState) -> Result<(u32, u32)> {
-        if let Some(size) = stream.logical_size
-            && size.0 > 0
-            && size.1 > 0
-        {
-            return Ok(size);
-        }
-        if let Some(size) = stream.pw_receiver.stream_size()
-            && size.0 > 0
-            && size.1 > 0
-        {
-            return Ok(size);
-        }
-        let frame = stream.pw_receiver.capture_frame(SNAPSHOT_TIMEOUT)?;
-        if frame.width == 0 || frame.height == 0 {
-            bail!("Wayland snapshot frame reported zero dimensions");
-        }
-        Ok((frame.width, frame.height))
-    }
-
-    #[cfg(feature = "control")]
-    fn send_pointer_motion(&self, stream: u32, x: f64, y: f64) -> Result<()> {
+    fn send_pointer_motion(&self, point: NormalizedPoint) -> Result<()> {
         if !self.is_alive() {
             bail!("Wayland portal session is no longer active");
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(PortalCommand::PointerMotionAbsolute {
-                stream,
-                x,
-                y,
+                point,
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("Wayland portal session channel closed"))?;
@@ -1168,7 +1217,7 @@ impl WaylandPortalSession {
     }
 
     #[cfg(feature = "control")]
-    fn send_pointer_button(&self, button: i32, pressed: bool) -> Result<()> {
+    fn send_pointer_button(&self, button: u32, pressed: bool) -> Result<()> {
         if !self.is_alive() {
             bail!("Wayland portal session is no longer active");
         }
@@ -1186,21 +1235,25 @@ impl WaylandPortalSession {
     }
 
     #[cfg(feature = "control")]
-    fn send_pointer_axis_discrete(&self, axis: u32, steps: i32) -> Result<()> {
+    fn send_pointer_scroll_discrete(
+        &self,
+        direction: ScrollDirection,
+        ticks: u32,
+    ) -> Result<()> {
         if !self.is_alive() {
             bail!("Wayland portal session is no longer active");
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
-            .send(PortalCommand::PointerAxisDiscrete {
-                axis,
-                steps,
+            .send(PortalCommand::PointerScrollDiscrete {
+                direction,
+                ticks,
                 reply: reply_tx,
             })
             .map_err(|_| anyhow!("Wayland portal session channel closed"))?;
         reply_rx
             .blocking_recv()
-            .context("Wayland portal session dropped pointer axis reply")?
+            .context("Wayland portal session dropped pointer scroll reply")?
     }
 }
 
@@ -1283,10 +1336,7 @@ impl PointerPort for WaylandPortalSession {
         button: MouseButton,
         double_click: bool,
     ) -> Result<()> {
-        let stream = self.require_control_stream()?;
-        let (w, h) = self.resolve_pointer_dimensions(stream)?;
-        let node_id = stream.node_id;
-        let evdev = button.to_evdev_button();
+        let evdev = button.to_evdev_button() as u32;
 
         run_click_with(
             point,
@@ -1294,10 +1344,7 @@ impl PointerPort for WaylandPortalSession {
             POINTER_SETTLE_DELAY,
             POINTER_HOLD_DELAY,
             DOUBLE_CLICK_GAP,
-            |pt| {
-                let (x, y) = normalized_to_stream_coords(pt, w, h)?;
-                self.send_pointer_motion(node_id, x, y)
-            },
+            |pt| self.send_pointer_motion(pt),
             |pressed| self.send_pointer_button(evdev, pressed),
         )
     }
@@ -1309,22 +1356,15 @@ impl PointerPort for WaylandPortalSession {
         ticks: u32,
     ) -> Result<()> {
         let ticks = validate_scroll_ticks(ticks)?;
-        let stream = self.require_control_stream()?;
         if let Some(pt) = point {
-            let (w, h) = self.resolve_pointer_dimensions(stream)?;
-            let (x, y) = normalized_to_stream_coords(pt, w, h)?;
-            self.send_pointer_motion(stream.node_id, x, y)?;
+            self.send_pointer_motion(pt)?;
             std::thread::sleep(POINTER_SETTLE_DELAY);
         }
-        let (axis, steps) = direction.to_wayland_axis_steps(ticks);
-        self.send_pointer_axis_discrete(axis, steps)
+        self.send_pointer_scroll_discrete(direction, ticks)
     }
 
     fn drag(&self, from: NormalizedPoint, to: NormalizedPoint, button: MouseButton) -> Result<()> {
-        let stream = self.require_control_stream()?;
-        let (w, h) = self.resolve_pointer_dimensions(stream)?;
-        let node_id = stream.node_id;
-        let evdev = button.to_evdev_button();
+        let evdev = button.to_evdev_button() as u32;
 
         run_drag_with(
             from,
@@ -1332,10 +1372,7 @@ impl PointerPort for WaylandPortalSession {
             DEFAULT_DRAG_STEPS,
             POINTER_SETTLE_DELAY,
             DRAG_STEP_DELAY,
-            |pt| {
-                let (x, y) = normalized_to_stream_coords(pt, w, h)?;
-                self.send_pointer_motion(node_id, x, y)
-            },
+            |pt| self.send_pointer_motion(pt),
             |pressed| self.send_pointer_button(evdev, pressed),
         )
     }
@@ -1920,22 +1957,53 @@ mod tests {
 
     #[cfg(feature = "control")]
     #[test]
-    fn parse_portal_streams_handles_size_missing_size_and_empty() {
-        // Stream with size (i32, i32)
-        let mut props_with_size: HashMap<String, Value<'_>> = HashMap::new();
-        props_with_size.insert("size".to_string(), Value::from((1920i32, 1080i32)));
-        let streams_with_size = Value::from(vec![(42u32, props_with_size)]);
-        let owned_with_size = OwnedValue::try_from(streams_with_size).unwrap();
+    fn parse_portal_streams_handles_all_partial_empty_and_malformed() {
+        // Stream with size, position, and mapping_id
+        let mut props_full: HashMap<String, Value<'_>> = HashMap::new();
+        props_full.insert("size".to_string(), Value::from((1920i32, 1080i32)));
+        props_full.insert("position".to_string(), Value::from((-1920i32, 0i32)));
+        props_full.insert("mapping_id".to_string(), Value::from("DP-2"));
+        let streams_full = Value::from(vec![(42u32, props_full)]);
+        let owned_full = OwnedValue::try_from(streams_full).unwrap();
         assert_eq!(
-            parse_portal_streams(&owned_with_size),
-            Some((42, Some((1920, 1080))))
+            parse_portal_streams(&owned_full),
+            Some(PortalStreamInfo {
+                node_id: 42,
+                logical_size: Some((1920, 1080)),
+                position: Some((-1920, 0)),
+                mapping_id: Some("DP-2".to_string()),
+            })
         );
 
-        // Stream without size dict entry
+        // Stream with partial fields (only u32 size, empty mapping_id ignored)
+        let mut props_partial: HashMap<String, Value<'_>> = HashMap::new();
+        props_partial.insert("size".to_string(), Value::from((2560u32, 1440u32)));
+        props_partial.insert("mapping_id".to_string(), Value::from(""));
+        let streams_partial = Value::from(vec![(55u32, props_partial)]);
+        let owned_partial = OwnedValue::try_from(streams_partial).unwrap();
+        assert_eq!(
+            parse_portal_streams(&owned_partial),
+            Some(PortalStreamInfo {
+                node_id: 55,
+                logical_size: Some((2560, 1440)),
+                position: None,
+                mapping_id: None,
+            })
+        );
+
+        // Stream without dict entries
         let props_empty: HashMap<String, Value<'_>> = HashMap::new();
         let streams_no_size = Value::from(vec![(77u32, props_empty)]);
         let owned_no_size = OwnedValue::try_from(streams_no_size).unwrap();
-        assert_eq!(parse_portal_streams(&owned_no_size), Some((77, None)));
+        assert_eq!(
+            parse_portal_streams(&owned_no_size),
+            Some(PortalStreamInfo {
+                node_id: 77,
+                logical_size: None,
+                position: None,
+                mapping_id: None,
+            })
+        );
 
         // Empty array -> None
         let empty: Vec<(u32, HashMap<String, Value<'_>>)> = Vec::new();

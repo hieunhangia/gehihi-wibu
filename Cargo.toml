@@ -49,6 +49,7 @@ gltf = { version = "1.4", default-features = false, features = ["extras", "names
 image = { version = "0.25", default-features = false }
 pipewire = "0.10"
 raw-window-handle = "0.6"
+reis = { version = "0.7", features = ["tokio"] }
 reqwest = { version = "0.13", features = ["json"] }
 ringbuf = "0.6"
 rustls = { version = "0.23", features = ["ring"] }

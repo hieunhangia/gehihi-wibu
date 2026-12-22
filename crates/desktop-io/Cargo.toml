@@ -28,6 +28,7 @@ screen = [
 typing = [
     "dep:anyhow",
     "dep:futures-util",
+    "dep:reis",
     "dep:serde",
     "dep:windows-sys",
     "dep:zbus",
@@ -41,7 +42,6 @@ control = ["screen", "typing"]
 [dependencies]
 anyhow = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
 image = { workspace = true, features = ["jpeg", "png"], optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -50,7 +50,9 @@ tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 pipewire = { workspace = true, optional = true }
+reis = { workspace = true, optional = true }
 x11rb = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
 

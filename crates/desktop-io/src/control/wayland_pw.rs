@@ -23,7 +23,6 @@ const FRESH_FRAME_WAIT: Duration = Duration::from_millis(200);
 #[derive(Default)]
 struct SnapshotState {
     frame: Option<RawFrame>,
-    stream_size: Option<(u32, u32)>,
     seq: u64,
     error: Option<String>,
 }
@@ -138,11 +137,6 @@ impl PipeWireSnapshotReceiver {
             .context("PipeWire snapshot frame unavailable")
     }
 
-    pub(crate) fn stream_size(&self) -> Option<(u32, u32)> {
-        let (lock, _) = &*self.state;
-        lock.lock().ok().and_then(|g| g.stream_size)
-    }
-
     pub(crate) fn stop(&self) {
         self.running.store(false, Ordering::Release);
         let _ = self.quit_tx.send(());
@@ -212,7 +206,6 @@ fn run_snapshot_pw_loop(
     let state_changed_running = Arc::clone(&running);
     let state_changed_store = Arc::clone(&state);
 
-    let param_state = Arc::clone(&state);
     let proc_running = Arc::clone(&running);
     let proc_immediate = Arc::clone(&immediate_flag);
     let proc_state = Arc::clone(&state);
@@ -284,10 +277,6 @@ fn run_snapshot_pw_loop(
                 height: size.height,
                 pixel_format,
             });
-            let (lock, _) = &*param_state;
-            if let Ok(mut guard) = lock.lock() {
-                guard.stream_size = Some((size.width, size.height));
-            }
         })
         .process(move |stream, user_data| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
