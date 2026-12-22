@@ -8,7 +8,6 @@ default = ["cursor", "screen", "typing", "control"]
 cursor = [
     "dep:serde_json",
     "dep:windows-sys",
-    "dep:x11rb",
     "tokio/sync",
 ]
 screen = [
@@ -18,7 +17,6 @@ screen = [
     "dep:bytes",
     "dep:image",
     "dep:pipewire",
-    "dep:x11rb",
     "dep:xcap",
     "tokio/macros",
     "tokio/rt",
@@ -61,7 +59,6 @@ wayland-client = { workspace = true, optional = true }
 wayland-protocols = { workspace = true, optional = true }
 wayland-protocols-misc = { workspace = true, optional = true }
 wayland-protocols-wlr = { workspace = true, optional = true }
-x11rb = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]

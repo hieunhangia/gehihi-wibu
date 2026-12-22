@@ -68,8 +68,7 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wgpu = "27"
 windows = "0.58"
 windows-sys = "0.59"
-winit = "0.30"
-x11rb = "0.13"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
 xcap = "0.9"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }

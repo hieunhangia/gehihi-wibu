@@ -34,7 +34,7 @@ pub enum CursorCoordinateSpace {
     /// Coordinates and screen dimensions are in OS logical pixels (e.g., Hyprland IPC).
     #[default]
     Logical,
-    /// Coordinates and screen dimensions are in physical pixels (e.g., Win32, X11, PipeWire).
+    /// Coordinates and screen dimensions are in physical pixels (e.g., Win32, PipeWire).
     Physical,
 }
 
@@ -313,7 +313,7 @@ use linux::PlatformPointerProbe;
 #[cfg(target_os = "windows")]
 use windows::PlatformPointerProbe;
 
-/// Lightweight on-demand physical pointer coordinate probe (Win32 `GetCursorPos` / X11 `query_pointer`).
+/// Lightweight on-demand physical pointer coordinate probe (Win32 `GetCursorPos`; unsupported on native Wayland).
 pub struct GlobalPointerProbe {
     inner: PlatformPointerProbe,
 }

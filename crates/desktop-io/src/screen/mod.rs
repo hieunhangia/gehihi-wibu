@@ -3,14 +3,13 @@ pub use crate::token_store;
 
 #[cfg(target_os = "linux")]
 mod linux_wayland;
-#[cfg(target_os = "linux")]
-mod linux_x11;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 
 use std::env;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "windows")]
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,7 +25,6 @@ use crate::screen::frame::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayServer {
     Wayland,
-    X11,
     Windows,
     Unknown,
 }
@@ -46,13 +44,6 @@ pub fn detect_display_server_from_env<F: Fn(&str) -> Option<String>>(lookup: F) 
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"));
         if has_wayland_display || is_wayland_session {
             return DisplayServer::Wayland;
-        }
-
-        let has_x11_display = lookup("DISPLAY").is_some_and(|v| !v.trim().is_empty());
-        let is_x11_session = lookup("XDG_SESSION_TYPE")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("x11"));
-        if has_x11_display || is_x11_session {
-            return DisplayServer::X11;
         }
 
         DisplayServer::Unknown
@@ -131,8 +122,6 @@ pub fn format_screen_error_vietnamese(err: &str) -> String {
 enum BackendHandle {
     #[cfg(target_os = "linux")]
     Wayland(linux_wayland::WaylandCaptureHandle),
-    #[cfg(target_os = "linux")]
-    X11(linux_x11::X11CaptureHandle),
     #[cfg(target_os = "windows")]
     Windows(windows::WindowsCaptureHandle),
 }
@@ -175,17 +164,6 @@ impl ScreenCaptureEngine {
                 .map_err(|err| anyhow::anyhow!(format_screen_error_vietnamese(&err.to_string())))?;
                 BackendHandle::Wayland(handle)
             }
-            #[cfg(target_os = "linux")]
-            DisplayServer::X11 => {
-                let handle = linux_x11::X11CaptureHandle::start(
-                    config,
-                    event_tx.clone(),
-                    Arc::clone(&running),
-                    Arc::clone(&immediate_flag),
-                )
-                .map_err(|err| anyhow::anyhow!(format_screen_error_vietnamese(&err.to_string())))?;
-                BackendHandle::X11(handle)
-            }
             #[cfg(target_os = "windows")]
             DisplayServer::Windows => {
                 let handle = windows::WindowsCaptureHandle::start(
@@ -225,8 +203,6 @@ impl ScreenCaptureEngine {
             match &mut backend {
                 #[cfg(target_os = "linux")]
                 BackendHandle::Wayland(h) => h.stop(),
-                #[cfg(target_os = "linux")]
-                BackendHandle::X11(h) => h.stop(),
                 #[cfg(target_os = "windows")]
                 BackendHandle::Windows(h) => h.stop(),
             }
@@ -264,7 +240,7 @@ pub(crate) fn process_and_emit_frame(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub(crate) fn wait_for_next_capture(
     running: &AtomicBool,
     immediate_flag: &AtomicBool,
@@ -301,7 +277,7 @@ mod tests {
 
     #[cfg(not(target_os = "windows"))]
     #[test]
-    fn detect_display_server_from_env_covers_wayland_x11_and_unknown() {
+    fn detect_display_server_from_env_covers_wayland_and_unknown() {
         let wayland_display = detect_display_server_from_env(|k| match k {
             "WAYLAND_DISPLAY" => Some("wayland-0".to_string()),
             _ => None,
@@ -318,13 +294,13 @@ mod tests {
             "DISPLAY" => Some(":0".to_string()),
             _ => None,
         });
-        assert_eq!(x11_display, DisplayServer::X11);
+        assert_eq!(x11_display, DisplayServer::Unknown);
 
         let x11_xdg = detect_display_server_from_env(|k| match k {
             "XDG_SESSION_TYPE" => Some("x11".to_string()),
             _ => None,
         });
-        assert_eq!(x11_xdg, DisplayServer::X11);
+        assert_eq!(x11_xdg, DisplayServer::Unknown);
 
         let unknown = detect_display_server_from_env(|_| None);
         assert_eq!(unknown, DisplayServer::Unknown);

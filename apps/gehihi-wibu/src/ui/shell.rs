@@ -144,8 +144,8 @@ mod tests {
     }
 
     #[test]
-    fn x11_and_windows_always_select_standard_window_without_probing() {
-        for server in [DisplayServer::X11, DisplayServer::Windows] {
+    fn windows_and_unknown_always_select_standard_window_without_probing() {
+        for server in [DisplayServer::Windows, DisplayServer::Unknown] {
             let probed = Cell::new(false);
             let mode = select_shell_mode_with(
                 server,

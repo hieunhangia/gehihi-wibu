@@ -5,7 +5,7 @@
   - **Chủ động chào hỏi theo khung giờ** ngay khi kết nối thành công lần đầu (và không chào lặp khi tự nối lại phiên qua Session Resumption).
 - **Chia sẻ toàn màn hình trực tiếp:**
   - Gửi khung hình ~1 FPS định dạng JPEG (kích thước tối đa `1024 px`), tự động lọc khung hình tĩnh để tiết kiệm băng thông.
-  - Hỗ trợ native trên **Linux Wayland** (`xdg-desktop-portal` + `PipeWire`, tự động lưu và xoay vòng `restore_token` để chỉ cần cấp quyền 1 lần), **Linux X11** (`x11rb`), và **Windows** (`xcap`).
+  - Hỗ trợ native trên **Linux Wayland** (`xdg-desktop-portal` + `PipeWire`, tự động lưu và xoay vòng `restore_token` để chỉ cần cấp quyền 1 lần) và **Windows** (`xcap`).
 - **Xử lý âm thanh & Voice FX thuần Rust:**
   - Khử tiếng vọng WebRTC **AEC3 + lọc nhiễu NS + cân bằng âm lượng AGC2** qua `sonora` kết hợp `cpal` và `EchoGuard`, cho phép dùng loa ngoài mà không bị vọng tiếng và vẫn ngắt lời tự nhiên.
   - Bộ biến đổi giọng anime thời gian thực (`Voice FX`) tích hợp ngay trên luồng phát 24 kHz.
@@ -18,7 +18,7 @@
 - **Thích ứng luôn nổi (`Always-on-Top`) trên mọi môi trường:**
   - **Windows:** Cửa sổ `winit` trong suốt luôn nổi trên cùng (`AlwaysOnTop`), bản release ẩn cửa sổ console đen.
   - **Linux Wayland có `zwlr_layer_shell_v1` (KDE Plasma, Hyprland, Sway, COSMIC, River, LabWC...):** Tự động dùng **`smithay-client-toolkit`** (`wlr-layer-shell`, `Layer::Top`), tích hợp sẵn nút **`Góc`** (chuyển qua lại 4 góc màn hình), nút đổi tỷ lệ cửa sổ và nút **`×`** (đóng).
-  - **Linux GNOME Wayland & X11 (hoặc khi đặt `GEHIHI_WINDOW_MODE=standard`):** Tự động fallback về cửa sổ `winit` chuẩn luôn nổi mà không báo lỗi.
+  - **Linux GNOME Wayland (hoặc khi đặt `GEHIHI_WINDOW_MODE=standard`):** Tự động fallback về cửa sổ `winit` chuẩn luôn nổi mà không báo lỗi.
 - **Kiến trúc Plugin Tool mở rộng sạch sẽ:**
   - Chuẩn hóa qua `Tool` trait và `ToolRegistry`; mọi tool đều chạy bất đồng bộ (`"behavior": "NON_BLOCKING"`) để trợ lý vừa nói vừa làm tự nhiên, phân biệt bằng `response_scheduling()` (`WhenIdle` cho tool hành động, `Silent` cho `set_avatar_state`), và tuần tự hóa thao tác giao diện qua mutex dùng chung.
   - Tích hợp sẵn các công cụ: `web_search` (tra cứu web qua Tavily API khi có `TAVILY_API_KEY`), `type_text`, `press_hotkey`, `clipboard`, `click_screen` / `drag_screen` (khi cấu hình VLM), `scroll_screen`, `open_target`, `window_control`, `system_control`, `run_shell`, `file_ops`, `wait`, và `set_avatar_state` (điều khiển biểu cảm, cử chỉ và `.vrma` clip ở lịch phản hồi `Silent`, không ngắt lời nói).

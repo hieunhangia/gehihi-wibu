@@ -12,7 +12,7 @@
   - **Có từ 2 model trở lên (hoặc muốn chỉ định rõ):** Bắt buộc đặt `GEHIHI_AVATAR_MODEL=<tên_model>` trong `.env` (khớp tên thư mục như `miku`, `<thư_mục>/<variant>`, tên gói `.zip` hoặc `<gói_zip>/<variant>`, hoặc tên file `.vrm` có/không có đuôi). Nếu thiếu hoặc nhập sai tên, app sẽ hiển thị thông báo hướng dẫn chi tiết.
 
 - **Theo dõi ánh mắt toàn màn hình (Global Cursor Eye-Tracking):**
-  - Nhân vật tự động liếc mắt và xoay nhẹ đầu theo vị trí con trỏ chuột toàn hệ thống trên **Windows** (`GetCursorPos`), **Linux Hyprland / X11**, và **Wayland** (`PipeWire` `MetaCursor`).
+  - Nhân vật tự động liếc mắt và xoay nhẹ đầu theo vị trí con trỏ chuột toàn hệ thống trên **Windows** (`GetCursorPos`), **Linux Hyprland**, và **Wayland** (`PipeWire` `MetaCursor`).
 
 ## Yêu cầu bắt buộc đối với model 3D (`avatars/animations/idle.vrma`)
 

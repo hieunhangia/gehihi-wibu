@@ -9,8 +9,6 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tokio::sync::watch;
-use x11rb::connection::Connection;
-use x11rb::protocol::xproto::ConnectionExt as _;
 
 use crate::cursor::{
     CURSOR_POLL_INTERVAL, CursorCoordinateSpace, GlobalCursorSample, WindowScreenRect,
@@ -313,16 +311,6 @@ fn query_hyprland_ipc(socket_path: &Path, command: &str) -> Option<String> {
     Some(resp)
 }
 
-fn is_x11_session() -> bool {
-    let has_wayland = env::var("WAYLAND_DISPLAY")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
-    let has_x11 = env::var("DISPLAY")
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty());
-    !has_wayland && has_x11
-}
-
 pub(crate) fn start_native_poller(
     tx: watch::Sender<Option<GlobalCursorSample>>,
     running: Arc<AtomicBool>,
@@ -335,8 +323,6 @@ pub(crate) fn start_native_poller(
     {
         let initial_layer = query_hyprland_ipc(&socket_path, "j/layers")
             .and_then(|j| parse_hyprland_layer_geometry_json(&j, LAYER_NAMESPACE));
-        let hypr_tx = tx.clone();
-        let hypr_running = Arc::clone(&running);
         let handle = thread::Builder::new()
             .name("cursor-hyprland".to_string())
             .spawn(move || {
@@ -346,7 +332,7 @@ pub(crate) fn start_native_poller(
                 let mut last_layers_at = Instant::now();
                 let mut last_sample: Option<GlobalCursorSample> = None;
 
-                while hypr_running.load(Ordering::Acquire) {
+                while running.load(Ordering::Acquire) {
                     if last_monitors_at.elapsed() >= MONITORS_REFRESH_INTERVAL {
                         if let Some(monitors_json) = query_hyprland_ipc(&socket_path, "j/monitors") {
                             let updated = parse_hyprland_monitors_json(&monitors_json);
@@ -372,7 +358,7 @@ pub(crate) fn start_native_poller(
                         && cursor_sample_changed(last_sample, sample)
                     {
                         last_sample = Some(sample);
-                        let _ = hypr_tx.send(Some(sample));
+                        let _ = tx.send(Some(sample));
                     }
 
                     thread::sleep(CURSOR_POLL_INTERVAL);
@@ -385,81 +371,26 @@ pub(crate) fn start_native_poller(
         }
     }
 
-    // 2. X11 backend
-    if is_x11_session()
-        && let Ok((conn, screen_num)) = x11rb::connect(None)
-        && let Some(screen) = conn.setup().roots.get(screen_num).cloned()
-    {
-        let handle = thread::Builder::new()
-            .name("cursor-x11".to_string())
-            .spawn(move || {
-                let mut last_sample: Option<GlobalCursorSample> = None;
-                let screen_width = f32::from(screen.width_in_pixels);
-                let screen_height = f32::from(screen.height_in_pixels);
-
-                while running.load(Ordering::Acquire) {
-                    if let Ok(cookie) = conn.query_pointer(screen.root)
-                        && let Ok(reply) = cookie.reply()
-                    {
-                        let sample = GlobalCursorSample {
-                            x: f32::from(reply.root_x),
-                            y: f32::from(reply.root_y),
-                            screen_width,
-                            screen_height,
-                            coord_space: CursorCoordinateSpace::Physical,
-                            window_rect: None,
-                        };
-                        if cursor_sample_changed(last_sample, sample) {
-                            last_sample = Some(sample);
-                            let _ = tx.send(Some(sample));
-                        }
-                    }
-                    thread::sleep(CURSOR_POLL_INTERVAL);
-                }
-            });
-
-        if let Ok(handle) = handle {
-            tracing::info!("Global cursor tracker: using X11 query_pointer");
-            return Some(handle);
-        }
-    }
-
-    // 3. Non-Hyprland native Wayland fallback: no native poller
+    // 2. Non-Hyprland native Wayland fallback: no native poller
     tracing::info!(
         "Global cursor tracker: no standalone Wayland poller; will use PipeWire cursor metadata during active screen sharing and window-local cursor while idle"
     );
     None
 }
 
-pub(crate) struct PlatformPointerProbe {
-    x11: Option<(x11rb::rust_connection::RustConnection, u32)>,
-}
+pub(crate) struct PlatformPointerProbe;
 
 impl PlatformPointerProbe {
     pub(crate) fn new() -> Self {
-        let x11 = if is_x11_session() {
-            x11rb::connect(None).ok().and_then(|(conn, screen_num)| {
-                use x11rb::connection::Connection as _;
-                let root = conn.setup().roots.get(screen_num)?.root;
-                Some((conn, root))
-            })
-        } else {
-            None
-        };
-        Self { x11 }
+        Self
     }
 
     pub(crate) fn is_supported(&self) -> bool {
-        self.x11.is_some()
+        false
     }
 
     pub(crate) fn query_physical(&self) -> Option<(i32, i32)> {
-        let (conn, root) = self.x11.as_ref()?;
-        let reply = x11rb::protocol::xproto::query_pointer(conn, *root)
-            .ok()?
-            .reply()
-            .ok()?;
-        Some((i32::from(reply.root_x), i32::from(reply.root_y)))
+        None
     }
 }
 

@@ -4,24 +4,24 @@
 
 ### Linux (Ubuntu/Debian, Arch/CachyOS, Fedora)
 
-Cần cài đặt Rust toolchain cùng các thư viện phát triển cho PipeWire, ALSA, D-Bus, Wayland, X11 và bộ công cụ `clang` / `lld` / `llvm` (phục vụ `pipewire-sys`/`bindgen`, `sonora` và cross-compile Windows):
+Cần cài đặt Rust toolchain cùng các thư viện phát triển cho PipeWire, ALSA, D-Bus, Wayland và bộ công cụ `clang` / `lld` / `llvm` (phục vụ `pipewire-sys`/`bindgen`, `sonora` và cross-compile Windows):
 
 - **Ubuntu / Debian:**
   ```bash
   sudo apt update && sudo apt install -y \
     build-essential pkg-config clang libclang-dev lld llvm \
     libasound2-dev libpipewire-0.3-dev libdbus-1-dev \
-    libwayland-dev libxkbcommon-dev libx11-dev libxcb1-dev
+    libwayland-dev libxkbcommon-dev
   ```
 - **Arch / CachyOS:**
   ```bash
   sudo pacman -S --needed base-devel pkgconf clang lld llvm \
-    pipewire alsa-lib dbus wayland libxkbcommon libx11 libxcb
+    pipewire alsa-lib dbus wayland libxkbcommon
   ```
 - **Fedora:**
   ```bash
   sudo dnf install -y gcc gcc-c++ pkgconf-pkg-config clang clang-devel lld llvm \
-    alsa-lib-devel pipewire-devel dbus-devel wayland-devel libxkbcommon-devel libX11-devel libxcb-devel
+    alsa-lib-devel pipewire-devel dbus-devel wayland-devel libxkbcommon-devel
   ```
 
 ### Windows (nếu build trực tiếp trên Windows)
