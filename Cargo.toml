@@ -66,6 +66,7 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wgpu = "27"
+windows = "0.58"
 windows-sys = "0.59"
 winit = "0.30"
 x11rb = "0.13"

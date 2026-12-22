@@ -41,7 +41,7 @@ typing = [
     "tokio/sync",
     "tokio/time",
 ]
-control = ["screen", "typing", "dep:wayland-protocols-wlr"]
+control = ["screen", "typing", "dep:wayland-protocols-wlr", "dep:windows"]
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
@@ -65,6 +65,13 @@ x11rb = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_Wmi",
+] }
 windows-sys = { workspace = true, optional = true, features = [
     "Win32_Devices_Display",
     "Win32_Foundation",

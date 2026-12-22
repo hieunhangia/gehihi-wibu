@@ -5,7 +5,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 const REDACTED_CHILD_ENV_VARS: &[&str] = &["GEMINI_API_KEY", "TAVILY_API_KEY", "VLM_API_KEY"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -454,13 +454,24 @@ mod linux_impl {
 #[cfg(target_os = "windows")]
 mod windows_impl {
     use std::ffi::c_void;
-    use std::io::Read;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
     use std::ptr::{NonNull, null, null_mut};
-    use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
+    use windows::Win32::Foundation::{
+        RPC_E_CHANGED_MODE as WIN_RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE as WIN_S_FALSE,
+        S_OK as WIN_S_OK,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance as WinCoCreateInstance,
+        CoInitializeEx as WinCoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket,
+        CoUninitialize as WinCoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
+        RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
+    use windows::Win32::System::Wmi::{
+        IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
+        WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_FLAG_RETURN_WBEM_COMPLETE, WbemLocator,
+    };
+    use windows::core::{BSTR, VARIANT, w};
     use windows_sys::Win32::Devices::Display::{
         DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
         GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
@@ -477,15 +488,15 @@ mod windows_impl {
     use windows_sys::core::{GUID, HRESULT};
 
     use super::{
-        BatteryInfo, BrightnessInfo, MediaAction, REDACTED_CHILD_ENV_VARS, SystemControlPort,
-        SystemStatus, VolumeInfo, percent_to_raw_range, percent_to_scalar, raw_range_to_percent,
-        scalar_to_percent,
+        BatteryInfo, BrightnessInfo, MediaAction, SystemControlPort, SystemStatus, VolumeInfo,
+        percent_to_raw_range, percent_to_scalar, raw_range_to_percent, scalar_to_percent,
     };
     use crate::typing::windows::WindowsKeyboard;
     use crate::typing::{KeyCode, KeyCombo, KeyboardPort};
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const PS_TIMEOUT: Duration = Duration::from_secs(5);
+    const WMI_NEXT_TIMEOUT_MS: i32 = 3_000;
+    const RPC_C_AUTHN_WINNT: u32 = 10;
+    const RPC_C_AUTHZ_NONE: u32 = 0;
     const E_RENDER: i32 = 0;
     const E_MULTIMEDIA: i32 = 1;
 
@@ -857,54 +868,265 @@ mod windows_impl {
         })
     }
 
-    fn run_hidden_powershell(script: &str) -> Result<String> {
-        let mut cmd = Command::new("powershell");
-        for key in REDACTED_CHILD_ENV_VARS {
-            cmd.env_remove(key);
-        }
-        cmd.args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    struct MtaComGuard {
+        should_uninit: bool,
+    }
 
-        let mut child = cmd.spawn().context("Failed to spawn PowerShell")?;
-        let deadline = Instant::now() + PS_TIMEOUT;
-        let status = loop {
-            match child.try_wait().context("Failed to poll PowerShell")? {
-                Some(status) => break status,
-                None if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!("PowerShell system control command timed out");
-                }
-                None => std::thread::sleep(Duration::from_millis(25)),
+    impl MtaComGuard {
+        fn init_mta() -> Result<Self> {
+            // SAFETY: `CoInitializeEx` with `None` reserved pointer initializes COM on the
+            // calling worker thread as a multithreaded apartment (MTA) for WMI calls.
+            let hr = unsafe { WinCoInitializeEx(None, COINIT_MULTITHREADED) };
+            if hr == WIN_S_OK || hr == WIN_S_FALSE {
+                Ok(Self {
+                    should_uninit: true,
+                })
+            } else if hr == WIN_RPC_E_CHANGED_MODE {
+                Ok(Self {
+                    should_uninit: false,
+                })
+            } else {
+                bail!("CoInitializeEx(MTA) failed with HRESULT {:#010X}", hr.0);
             }
-        };
+        }
+    }
 
-        let mut stdout = String::new();
-        if let Some(mut out) = child.stdout.take() {
-            let _ = out.read_to_string(&mut stdout);
+    impl Drop for MtaComGuard {
+        fn drop(&mut self) {
+            if self.should_uninit {
+                // SAFETY: `should_uninit` is only true when `CoInitializeEx` returned
+                // `S_OK` or `S_FALSE` on this thread, so it must be balanced once.
+                unsafe {
+                    WinCoUninitialize();
+                }
+            }
         }
-        let mut stderr = String::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = err.read_to_string(&mut stderr);
+    }
+
+    fn run_wmi_on_mta_thread<T: Send + 'static>(
+        f: impl FnOnce(&IWbemServices) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let handle = std::thread::Builder::new()
+            .name("win-wmi-brightness".to_string())
+            .spawn(move || -> Result<T> {
+                let _com = MtaComGuard::init_mta()?;
+
+                // SAFETY: Standard process-wide COM security initialization for WMI; no raw
+                // pointers or custom auth identities are passed.
+                let sec_res = unsafe {
+                    CoInitializeSecurity(
+                        None,
+                        -1,
+                        None,
+                        None,
+                        RPC_C_AUTHN_LEVEL_DEFAULT,
+                        RPC_C_IMP_LEVEL_IMPERSONATE,
+                        None,
+                        EOAC_NONE,
+                        None,
+                    )
+                };
+                if let Err(err) = sec_res
+                    && err.code() != RPC_E_TOO_LATE
+                {
+                    return Err(err).context("CoInitializeSecurity failed");
+                }
+
+                // SAFETY: COM MTA is initialized on this thread; creates an in-proc WbemLocator.
+                let locator: IWbemLocator = unsafe {
+                    WinCoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)
+                        .context("CoCreateInstance(WbemLocator) failed")?
+                };
+
+                // SAFETY: `locator` is a valid `IWbemLocator` and all BSTRs live for the call.
+                let services: IWbemServices = unsafe {
+                    locator
+                        .ConnectServer(
+                            &BSTR::from(r"ROOT\WMI"),
+                            &BSTR::new(),
+                            &BSTR::new(),
+                            &BSTR::new(),
+                            0,
+                            &BSTR::new(),
+                            None,
+                        )
+                        .context("IWbemLocator::ConnectServer(ROOT\\WMI) failed")?
+                };
+
+                // SAFETY: Configures impersonation on the valid `IWbemServices` proxy.
+                unsafe {
+                    CoSetProxyBlanket(
+                        &services,
+                        RPC_C_AUTHN_WINNT,
+                        RPC_C_AUTHZ_NONE,
+                        None,
+                        RPC_C_AUTHN_LEVEL_CALL,
+                        RPC_C_IMP_LEVEL_IMPERSONATE,
+                        None,
+                        EOAC_NONE,
+                    )
+                    .context("CoSetProxyBlanket failed")?;
+                }
+
+                f(&services)
+            })
+            .context("Failed to spawn WMI MTA thread")?;
+
+        match handle.join() {
+            Ok(res) => res,
+            Err(_) => bail!("WMI MTA thread panicked"),
         }
-        if !status.success() {
-            bail!(
-                "PowerShell system control failed ({}): {}",
-                status,
-                stderr.trim()
-            );
-        }
-        Ok(stdout)
+    }
+
+    fn get_brightness_wmi() -> Result<BrightnessInfo> {
+        run_wmi_on_mta_thread(|services| {
+            // SAFETY: `services` is a valid, secured `IWbemServices` connected to `ROOT\WMI`.
+            let enumerator = unsafe {
+                services
+                    .ExecQuery(
+                        &BSTR::from("WQL"),
+                        &BSTR::from("SELECT CurrentBrightness FROM WmiMonitorBrightness"),
+                        WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                        None,
+                    )
+                    .context("WMI ExecQuery(WmiMonitorBrightness) failed")?
+            };
+
+            let mut objects: [Option<IWbemClassObject>; 1] = [None];
+            let mut returned: u32 = 0;
+            // SAFETY: `enumerator` is valid and `objects` has capacity 1.
+            unsafe {
+                enumerator
+                    .Next(WMI_NEXT_TIMEOUT_MS, &mut objects, &mut returned)
+                    .ok()
+                    .context("WMI enumerator Next(WmiMonitorBrightness) failed")?;
+            }
+            if returned == 0 {
+                bail!("No WMI brightness device found");
+            }
+            let obj = objects[0]
+                .take()
+                .context("WMI returned empty WmiMonitorBrightness object")?;
+
+            let mut val = VARIANT::default();
+            // SAFETY: `obj` is a valid `IWbemClassObject` and `val` is a writable `VARIANT`.
+            unsafe {
+                obj.Get(w!("CurrentBrightness"), 0, &mut val, None, None)
+                    .context("WMI Get(CurrentBrightness) failed")?;
+            }
+
+            let percent = if let Ok(v) = u32::try_from(&val) {
+                v.min(100) as u8
+            } else if let Ok(v) = i32::try_from(&val) {
+                v.clamp(0, 100) as u8
+            } else {
+                bail!("WMI CurrentBrightness variant could not be converted to a percentage");
+            };
+
+            Ok(BrightnessInfo {
+                percent,
+                backend: "wmi".to_string(),
+            })
+        })
+    }
+
+    fn set_brightness_wmi(percent: u8) -> Result<BrightnessInfo> {
+        let pct = percent.min(100);
+        run_wmi_on_mta_thread(move |services| {
+            // SAFETY: `services` is a valid, secured `IWbemServices` connected to `ROOT\WMI`.
+            let enumerator = unsafe {
+                services
+                    .CreateInstanceEnum(
+                        &BSTR::from("WmiMonitorBrightnessMethods"),
+                        WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                        None,
+                    )
+                    .context("WMI CreateInstanceEnum(WmiMonitorBrightnessMethods) failed")?
+            };
+
+            let mut objects: [Option<IWbemClassObject>; 1] = [None];
+            let mut returned: u32 = 0;
+            // SAFETY: `enumerator` is valid and `objects` has capacity 1.
+            unsafe {
+                enumerator
+                    .Next(WMI_NEXT_TIMEOUT_MS, &mut objects, &mut returned)
+                    .ok()
+                    .context("WMI enumerator Next(WmiMonitorBrightnessMethods) failed")?;
+            }
+            if returned == 0 {
+                bail!("No WMI brightness device found");
+            }
+            let instance = objects[0]
+                .take()
+                .context("No WMI brightness device found")?;
+
+            let mut path_val = VARIANT::default();
+            // SAFETY: `instance` is a valid `IWbemClassObject` and `path_val` is writable.
+            unsafe {
+                instance
+                    .Get(w!("__PATH"), 0, &mut path_val, None, None)
+                    .context("WMI Get(__PATH) failed")?;
+            }
+            let instance_path = BSTR::try_from(&path_val)
+                .context("WMI __PATH variant could not be converted to a BSTR")?;
+
+            let mut class_obj: Option<IWbemClassObject> = None;
+            // SAFETY: `services` is valid and `class_obj` receives an owned class object.
+            unsafe {
+                services
+                    .GetObject(
+                        &BSTR::from("WmiMonitorBrightnessMethods"),
+                        WBEM_FLAG_RETURN_WBEM_COMPLETE,
+                        None,
+                        Some(&mut class_obj),
+                        None,
+                    )
+                    .context("WMI GetObject(WmiMonitorBrightnessMethods) failed")?;
+            }
+            let class_obj = class_obj.context("WMI GetObject returned None")?;
+
+            let mut in_params_def: Option<IWbemClassObject> = None;
+            // SAFETY: `class_obj` is valid; output params signature is intentionally null.
+            unsafe {
+                class_obj
+                    .GetMethod(w!("WmiSetBrightness"), 0, &mut in_params_def, null_mut())
+                    .context("WMI GetMethod(WmiSetBrightness) failed")?;
+            }
+            let in_params_def = in_params_def.context("WMI GetMethod returned None")?;
+
+            // SAFETY: `in_params_def` is a valid method input parameter class object.
+            let in_params = unsafe {
+                in_params_def
+                    .SpawnInstance(0)
+                    .context("WMI SpawnInstance for WmiSetBrightness failed")?
+            };
+
+            // SAFETY: `in_params` is a valid spawned instance with Timeout and Brightness fields.
+            unsafe {
+                in_params
+                    .Put(w!("Timeout"), 0, &VARIANT::from(1i32), 0)
+                    .context("WMI Put(Timeout) failed")?;
+                in_params
+                    .Put(w!("Brightness"), 0, &VARIANT::from(pct), 0)
+                    .context("WMI Put(Brightness) failed")?;
+                services
+                    .ExecMethod(
+                        &instance_path,
+                        &BSTR::from("WmiSetBrightness"),
+                        Default::default(),
+                        None,
+                        &in_params,
+                        None,
+                        None,
+                    )
+                    .context("WMI ExecMethod(WmiSetBrightness) failed")?;
+            }
+
+            Ok(BrightnessInfo {
+                percent: pct,
+                backend: "wmi".to_string(),
+            })
+        })
     }
 
     fn read_battery() -> Option<BatteryInfo> {
@@ -938,35 +1160,20 @@ mod windows_impl {
 
     impl SystemControlPort for WindowsSystemControl {
         fn get_brightness(&self) -> Result<BrightnessInfo> {
-            if let Ok(info) = get_brightness_dxva2() {
-                return Ok(info);
+            match get_brightness_dxva2() {
+                Ok(info) => Ok(info),
+                Err(dxva_err) => get_brightness_wmi()
+                    .map_err(|wmi_err| anyhow::anyhow!("dxva2 failed: {dxva_err}; wmi failed: {wmi_err}")),
             }
-            let out = run_hidden_powershell(
-                "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness | Select-Object -First 1).CurrentBrightness",
-            )?;
-            let percent: u8 = out
-                .trim()
-                .parse()
-                .context("Failed to parse Windows WMI brightness value")?;
-            Ok(BrightnessInfo {
-                percent: percent.min(100),
-                backend: "wmi".to_string(),
-            })
         }
 
         fn set_brightness(&self, percent: u8) -> Result<BrightnessInfo> {
             let pct = percent.min(100);
-            if let Ok(info) = set_brightness_dxva2(pct) {
-                return Ok(info);
+            match set_brightness_dxva2(pct) {
+                Ok(info) => Ok(info),
+                Err(dxva_err) => set_brightness_wmi(pct)
+                    .map_err(|wmi_err| anyhow::anyhow!("dxva2 failed: {dxva_err}; wmi failed: {wmi_err}")),
             }
-            let script = format!(
-                "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods | Select-Object -First 1; if (-not $m) {{ throw 'No WMI brightness device found' }}; Invoke-CimMethod -InputObject $m -MethodName WmiSetBrightness -Arguments @{{Timeout=1; Brightness={pct}}} | Out-Null"
-            );
-            run_hidden_powershell(&script)?;
-            Ok(BrightnessInfo {
-                percent: pct,
-                backend: "wmi".to_string(),
-            })
         }
 
         fn get_volume(&self) -> Result<VolumeInfo> {
