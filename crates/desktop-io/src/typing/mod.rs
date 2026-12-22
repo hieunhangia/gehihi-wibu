@@ -5,6 +5,8 @@ pub mod keys;
 pub mod wayland;
 #[cfg(target_os = "linux")]
 mod wayland_eis;
+#[cfg(target_os = "linux")]
+mod wayland_wlr;
 pub mod windows;
 
 pub use keys::{KeyCode, KeyCombo, PasteShortcut, send_key_combo_with};

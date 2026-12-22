@@ -30,9 +30,14 @@ typing = [
     "dep:futures-util",
     "dep:reis",
     "dep:serde",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
+    "dep:wayland-protocols-misc",
+    "dep:wayland-protocols-wlr",
     "dep:windows-sys",
     "dep:zbus",
     "tokio/macros",
+    "tokio/net",
     "tokio/rt",
     "tokio/sync",
     "tokio/time",
@@ -53,6 +58,10 @@ ashpd = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 pipewire = { workspace = true, optional = true }
 reis = { workspace = true, optional = true }
+wayland-client = { workspace = true, optional = true }
+wayland-protocols = { workspace = true, optional = true }
+wayland-protocols-misc = { workspace = true, optional = true }
+wayland-protocols-wlr = { workspace = true, optional = true }
 x11rb = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
 

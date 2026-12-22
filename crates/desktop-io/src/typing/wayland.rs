@@ -19,6 +19,9 @@ use zbus::{Connection, Proxy};
 
 use crate::token_store::{clear_restore_token, load_restore_token, save_restore_token};
 use crate::typing::wayland_eis::{EisClient, PortalStreamInfo};
+use crate::typing::wayland_wlr::{
+    WaylandBackendKind, WaylandWlrSession, probe_wayland_protocols, select_wayland_backend,
+};
 use crate::typing::{
     ClipboardPasteTyper, ClipboardPort, DEFAULT_PASTE_RESTORE_DELAY, KeyCombo, KeyboardPort,
     PasteShortcut, TextTyper, TypeTextResult, send_key_combo_with, validate_printable_text,
@@ -44,22 +47,22 @@ const PORTAL_DEVICE_KEYBOARD: u32 = 1;
 #[cfg(feature = "control")]
 const PORTAL_DEVICE_POINTER: u32 = 2;
 #[cfg(feature = "control")]
-const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
-const PORTAL_PERSIST_UNTIL_REVOKED: u32 = 2;
+pub(crate) const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
+pub(crate) const PORTAL_PERSIST_UNTIL_REVOKED: u32 = 2;
 
-const ADVERTISED_TEXT_MIMES: &[&str] = &[
+pub(crate) const ADVERTISED_TEXT_MIMES: &[&str] = &[
     "text/plain;charset=utf-8",
     "text/plain",
     "UTF8_STRING",
     "STRING",
 ];
 
-const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
-const DEFAULT_PORTAL_START_TIMEOUT: Duration = Duration::from_secs(60);
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_PORTAL_START_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-const TRANSFER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const TRANSFER_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const SELECTION_WRITE_DONE_TIMEOUT: Duration = Duration::from_secs(2);
 const KEY_HOLD_DELAY: Duration = Duration::from_millis(10);
 const CLIPBOARD_UNSUPPORTED_MSG: &str =
@@ -96,7 +99,7 @@ pub fn is_native_wayland() -> bool {
     is_wayland_env(xdg.as_deref(), wayland_display.as_deref())
 }
 
-fn restore_token_path(file_name: &str) -> Option<PathBuf> {
+pub(crate) fn restore_token_path(file_name: &str) -> Option<PathBuf> {
     if let Some(xdg_state) = env::var_os("XDG_STATE_HOME")
         && !xdg_state.is_empty()
     {
@@ -132,7 +135,7 @@ fn expected_request_path(unique_name: &str, token: &str) -> String {
     format!("/org/freedesktop/portal/desktop/request/{sender}/{token}")
 }
 
-fn next_portal_token(prefix: &str) -> String {
+pub(crate) fn next_portal_token(prefix: &str) -> String {
     let seq = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let sanitized: String = prefix
         .chars()
@@ -153,7 +156,7 @@ fn extract_bool_value(owned: &OwnedValue) -> bool {
     matches!(unwrap_value(val), Value::Bool(true))
 }
 
-fn extract_string_value(owned: &OwnedValue) -> Option<String> {
+pub(crate) fn extract_string_value(owned: &OwnedValue) -> Option<String> {
     let val: &Value<'_> = owned;
     match unwrap_value(val) {
         Value::Str(s) => Some(s.as_str().to_string()),
@@ -190,7 +193,7 @@ fn extract_portal_mime_types(owned: &OwnedValue) -> Vec<String> {
 }
 
 #[cfg(feature = "control")]
-fn parse_portal_streams(owned: &OwnedValue) -> Option<PortalStreamInfo> {
+pub(crate) fn parse_portal_streams(owned: &OwnedValue) -> Option<PortalStreamInfo> {
     let val: &Value<'_> = owned;
     let Value::Array(arr) = unwrap_value(val) else {
         return None;
@@ -271,7 +274,7 @@ fn parse_portal_streams(owned: &OwnedValue) -> Option<PortalStreamInfo> {
     })
 }
 
-fn select_preferred_text_mime(available: &[String]) -> Option<&str> {
+pub(crate) fn select_preferred_text_mime(available: &[String]) -> Option<&str> {
     for &preferred in ADVERTISED_TEXT_MIMES {
         if let Some(found) = available.iter().find(|m| m.as_str() == preferred) {
             return Some(found.as_str());
@@ -283,7 +286,7 @@ fn select_preferred_text_mime(available: &[String]) -> Option<&str> {
         .map(|m| m.as_str())
 }
 
-fn decode_clipboard_bytes(mime: &str, bytes: &[u8]) -> String {
+pub(crate) fn decode_clipboard_bytes(mime: &str, bytes: &[u8]) -> String {
     if mime == "STRING" {
         bytes.iter().map(|&b| char::from(b)).collect()
     } else {
@@ -336,7 +339,7 @@ fn write_all_bytes<W: Write>(mut writer: W, payload: &[u8]) -> Result<()> {
     }
 }
 
-async fn read_owned_fd_with_timeout(
+pub(crate) async fn read_owned_fd_with_timeout(
     fd: OwnedFd,
     timeout: Duration,
     max_bytes: usize,
@@ -352,7 +355,7 @@ async fn read_owned_fd_with_timeout(
         .context("clipboard fd reader task panicked")?
 }
 
-async fn write_owned_fd_with_timeout(
+pub(crate) async fn write_owned_fd_with_timeout(
     fd: OwnedFd,
     payload: Vec<u8>,
     timeout: Duration,
@@ -417,7 +420,7 @@ enum PortalCommand {
     Shutdown,
 }
 
-async fn call_portal_request(
+pub(crate) async fn call_portal_request(
     conn: &Connection,
     proxy: &Proxy<'_>,
     method: &str,
@@ -469,7 +472,7 @@ async fn call_portal_request(
     }
 }
 
-async fn close_portal_session(conn: &Connection, session_path: &OwnedObjectPath) {
+pub(crate) async fn close_portal_session(conn: &Connection, session_path: &OwnedObjectPath) {
     if let Ok(session_proxy) = Proxy::new(conn, PORTAL_BUS, session_path.as_str(), SESSION_IFACE).await
     {
         let _: std::result::Result<_, _> =
@@ -483,7 +486,7 @@ struct ControlStreamState {
     pw_receiver: PipeWireSnapshotReceiver,
 }
 
-fn is_portal_cancelled_error(err: &anyhow::Error) -> bool {
+pub(crate) fn is_portal_cancelled_error(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}");
     msg.contains("cancelled or denied")
 }
@@ -1398,10 +1401,158 @@ impl ScreenSnapshotPort for WaylandPortalSession {
     }
 }
 
-/// Lazily initialized native Wayland input adapter sharing a single portal session
+enum WaylandSessionBackend {
+    Portal(Arc<WaylandPortalSession>),
+    Wlr(Arc<WaylandWlrSession>),
+}
+
+impl WaylandSessionBackend {
+    fn is_alive(&self) -> bool {
+        match self {
+            Self::Portal(s) => s.is_alive(),
+            Self::Wlr(s) => s.is_alive(),
+        }
+    }
+
+    fn as_clipboard(&self) -> Arc<dyn ClipboardPort> {
+        match self {
+            Self::Portal(s) => Arc::clone(s) as Arc<dyn ClipboardPort>,
+            Self::Wlr(s) => Arc::clone(s) as Arc<dyn ClipboardPort>,
+        }
+    }
+
+    fn as_keyboard(&self) -> Arc<dyn KeyboardPort> {
+        match self {
+            Self::Portal(s) => Arc::clone(s) as Arc<dyn KeyboardPort>,
+            Self::Wlr(s) => Arc::clone(s) as Arc<dyn KeyboardPort>,
+        }
+    }
+
+    fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Portal(a), Self::Portal(b)) => Arc::ptr_eq(a, b),
+            (Self::Wlr(a), Self::Wlr(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Clone for WaylandSessionBackend {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Portal(s) => Self::Portal(Arc::clone(s)),
+            Self::Wlr(s) => Self::Wlr(Arc::clone(s)),
+        }
+    }
+}
+
+impl ClipboardPort for WaylandSessionBackend {
+    fn get_text(&self) -> Result<Option<String>> {
+        match self {
+            Self::Portal(s) => s.get_text(),
+            Self::Wlr(s) => s.get_text(),
+        }
+    }
+
+    fn set_text(&self, text: &str) -> Result<()> {
+        match self {
+            Self::Portal(s) => s.set_text(text),
+            Self::Wlr(s) => s.set_text(text),
+        }
+    }
+
+    fn clear(&self) -> Result<()> {
+        match self {
+            Self::Portal(s) => s.clear(),
+            Self::Wlr(s) => s.clear(),
+        }
+    }
+}
+
+impl KeyboardPort for WaylandSessionBackend {
+    fn press_combo(&self, combo: &KeyCombo) -> Result<()> {
+        match self {
+            Self::Portal(s) => s.press_combo(combo),
+            Self::Wlr(s) => s.press_combo(combo),
+        }
+    }
+}
+
+#[cfg(feature = "control")]
+impl PointerPort for WaylandSessionBackend {
+    fn click(
+        &self,
+        point: NormalizedPoint,
+        button: MouseButton,
+        double_click: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Portal(s) => s.click(point, button, double_click),
+            Self::Wlr(s) => s.click(point, button, double_click),
+        }
+    }
+
+    fn scroll(
+        &self,
+        point: Option<NormalizedPoint>,
+        direction: ScrollDirection,
+        ticks: u32,
+    ) -> Result<()> {
+        match self {
+            Self::Portal(s) => s.scroll(point, direction, ticks),
+            Self::Wlr(s) => s.scroll(point, direction, ticks),
+        }
+    }
+
+    fn drag(&self, from: NormalizedPoint, to: NormalizedPoint, button: MouseButton) -> Result<()> {
+        match self {
+            Self::Portal(s) => s.drag(from, to, button),
+            Self::Wlr(s) => s.drag(from, to, button),
+        }
+    }
+}
+
+#[cfg(feature = "control")]
+impl ScreenSnapshotPort for WaylandSessionBackend {
+    fn capture_snapshot(&self, max_dimension: u32, jpeg_quality: u8) -> Result<ScreenSnapshot> {
+        match self {
+            Self::Portal(s) => s.capture_snapshot(max_dimension, jpeg_quality),
+            Self::Wlr(s) => s.capture_snapshot(max_dimension, jpeg_quality),
+        }
+    }
+}
+
+fn select_backend_for_env(include_control: bool) -> WaylandBackendKind {
+    match probe_wayland_protocols() {
+        Ok(support) => {
+            let kind = select_wayland_backend(&support, include_control);
+            tracing::info!(
+                backend = ?kind,
+                include_control,
+                has_virtual_keyboard = support.has_virtual_keyboard,
+                has_virtual_pointer = support.has_virtual_pointer,
+                has_ext_data_control = support.has_ext_data_control,
+                has_wlr_data_control = support.has_wlr_data_control,
+                desktop_env = ?support.desktop_env,
+                "Selected Wayland input/control backend"
+            );
+            kind
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                include_control,
+                "Failed to probe Wayland compositor protocols; defaulting to PortalEis"
+            );
+            WaylandBackendKind::PortalEis
+        }
+    }
+}
+
+/// Lazily initialized native Wayland input adapter sharing a single backend session
 /// for [`TextTyper`], [`KeyboardPort`], and [`ClipboardPort`].
 pub struct LazyWaylandInput {
-    session: Mutex<Option<Arc<WaylandPortalSession>>>,
+    session: Mutex<Option<WaylandSessionBackend>>,
     paste_restore_delay: Duration,
 }
 
@@ -1414,7 +1565,7 @@ impl LazyWaylandInput {
         }
     }
 
-    fn get_or_connect_session(&self) -> Result<Arc<WaylandPortalSession>> {
+    fn get_or_connect_session(&self) -> Result<WaylandSessionBackend> {
         let mut guard = self
             .session
             .lock()
@@ -1423,21 +1574,26 @@ impl LazyWaylandInput {
         if let Some(existing) = guard.as_ref()
             && existing.is_alive()
         {
-            return Ok(Arc::clone(existing));
+            return Ok(existing.clone());
         }
 
-        let created = Arc::new(WaylandPortalSession::connect()?);
-        *guard = Some(Arc::clone(&created));
+        let created = match select_backend_for_env(false) {
+            WaylandBackendKind::Wlr => WaylandSessionBackend::Wlr(Arc::new(WaylandWlrSession::connect()?)),
+            WaylandBackendKind::PortalEis => {
+                WaylandSessionBackend::Portal(Arc::new(WaylandPortalSession::connect()?))
+            }
+        };
+        *guard = Some(created.clone());
         Ok(created)
     }
 
-    fn clear_if_dead(&self, session: &Arc<WaylandPortalSession>) {
+    fn clear_if_dead(&self, session: &WaylandSessionBackend) {
         if session.is_alive() {
             return;
         }
         if let Ok(mut guard) = self.session.lock()
             && let Some(cached) = guard.as_ref()
-            && Arc::ptr_eq(cached, session)
+            && cached.ptr_eq(session)
         {
             *guard = None;
         }
@@ -1460,8 +1616,8 @@ impl TextTyper for LazyWaylandInput {
 
         let session = self.get_or_connect_session()?;
         let typer = ClipboardPasteTyper::with_delay(
-            Arc::clone(&session) as Arc<dyn ClipboardPort>,
-            Arc::clone(&session) as Arc<dyn KeyboardPort>,
+            session.as_clipboard(),
+            session.as_keyboard(),
             self.paste_restore_delay,
         );
 
@@ -1537,11 +1693,11 @@ impl ClipboardPort for LazyWaylandInput {
     }
 }
 
-/// Lazily initialized unified native Wayland control adapter sharing a single portal session
+/// Lazily initialized unified native Wayland control adapter sharing a single backend session
 /// for [`TextTyper`], [`KeyboardPort`], [`ClipboardPort`], [`PointerPort`], and [`ScreenSnapshotPort`].
 #[cfg(feature = "control")]
 pub struct LazyWaylandControl {
-    session: Mutex<Option<Arc<WaylandPortalSession>>>,
+    session: Mutex<Option<WaylandSessionBackend>>,
     paste_restore_delay: Duration,
 }
 
@@ -1554,7 +1710,7 @@ impl LazyWaylandControl {
         }
     }
 
-    fn get_or_connect_session(&self) -> Result<Arc<WaylandPortalSession>> {
+    fn get_or_connect_session(&self) -> Result<WaylandSessionBackend> {
         let mut guard = self
             .session
             .lock()
@@ -1563,21 +1719,28 @@ impl LazyWaylandControl {
         if let Some(existing) = guard.as_ref()
             && existing.is_alive()
         {
-            return Ok(Arc::clone(existing));
+            return Ok(existing.clone());
         }
 
-        let created = Arc::new(WaylandPortalSession::connect_control()?);
-        *guard = Some(Arc::clone(&created));
+        let created = match select_backend_for_env(true) {
+            WaylandBackendKind::Wlr => {
+                WaylandSessionBackend::Wlr(Arc::new(WaylandWlrSession::connect_control()?))
+            }
+            WaylandBackendKind::PortalEis => {
+                WaylandSessionBackend::Portal(Arc::new(WaylandPortalSession::connect_control()?))
+            }
+        };
+        *guard = Some(created.clone());
         Ok(created)
     }
 
-    fn clear_if_dead(&self, session: &Arc<WaylandPortalSession>) {
+    fn clear_if_dead(&self, session: &WaylandSessionBackend) {
         if session.is_alive() {
             return;
         }
         if let Ok(mut guard) = self.session.lock()
             && let Some(cached) = guard.as_ref()
-            && Arc::ptr_eq(cached, session)
+            && cached.ptr_eq(session)
         {
             *guard = None;
         }
@@ -1602,8 +1765,8 @@ impl TextTyper for LazyWaylandControl {
 
         let session = self.get_or_connect_session()?;
         let typer = ClipboardPasteTyper::with_delay(
-            Arc::clone(&session) as Arc<dyn ClipboardPort>,
-            Arc::clone(&session) as Arc<dyn KeyboardPort>,
+            session.as_clipboard(),
+            session.as_keyboard(),
             self.paste_restore_delay,
         );
 
