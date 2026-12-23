@@ -18,7 +18,8 @@ Tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/ge
 | `GEMINI_WS_URL` | Không | `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` | WebSocket endpoint của Gemini Live. |
 | `GEMINI_LANGUAGE_CODE` | Không | *(trống)* | Mã ngôn ngữ gợi ý cho phiên (ví dụ `vi-VN`). |
 | `GEMINI_THINKING_LEVEL` | Không | *(trống)* | Mức độ suy luận: `minimal`, `low`, `medium`, hoặc `high`. |
-| `GEMINI_PROACTIVE_VIDEO` | Không | `true` | Cho phép xử lý video chủ động (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`). |
+| `GEMINI_MEDIA_RESOLUTION` | Không | `medium` | Độ phân giải media gửi lên Gemini Live (`low`, `medium`, hoặc `high`). |
+| `GEMINI_PROACTIVE_VIDEO` | Không | `false` | Cho phép xử lý video chủ động (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`). |
 | `GEMINI_SESSION_RESUMPTION` | Không | `true` | Bật tự động nối lại phiên khi rớt kết nối (`true`/`false`). |
 | `GEMINI_GREET_ON_CONNECT` | Không | `true` | AI chủ động chào hỏi theo khung giờ khi mới kết nối (`true`/`false`). |
 | `TAVILY_API_KEY` | Không | *(trống)* | API key Tavily; khi cấu hình sẽ tự động kích hoạt tool `web_search`. |
@@ -50,7 +51,7 @@ Tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/ge
 | `GEHIHI_VOICE_PITCH_SEMITONES` | Không | `0.0` | Dịch cao độ giọng theo nửa cung (`-12.0` .. `12.0`), không làm thay đổi tốc độ nói. |
 | `GEHIHI_VOICE_FORMANT_BRIGHTNESS` | Không | `0.0` | Tăng/giảm độ sáng và độ trong trẻo của giọng (`-1.0` .. `1.0`). |
 | `GEHIHI_VOICE_CHEST_CUT_DB` | Không | `0.0` | Cắt/tăng dải trầm giọng ngực ở ~180 Hz theo dB (`-12.0` .. `6.0`). |
-| `RUST_LOG` | Không | `info` + `debug` cho toàn bộ 9 crate workspace (`DEFAULT_LOG_FILTER`) | Bộ lọc mức log cho `tracing-subscriber`. |
+| `RUST_LOG` | Không | `info` + `debug` cho toàn bộ 10 crate workspace (`DEFAULT_LOG_FILTER`, gồm cả `vlm_client`) | Bộ lọc mức log cho `tracing-subscriber`. |
 
 ## Biến đổi giọng nói Anime thời gian thực (Voice FX)
 

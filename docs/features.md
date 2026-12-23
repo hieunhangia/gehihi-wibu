@@ -4,7 +4,7 @@
   - Thu âm micro và phát âm thanh phản hồi độ trễ thấp, hỗ trợ ngắt lời tự nhiên (barge-in).
   - **Chủ động chào hỏi theo khung giờ** ngay khi kết nối thành công lần đầu (và không chào lặp khi tự nối lại phiên qua Session Resumption).
 - **Chia sẻ toàn màn hình trực tiếp:**
-  - Gửi khung hình ~1 FPS định dạng JPEG (kích thước tối đa `1024 px`), tự động lọc khung hình tĩnh để tiết kiệm băng thông.
+  - Gửi khung hình định kỳ giới hạn tối thiểu `1000 ms` (~1 FPS) định dạng JPEG (kích thước tối đa `1024 px`), áp dụng cooldown `1100 ms` sau mỗi khung hình post-action và tự động lọc khung hình tĩnh để tiết kiệm băng thông.
   - Hỗ trợ native trên **Linux Wayland** (`xdg-desktop-portal` + `PipeWire`, tự động lưu và xoay vòng `restore_token` để chỉ cần cấp quyền 1 lần) và **Windows** (`xcap`).
 - **Xử lý âm thanh & Voice FX thuần Rust:**
   - Khử tiếng vọng WebRTC **AEC3 + lọc nhiễu NS + cân bằng âm lượng AGC2** qua `sonora` kết hợp `cpal` và `EchoGuard`, cho phép dùng loa ngoài mà không bị vọng tiếng và vẫn ngắt lời tự nhiên.
@@ -21,6 +21,7 @@
   - **Linux Wayland có `zwlr_layer_shell_v1` (KDE Plasma, Hyprland, Sway, COSMIC, River, LabWC...):** Tự động dùng **`smithay-client-toolkit`** (`wlr-layer-shell`, `Layer::Top`), tích hợp sẵn nút **`Góc`** (chuyển qua lại 4 góc màn hình), nút đổi tỷ lệ cửa sổ và nút **`×`** (đóng).
   - **Linux GNOME Wayland (hoặc khi đặt `GEHIHI_WINDOW_MODE=standard`):** Tự động fallback về cửa sổ `winit` chuẩn luôn nổi mà không báo lỗi.
 - **Kiến trúc Plugin Tool mở rộng & an toàn thực thi:**
-  - Chuẩn hóa qua `Tool` trait và `ToolRegistry`; mọi tool đều chạy bất đồng bộ (`"behavior": "NON_BLOCKING"`) để trợ lý vừa nói vừa làm tự nhiên, phân biệt bằng `response_scheduling()` (`WhenIdle` cho tool hành động, `Silent` cho `set_avatar_state`), và tuần tự hóa thao tác giao diện qua mutex dùng chung.
+  - Chuẩn hóa qua `Tool` trait và `ToolRegistry`, tuần tự hóa thao tác giao diện qua mutex dùng chung: ở chế độ nhanh (`GEMINI_THINKING_LEVEL` để trống/`minimal`), tool desktop/hành động dùng `BLOCKING` (không gửi `scheduling`) và `set_avatar_state` dùng `NON_BLOCKING` + `scheduling: SILENT`; ở chế độ suy nghĩ nền (`low`/`medium`/`high`), mọi tool được ép `NON_BLOCKING` và không gửi `scheduling`.
+  - Xác minh trực quan sau thao tác (`agent-tools::verification`): đợi `450 ms` sau hành động, so sánh ảnh trước/sau bằng ngưỡng diff toàn cục `0.5%` / vùng ROI cục bộ `1.5%`, trả về `verified` (`true` / `false` / `null`), gắn `verification.frame_sent` khi gửi khung hình post-action, và đặt `ok: false` (kèm `action_dispatched: true`) khi `unchanged`.
   - Bảo vệ bằng blacklist từ chối cứng **`DesktopToolPolicy`** (không có thẻ xác nhận tương tác trên HUD) và nút dừng khẩn **`CancelActiveTools`** hiển thị ngay trên status pill khi có tool đang chạy.
   - Tích hợp sẵn các công cụ: `web_search` (tra cứu web qua Tavily API khi có `TAVILY_API_KEY`), `type_text`, `press_hotkey`, `clipboard`, `click_screen` / `drag_screen` (khi cấu hình VLM), `scroll_screen`, `system_control`, `wait`, và `set_avatar_state` (điều khiển biểu cảm, cử chỉ và `.vrma` clip ở lịch phản hồi `Silent`, không ngắt lời nói).

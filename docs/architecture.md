@@ -1,6 +1,6 @@
 # Kiến trúc Workspace & Plugin Tool
 
-## Cargo Workspace (9 crates — mô hình DAG 4 tầng)
+## Cargo Workspace (10 crates — mô hình DAG 4 tầng)
 
 Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "2024"`, `resolver = "3"`, `default-members = ["apps/gehihi-wibu"]`) theo đồ thị phụ thuộc 4 tầng một chiều (không phụ thuộc vòng):
 
@@ -8,13 +8,14 @@ Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "
   - `crates/avatar-core`: Engine nhân vật 3D thuần CPU độc lập GPU hỗ trợ **VRM 0.0 / 1.0**, **PMX 2.0 / 2.1** (thư mục & `.zip`), hoạt ảnh **VRMA 1.0**, vật lý Verlet **SpringBone**, lip-sync và `AssetSource` đa nền tảng.
   - `crates/gemini-live`: WebSocket client kết nối Gemini Live & giao thức `BidiGenerateContent`.
   - `crates/tavily-client`: Async HTTP client gọi Tavily Search API.
+  - `crates/vlm-client`: OpenAI-compatible HTTP client cho VLM grounding (`lfm3-vl` / `holo3.1`), phục vụ định vị tọa độ màn hình.
   - `crates/voice-audio`: Thu/phát âm thanh native `cpal`, DSP WebRTC `sonora` (AEC3/NS/AGC2), `EchoGuard` và bộ biến đổi giọng nói 24 kHz WSOLA `VoiceFx`.
-  - `crates/desktop-io`: Theo dõi con trỏ chuột toàn màn hình, chụp màn hình và tự động gõ văn bản an toàn đa nền tảng (với các Cargo features độc lập: `cursor`, `screen`, `typing`).
+  - `crates/desktop-io`: Theo dõi con trỏ chuột toàn màn hình, chụp màn hình, tự động gõ văn bản và điều khiển/so sánh màn hình đa nền tảng (với các Cargo features độc lập: `cursor`, `screen`, `typing`, `control` — mặc định bật cả 4).
 - **Tier 1:**
   - `crates/avatar-wgpu` *(phụ thuộc `avatar-core`)*: Pipeline render 3D `wgpu` tái sử dụng với shader MToon, Toon LUT, Sphere/Matcap maps (`.sph`/`.spa`), viền inverted-hull outline và blit.
   - `crates/live-session` *(phụ thuộc `gemini-live`)*: Máy trạng thái phiên thoại, tạo system prompt & lời chào theo khung giờ, WebSocket reconnect runner, trạng thái chiếu UI (`DesktopUiState`) và framework plugin `Tool` / `ToolRegistry`.
 - **Tier 2:**
-  - `crates/agent-tools` *(phụ thuộc `live-session`, `gemini-live`, `tavily-client`, `avatar-core`, `desktop-io` với `features = ["typing"]`)*: Các tool tích hợp sẵn (`WebSearchTool`, `TypeTextTool`, `SetAvatarStateTool`) và hàm `build_builtin_tools`.
+  - `crates/agent-tools` *(phụ thuộc `live-session`, `gemini-live`, `tavily-client`, `vlm-client`, `avatar-core`, `desktop-io` với `default-features = false, features = ["control"]`)*: Các tool tích hợp sẵn (`web_search`, `type_text`, `press_hotkey`, `clipboard`, `click_screen`, `scroll_screen`, `drag_screen`, `system_control`, `wait`, `set_avatar_state`), module xác minh sau thao tác (`verification.rs`), VLM grounding (`grounding.rs`), policy (`policy.rs`) và hàm `build_builtin_tools`.
 - **Tier 3 (`default-members`):**
   - `apps/gehihi-wibu`: Desktop shell gọn nhẹ chứa `config`, `avatar` (danh mục model & định dạng lỗi tiếng Việt) và `ui` (`wgpu` + `egui` + `winit` / Wayland `wlr-layer-shell`, `RuntimeBridge`, `LipSyncBridge`).
 
@@ -22,7 +23,7 @@ Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "
 
 ```text
 .
-├── Cargo.toml                        # Virtual workspace root (9 members, default-members = ["apps/gehihi-wibu"])
+├── Cargo.toml                        # Virtual workspace root (10 members, default-members = ["apps/gehihi-wibu"])
 ├── apps/gehihi-wibu/src/
 │   ├── main.rs                       # Điểm vào ứng dụng, khởi tạo logger (DEFAULT_LOG_FILTER / RUST_LOG), đọc AppConfig, dựng tool và chạy UI
 │   ├── lib.rs                        # Khai báo các module desktop (avatar, config, ui)
@@ -36,11 +37,27 @@ Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "
     ├── avatar-wgpu/src/              # pipeline.rs, texture.rs, shaders/{mtoon.wgsl,blit.wgsl}
     ├── gemini-live/src/              # protocol.rs (BidiGenerateContent), client.rs (WebSocket client)
     ├── tavily-client/src/            # lib.rs (Tavily Search HTTP client)
-    ├── voice-audio/src/              # engine.rs (cpal), dsp.rs (sonora AEC3/NS/AGC2), echo_guard.rs, voice_fx.rs
-    ├── desktop-io/src/               # cursor/ (feature cursor), screen/ (feature screen), typing/ (feature typing), token_store.rs (dùng chung cho screen & typing)
-    ├── live-session/src/             # runner.rs, prompt.rs, state.rs, ui_state.rs, tool.rs (Tool trait + ToolRegistry)
-    └── agent-tools/src/              # lib.rs (build_builtin_tools), web_search.rs, type_text.rs, avatar_state.rs
+    ├── vlm-client/src/               # lib.rs (OpenAI-compatible VLM grounding client: lfm3-vl / holo3.1)
+    ├── voice-audio/src/              # engine.rs (cpal, CaptureEvent/AudioEvent), dsp.rs (sonora AEC3/NS/AGC2), echo_guard.rs, voice_fx.rs
+    ├── desktop-io/src/               # cursor/ (cursor), screen/ (screen), typing/ (typing), control/ (control), token_store.rs (dùng chung cho screen & typing)
+    ├── live-session/src/             # runner.rs, prompt.rs, state.rs, ui_state.rs, guard.rs, policy.rs, tool.rs (Tool trait + ToolRegistry)
+    └── agent-tools/src/              # lib.rs (build_builtin_tools), avatar_state.rs, click_screen.rs, clipboard.rs, drag_screen.rs, grounding.rs, policy.rs, press_hotkey.rs, scroll_screen.rs, system_control.rs, type_text.rs, verification.rs, wait.rs, web_search.rs
 ```
+
+## Giao thức thời gian thực, âm thanh, video & xác minh
+
+- **Gemini Live & vòng lặp `live-session`:**
+  - Văn bản người dùng được gửi qua `realtimeInput.text` (`build_realtime_text_message`).
+  - Vòng lặp chính dùng `tokio::select!` chế độ `biased;` ưu tiên inbound-first: tín hiệu dừng → sự kiện từ Gemini (`gemini_rx.next_events()`) → kết quả tool hoàn tất (`tool_done_rx.recv()`) → lệnh outbound từ ứng dụng/audio/video (`cmd_rx.recv()`).
+  - `gemini-live` tách schema thuần `FunctionDeclaration` khỏi `SessionFunctionDeclaration` (kèm `behavior: FunctionBehavior::{Blocking, NonBlocking}`). `ToolRegistry::declarations_for(thinking_level)` và `ToolRegistry::resolve_scheduling(name, thinking_level)` phân giải hành vi theo chế độ:
+    - Chế độ nhanh (`GEMINI_THINKING_LEVEL` để trống hoặc `minimal`): các tool mặc định (`preferred_behavior()`) dùng `BLOCKING` và không gửi `scheduling`; riêng tool có `response_scheduling() == Silent` (`set_avatar_state`) dùng `NON_BLOCKING` kèm `scheduling: SILENT`.
+    - Chế độ suy nghĩ nền (`low` | `medium` | `high`): ép `NON_BLOCKING` cho mọi tool và không gửi `scheduling`.
+- **Pipeline âm thanh (`voice-audio`):**
+  - Tách riêng kênh thu âm `CaptureEvent::{Chunk, StreamEnded}` khỏi kênh sự kiện âm thanh `AudioEvent` (`PlaybackReferenceChunk`, `PlaybackStateChanged`, `BargeInStateChanged`, `Error`).
+  - `EchoGuard` duy trì echo hangover sau khi loa ngừng phát (`playback_hangover_chunks = 6` chunk 40 ms = `240 ms`). Khi phát hiện người dùng ngắt lời trong cửa sổ gate, `engine.rs` phát lại bộ đệm `pre_roll` (tối đa `barge_in_trigger_chunks = 3` chunk 40 ms) để không mất âm tiết đầu tiên.
+- **Điều tiết video & xác minh sau thao tác:**
+  - `live-session` giới hạn khung hình video định kỳ tối thiểu `1000 ms` (`PERIODIC_VIDEO_MIN_INTERVAL`, ~1 FPS) và áp dụng cooldown `1100 ms` sau khi gửi khung hình post-action (`POST_ACTION_VIDEO_COOLDOWN`).
+  - `agent-tools::verification` đợi `450 ms` (`DEFAULT_INPUT_SETTLE_DELAY`), so sánh ảnh trước/sau bằng `desktop_io::control::compare_snapshots` (ngưỡng toàn cục `0.5%` / vùng ROI cục bộ `1.5%`, bán kính ROI `0.08`, chênh lệch kênh pixel `20`), gắn `verified` (`true` / `false` / `null`) và đặt `ok: false` kèm `action_dispatched: true` khi `status == "unchanged"`. Khi `live-session` gửi phản hồi, `verification.frame_sent` (`true`/`false`) được ghi vào payload.
 
 ## Chính sách an toàn & lớp phủ không chiếm focus
 
@@ -50,7 +67,7 @@ Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "
 
 ## Hướng dẫn 2 bước thêm Plugin Tool mới
 
-1. **Tạo file tool mới tại `crates/agent-tools/src/<ten_tool>.rs`** và implement `trait live_session::Tool` (khai báo `name()`, `declaration()`, tùy chọn `system_instruction()`, `busy_status_text()`, `error_notice_text()`, `response_scheduling()`, `reports_busy_activity()`, và hàm `execute()`). Mọi `FunctionDeclaration` đều được `gemini-live` tự động serialize kèm `"behavior": "NON_BLOCKING"` để trợ lý vừa nói vừa thực hiện; tool chỉ cần tùy chỉnh `response_scheduling()` (mặc định `WhenIdle`, có thể đổi sang `Silent` hoặc `Interrupt`, tự động bỏ qua khi bật background thinking). Khai báo `pub mod <ten_tool>;` trong `crates/agent-tools/src/lib.rs`.
+1. **Tạo file tool mới tại `crates/agent-tools/src/<ten_tool>.rs`** và implement `trait live_session::Tool` (khai báo `name()`, `declaration()`, tùy chọn `system_instruction()`, `busy_status_text()`, `error_notice_text()`, `response_scheduling()`, `preferred_behavior()`, `reports_busy_activity()`, và hàm `execute()`). `FunctionDeclaration` chỉ chứa schema thuần; khi khởi tạo phiên, `ToolRegistry::declarations_for(thinking_level)` ghép thành `SessionFunctionDeclaration` kèm `FunctionBehavior::{Blocking, NonBlocking}`, và `resolve_scheduling()` quyết định trường `scheduling` (chỉ gửi khi `NON_BLOCKING` ở chế độ nhanh, ví dụ `SILENT` cho `set_avatar_state`). Khai báo `pub mod <ten_tool>;` trong `crates/agent-tools/src/lib.rs`.
 2. **Đăng ký 1 dòng trong `build_builtin_tools`** (`crates/agent-tools/src/lib.rs`):
    ```rust
    registry.register(MyNewTool::new(/* ... */))?;
