@@ -5,7 +5,7 @@ pub use crate::token_store;
 mod linux_wayland;
 #[cfg(target_os = "linux")]
 pub(crate) mod pw_common;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 pub(crate) mod windows;
 
 use std::env;

@@ -69,7 +69,7 @@ wgpu = "27"
 windows = "0.62"
 windows-sys = "0.61"
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
-xcap = "0.9"
+xcap = "0.11"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
