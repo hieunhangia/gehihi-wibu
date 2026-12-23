@@ -223,17 +223,14 @@ pub fn normalized_to_win32_virtual_desktop(
         );
     }
 
-    let px = monitor.x as f64 + point.x * (monitor.width - 1) as f64;
-    let py = monitor.y as f64 + point.y * (monitor.height - 1) as f64;
+    let px = monitor.x as f64 + (point.x * (monitor.width - 1) as f64).round();
+    let py = monitor.y as f64 + (point.y * (monitor.height - 1) as f64).round();
 
-    let vw = (virtual_desktop.width - 1).max(1) as f64;
-    let vh = (virtual_desktop.height - 1).max(1) as f64;
-
-    let abs_x = (((px - virtual_desktop.x as f64) * 65535.0) / vw)
-        .round()
+    let abs_x = (((px - virtual_desktop.x as f64 + 0.5) * 65536.0) / virtual_desktop.width as f64)
+        .floor()
         .clamp(0.0, 65535.0) as i32;
-    let abs_y = (((py - virtual_desktop.y as f64) * 65535.0) / vh)
-        .round()
+    let abs_y = (((py - virtual_desktop.y as f64 + 0.5) * 65536.0) / virtual_desktop.height as f64)
+        .floor()
         .clamp(0.0, 65535.0) as i32;
 
     Ok((abs_x, abs_y))
@@ -580,25 +577,38 @@ mod tests {
 
     #[test]
     fn normalized_to_win32_virtual_desktop_handles_single_multi_hidpi_and_zero() {
+        let win32_inverse = |dx: i32, dy: i32, v: ScreenRect| -> (i64, i64) {
+            let ix = i64::from(v.x) + ((i64::from(dx) * i64::from(v.width)) >> 16);
+            let iy = i64::from(v.y) + ((i64::from(dy) * i64::from(v.height)) >> 16);
+            (ix, iy)
+        };
+        let assert_exact_pixel = |point: NormalizedPoint, mon: ScreenRect, virt: ScreenRect| {
+            let expected_px = i64::from(mon.x) + (point.x * (mon.width - 1) as f64).round() as i64;
+            let expected_py = i64::from(mon.y) + (point.y * (mon.height - 1) as f64).round() as i64;
+            let (dx, dy) = normalized_to_win32_virtual_desktop(point, mon, virt).unwrap();
+            let (actual_px, actual_py) = win32_inverse(dx, dy, virt);
+            assert_eq!(
+                (actual_px, actual_py),
+                (expected_px, expected_py),
+                "point={point:?} mon={mon:?} virt={virt:?} dx={dx} dy={dy}"
+            );
+        };
+
         let p0 = NormalizedPoint::new(0.0, 0.0).unwrap();
         let p1 = NormalizedPoint::new(1.0, 1.0).unwrap();
         let pm = NormalizedPoint::new(0.5, 0.5).unwrap();
 
-        // Single monitor
+        // Single monitor: corners, 1px offset, center
         let single = ScreenRect {
             x: 0,
             y: 0,
             width: 1920,
             height: 1080,
         };
-        assert_eq!(
-            normalized_to_win32_virtual_desktop(p0, single, single).unwrap(),
-            (0, 0)
-        );
-        assert_eq!(
-            normalized_to_win32_virtual_desktop(p1, single, single).unwrap(),
-            (65535, 65535)
-        );
+        let p_1px = NormalizedPoint::new(1.0 / 1919.0, 1.0 / 1079.0).unwrap();
+        for pt in [p0, p_1px, pm, p1] {
+            assert_exact_pixel(pt, single, single);
+        }
 
         // Multi-monitor with secondary monitor to the left/above primary (negative origin)
         let primary = ScreenRect {
@@ -607,18 +617,25 @@ mod tests {
             width: 1920,
             height: 1080,
         };
+        let secondary_neg = ScreenRect {
+            x: -1920,
+            y: -200,
+            width: 1920,
+            height: 1200,
+        };
         let virtual_desktop = ScreenRect {
             x: -1920,
             y: -200,
             width: 3840,
             height: 1280,
         };
-        let (x0, y0) = normalized_to_win32_virtual_desktop(p0, primary, virtual_desktop).unwrap();
-        assert!((32760..=32785).contains(&x0), "got x0={x0}");
-        assert!((10240..=10255).contains(&y0), "got y0={y0}");
-        let (x1, y1) = normalized_to_win32_virtual_desktop(p1, primary, virtual_desktop).unwrap();
-        assert_eq!(x1, 65535);
-        assert_eq!(y1, 65535);
+        let p_1px_sec = NormalizedPoint::new(1.0 / 1919.0, 1.0 / 1199.0).unwrap();
+        for pt in [p0, p_1px, pm, p1] {
+            assert_exact_pixel(pt, primary, virtual_desktop);
+        }
+        for pt in [p0, p_1px_sec, pm, p1] {
+            assert_exact_pixel(pt, secondary_neg, virtual_desktop);
+        }
 
         // HiDPI 4K primary
         let hidpi = ScreenRect {
@@ -627,9 +644,10 @@ mod tests {
             width: 3840,
             height: 2160,
         };
-        let (xm, ym) = normalized_to_win32_virtual_desktop(pm, hidpi, hidpi).unwrap();
-        assert!((32767..=32768).contains(&xm));
-        assert!((32767..=32768).contains(&ym));
+        let p_1px_4k = NormalizedPoint::new(1.0 / 3839.0, 1.0 / 2159.0).unwrap();
+        for pt in [p0, p_1px_4k, pm, p1] {
+            assert_exact_pixel(pt, hidpi, hidpi);
+        }
 
         // Zero dimensions rejected
         let zero = ScreenRect {

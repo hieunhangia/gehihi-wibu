@@ -15,31 +15,23 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
     MOUSEINPUT, SendInput,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use crate::control::{
     DEFAULT_DRAG_STEPS, MouseButton, NormalizedPoint, PointerPort, ScreenRect, ScreenSnapshot,
     ScreenSnapshotPort, ScrollDirection, compute_virtual_desktop_bounds,
     normalized_to_win32_virtual_desktop, run_click_with, run_drag_with, validate_scroll_ticks,
 };
 use crate::screen::frame::encode_frame_jpeg;
-use crate::screen::windows::{capture_primary_monitor, find_primary_monitor};
+use crate::screen::windows::capture_primary_monitor;
 
 const POINTER_SETTLE_DELAY: Duration = Duration::from_millis(20);
 const POINTER_HOLD_DELAY: Duration = Duration::from_millis(15);
 const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(50);
 const DRAG_STEP_DELAY: Duration = Duration::from_millis(15);
 
-fn primary_monitor_rect() -> Result<ScreenRect> {
-    let monitor = find_primary_monitor()?;
-    let x = monitor.x().context("failed to read monitor x")?;
-    let y = monitor.y().context("failed to read monitor y")?;
-    let width = monitor.width().context("failed to read monitor width")?;
-    let height = monitor.height().context("failed to read monitor height")?;
-    Ok(ScreenRect {
-        x,
-        y,
-        width,
-        height,
-    })
+struct MonitorEnumState {
+    rects: Vec<ScreenRect>,
+    primary: Option<ScreenRect>,
 }
 
 unsafe extern "system" fn enum_monitors_proc(
@@ -48,9 +40,9 @@ unsafe extern "system" fn enum_monitors_proc(
     _clip_rect: *mut RECT,
     lparam: LPARAM,
 ) -> BOOL {
-    // SAFETY: `lparam` points to the stack-allocated `Vec<ScreenRect>` created in
-    // `virtual_desktop_rect` for the synchronous duration of `EnumDisplayMonitors`.
-    let rects = unsafe { &mut *(lparam as *mut Vec<ScreenRect>) };
+    // SAFETY: `lparam` points to the stack-allocated `MonitorEnumState` created in
+    // `query_desktop_geometry` for the synchronous duration of `EnumDisplayMonitors`.
+    let state = unsafe { &mut *(lparam as *mut MonitorEnumState) };
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         rcMonitor: RECT {
@@ -76,28 +68,35 @@ unsafe extern "system" fn enum_monitors_proc(
             && height > 0
             && let (Ok(w), Ok(h)) = (u32::try_from(width), u32::try_from(height))
         {
-            rects.push(ScreenRect {
+            let rect = ScreenRect {
                 x: r.left,
                 y: r.top,
                 width: w,
                 height: h,
-            });
+            };
+            if (info.dwFlags & MONITORINFOF_PRIMARY) != 0 {
+                state.primary = Some(rect);
+            }
+            state.rects.push(rect);
         }
     }
     1
 }
 
-fn virtual_desktop_rect() -> Result<ScreenRect> {
+fn query_desktop_geometry() -> Result<(ScreenRect, ScreenRect)> {
     crate::init_windows_dpi_awareness();
-    let mut rects: Vec<ScreenRect> = Vec::new();
+    let mut state = MonitorEnumState {
+        rects: Vec::new(),
+        primary: None,
+    };
     // SAFETY: Passing NULL for HDC and clip rect enumerates all display monitors.
-    // `rects` lives on the stack for the entire synchronous `EnumDisplayMonitors` call.
+    // `state` lives on the stack for the entire synchronous `EnumDisplayMonitors` call.
     let ok = unsafe {
         EnumDisplayMonitors(
             std::ptr::null_mut(),
             std::ptr::null(),
             Some(enum_monitors_proc),
-            (&mut rects as *mut Vec<ScreenRect>) as LPARAM,
+            (&mut state as *mut MonitorEnumState) as LPARAM,
         )
     };
     if ok == 0 {
@@ -105,7 +104,12 @@ fn virtual_desktop_rect() -> Result<ScreenRect> {
         let err = unsafe { GetLastError() };
         bail!("EnumDisplayMonitors failed with Win32 error {err}");
     }
-    compute_virtual_desktop_bounds(&rects)
+    let virtual_desktop = compute_virtual_desktop_bounds(&state.rects)?;
+    let primary = state
+        .primary
+        .or_else(|| state.rects.first().copied())
+        .context("no Windows monitor available")?;
+    Ok((primary, virtual_desktop))
 }
 
 fn send_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> Result<()> {
@@ -137,10 +141,12 @@ fn send_mouse_input(dx: i32, dy: i32, mouse_data: u32, flags: u32) -> Result<()>
     Ok(())
 }
 
-fn move_to_normalized(point: NormalizedPoint) -> Result<()> {
-    let monitor = primary_monitor_rect()?;
-    let virtual_desktop = virtual_desktop_rect()?;
-    let (dx, dy) = normalized_to_win32_virtual_desktop(point, monitor, virtual_desktop)?;
+fn move_to_normalized_with(
+    point: NormalizedPoint,
+    primary: ScreenRect,
+    virtual_desktop: ScreenRect,
+) -> Result<()> {
+    let (dx, dy) = normalized_to_win32_virtual_desktop(point, primary, virtual_desktop)?;
     send_mouse_input(
         dx,
         dy,
@@ -189,13 +195,14 @@ impl PointerPort for WindowsPointer {
         button: MouseButton,
         double_click: bool,
     ) -> Result<()> {
+        let (primary, virtual_desktop) = query_desktop_geometry()?;
         run_click_with(
             point,
             double_click,
             POINTER_SETTLE_DELAY,
             POINTER_HOLD_DELAY,
             DOUBLE_CLICK_GAP,
-            move_to_normalized,
+            |pt| move_to_normalized_with(pt, primary, virtual_desktop),
             |pressed| send_mouse_input(0, 0, 0, button_flag(button, pressed)),
         )
     }
@@ -208,7 +215,8 @@ impl PointerPort for WindowsPointer {
     ) -> Result<()> {
         let ticks = validate_scroll_ticks(ticks)?;
         if let Some(pt) = point {
-            move_to_normalized(pt)?;
+            let (primary, virtual_desktop) = query_desktop_geometry()?;
+            move_to_normalized_with(pt, primary, virtual_desktop)?;
             std::thread::sleep(POINTER_SETTLE_DELAY);
         }
         let (is_horizontal, delta) = direction.to_win32_wheel(ticks);
@@ -221,13 +229,14 @@ impl PointerPort for WindowsPointer {
     }
 
     fn drag(&self, from: NormalizedPoint, to: NormalizedPoint, button: MouseButton) -> Result<()> {
+        let (primary, virtual_desktop) = query_desktop_geometry()?;
         run_drag_with(
             from,
             to,
             DEFAULT_DRAG_STEPS,
             POINTER_SETTLE_DELAY,
             DRAG_STEP_DELAY,
-            move_to_normalized,
+            |pt| move_to_normalized_with(pt, primary, virtual_desktop),
             |pressed| send_mouse_input(0, 0, 0, button_flag(button, pressed)),
         )
     }

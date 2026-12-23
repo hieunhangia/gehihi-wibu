@@ -1,3 +1,4 @@
+use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -6,8 +7,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::core::BOOL;
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetCursorPos, GetSystemMetrics, GetWindow, GetWindowRect,
@@ -25,6 +29,48 @@ struct EnumState {
     target_pid: u32,
     best_unowned: Option<(HWND, i64)>,
     best_any: Option<(HWND, i64)>,
+}
+
+fn query_visible_window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut cloaked: u32 = 0;
+    // SAFETY: `hwnd` is a valid window handle and `cloaked` is a stack-allocated `u32`.
+    let cloaked_hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    if cloaked_hr == 0 && cloaked != 0 {
+        return None;
+    }
+
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: `hwnd` is a valid window handle and `rect` is a stack-allocated `RECT`.
+    let bounds_hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            (&mut rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    if bounds_hr == 0 {
+        return Some(rect);
+    }
+
+    // SAFETY: `hwnd` is valid and `rect` is stack-allocated.
+    if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+        Some(rect)
+    } else {
+        None
+    }
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -50,16 +96,9 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
         return 1;
     }
 
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    // SAFETY: `hwnd` is valid and `rect` is stack-allocated.
-    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+    let Some(rect) = query_visible_window_rect(hwnd) else {
         return 1;
-    }
+    };
 
     let w = i64::from(rect.right) - i64::from(rect.left);
     let h = i64::from(rect.bottom) - i64::from(rect.top);
@@ -119,6 +158,44 @@ fn query_virtual_screen_rect() -> Option<(i32, i32, i32, i32)> {
     Some((vx, vy, vx.saturating_add(vw), vy.saturating_add(vh)))
 }
 
+fn query_monitor_rect_for_point(pt: POINT) -> Option<(i32, i32, i32, i32)> {
+    // SAFETY: `MonitorFromPoint` takes `POINT` by value and returns a monitor handle or NULL.
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_null() {
+        return None;
+    }
+    let mut mi = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        rcWork: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
+        dwFlags: 0,
+    };
+    // SAFETY: `hmon` is non-null and `mi.cbSize` is initialized.
+    if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0
+        && mi.rcMonitor.right > mi.rcMonitor.left
+        && mi.rcMonitor.bottom > mi.rcMonitor.top
+    {
+        Some((
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right,
+            mi.rcMonitor.bottom,
+        ))
+    } else {
+        None
+    }
+}
+
 fn query_window_and_monitor(hwnd: HWND) -> Option<((i32, i32, i32, i32), (i32, i32, i32, i32))> {
     if hwnd.is_null() {
         return None;
@@ -129,16 +206,7 @@ fn query_window_and_monitor(hwnd: HWND) -> Option<((i32, i32, i32, i32), (i32, i
         return None;
     }
 
-    let mut win_rect = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    // SAFETY: `hwnd` is a valid window and `win_rect` is stack-allocated.
-    if unsafe { GetWindowRect(hwnd, &mut win_rect) } == 0 {
-        return None;
-    }
+    let win_rect = query_visible_window_rect(hwnd)?;
     let w = i64::from(win_rect.right) - i64::from(win_rect.left);
     let h = i64::from(win_rect.bottom) - i64::from(win_rect.top);
     if w < 64 || h < 64 {
@@ -216,7 +284,7 @@ pub(crate) fn poll_cursor_sample_with_hwnd(
         }
     }
 
-    let mon_rect = query_virtual_screen_rect()?;
+    let mon_rect = query_monitor_rect_for_point(pt).or_else(query_virtual_screen_rect)?;
     build_physical_cursor_sample(pt.x, pt.y, mon_rect, None)
 }
 
@@ -224,6 +292,7 @@ pub(crate) fn start_native_poller(
     tx: watch::Sender<Option<GlobalCursorSample>>,
     running: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
+    crate::init_windows_dpi_awareness();
     match thread::Builder::new()
         .name("cursor-windows".to_string())
         .spawn(move || {
@@ -253,6 +322,7 @@ pub(crate) struct PlatformPointerProbe;
 
 impl PlatformPointerProbe {
     pub(crate) fn new() -> Self {
+        crate::init_windows_dpi_awareness();
         Self
     }
 

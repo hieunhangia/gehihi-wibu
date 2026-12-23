@@ -1,17 +1,69 @@
 //! Native Windows typing backend using direct `SendInput` (`KEYEVENTF_UNICODE`)
 //! and Win32 clipboard (`CF_UNICODETEXT`).
 
-/// Encode UTF-8 text into alternating UTF-16 code unit key-down / key-up events
+/// Encode UTF-8 text into UTF-16 code unit key-down / key-up events
 /// suitable for Win32 `SendInput` with `KEYEVENTF_UNICODE`.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+///
+/// For BMP characters, emits `(unit, true), (unit, false)`.
+/// For supplementary-plane characters encoded as a surrogate pair `[hi, lo]`,
+/// emits `(hi, true), (lo, true), (hi, false), (lo, false)` so `WM_CHAR(hi)`
+/// and `WM_CHAR(lo)` arrive back-to-back with no intervening key-up.
+#[allow(dead_code)]
 pub(crate) fn encode_unicode_key_events(text: &str) -> Vec<(u16, bool)> {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let mut events = Vec::with_capacity(units.len() * 2);
-    for unit in units {
-        events.push((unit, true));
-        events.push((unit, false));
+    let mut events = Vec::with_capacity(text.len() * 2);
+    let mut buf = [0u16; 2];
+    for ch in text.chars() {
+        let units = ch.encode_utf16(&mut buf);
+        if units.len() == 1 {
+            events.push((units[0], true));
+            events.push((units[0], false));
+        } else {
+            events.push((units[0], true));
+            events.push((units[1], true));
+            events.push((units[0], false));
+            events.push((units[1], false));
+        }
     }
     events
+}
+
+/// Split Unicode key events into chunks of at most `max_events_per_chunk` events
+/// (clamped to a minimum of `4`), never splitting a surrogate pair across chunks.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn chunk_unicode_key_events(
+    text: &str,
+    max_events_per_chunk: usize,
+) -> Vec<Vec<(u16, bool)>> {
+    let limit = max_events_per_chunk.max(4);
+    let mut chunks = Vec::new();
+    let mut current = Vec::new();
+    let mut buf = [0u16; 2];
+
+    for ch in text.chars() {
+        let units = ch.encode_utf16(&mut buf);
+        let char_events: &[(u16, bool)] = if units.len() == 1 {
+            &[(units[0], true), (units[0], false)]
+        } else {
+            &[
+                (units[0], true),
+                (units[1], true),
+                (units[0], false),
+                (units[1], false),
+            ]
+        };
+
+        if !current.is_empty() && current.len() + char_events.len() > limit {
+            chunks.push(current);
+            current = Vec::with_capacity(limit.min(64));
+        }
+        current.extend_from_slice(char_events);
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    chunks
 }
 
 #[cfg(target_os = "windows")]
@@ -22,7 +74,7 @@ mod imp {
     use std::time::Duration;
 
     use anyhow::{Context, Result, bail};
-    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, HGLOBAL};
+    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND};
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
         OpenClipboard, SetClipboardData,
@@ -33,14 +85,27 @@ mod imp {
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
+        KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, SendInput,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE,
     };
 
-    use super::encode_unicode_key_events;
+    use super::chunk_unicode_key_events;
     use crate::typing::{
         ClipboardPort, KeyCombo, KeyboardPort, PasteShortcut, TextTyper, TypeTextResult,
         send_key_combo_with, validate_printable_text,
     };
+
+    const STATIC_CLASS_UTF16: [u16; 7] = [
+        b'S' as u16,
+        b'T' as u16,
+        b'A' as u16,
+        b'T' as u16,
+        b'I' as u16,
+        b'C' as u16,
+        0,
+    ];
 
     const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
     const CLIPBOARD_RETRY_ATTEMPTS: u32 = 10;
@@ -69,12 +134,62 @@ mod imp {
         Ok(decoded)
     }
 
-    struct ClipboardOpenGuard;
+    struct ClipboardOwnerWindow {
+        hwnd: HWND,
+    }
+
+    impl ClipboardOwnerWindow {
+        fn new() -> Result<Self> {
+            // SAFETY: `STATIC_CLASS_UTF16` is a NUL-terminated built-in Win32 class name;
+            // `HWND_MESSAGE` creates a message-only window owned by the calling thread.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    STATIC_CLASS_UTF16.as_ptr(),
+                    ptr::null(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                )
+            };
+            if hwnd.is_null() {
+                // SAFETY: `GetLastError` reads the calling thread's last-error code.
+                let err = unsafe { GetLastError() };
+                bail!("CreateWindowExW(HWND_MESSAGE) failed with Win32 error {err}");
+            }
+            Ok(Self { hwnd })
+        }
+
+        fn hwnd(&self) -> HWND {
+            self.hwnd
+        }
+    }
+
+    impl Drop for ClipboardOwnerWindow {
+        fn drop(&mut self) {
+            // SAFETY: `self.hwnd` was created by `CreateWindowExW` on this thread and is
+            // destroyed exactly once after any `CloseClipboard` call has completed.
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    struct ClipboardOpenGuard {
+        _owner: ClipboardOwnerWindow,
+    }
 
     impl Drop for ClipboardOpenGuard {
         fn drop(&mut self) {
             // SAFETY: `ClipboardOpenGuard` is only constructed after `OpenClipboard` succeeds,
-            // so the current thread owns the open clipboard and must close it exactly once.
+            // so the current thread owns the open clipboard and must close it BEFORE `_owner`
+            // is dropped and destroys the owning window.
             unsafe {
                 let _ = CloseClipboard();
             }
@@ -151,12 +266,13 @@ mod imp {
     }
 
     fn open_clipboard_with_retry(attempts: u32, delay: Duration) -> Result<ClipboardOpenGuard> {
+        let owner = ClipboardOwnerWindow::new()?;
         let mut last_err = 0u32;
         for attempt in 0..attempts {
-            // SAFETY: Passing `NULL` associates the open clipboard with the current task.
-            let ok = unsafe { OpenClipboard(ptr::null_mut()) };
+            // SAFETY: `owner.hwnd()` is a valid message-only window owned by this thread.
+            let ok = unsafe { OpenClipboard(owner.hwnd()) };
             if ok != 0 {
-                return Ok(ClipboardOpenGuard);
+                return Ok(ClipboardOpenGuard { _owner: owner });
             }
             // SAFETY: `GetLastError` reads the calling thread's last-error code.
             last_err = unsafe { GetLastError() };
@@ -185,6 +301,11 @@ mod imp {
             // a handle owned by the clipboard (must not be freed by us).
             let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT)) } as HGLOBAL;
             if handle.is_null() {
+                // SAFETY: `GetLastError` reads the calling thread's last-error code.
+                let err = unsafe { GetLastError() };
+                if err != 0 {
+                    bail!("GetClipboardData failed with Win32 error {err}");
+                }
                 return Ok(None);
             }
 
@@ -280,10 +401,13 @@ mod imp {
     }
 
     fn build_key_input(vk: u16, extended: bool, down: bool) -> INPUT {
-        // SAFETY: `MapVirtualKeyW` translates a virtual-key code into a hardware scan code.
-        let scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } as u16;
+        // SAFETY: `MapVirtualKeyW` with `MAPVK_VK_TO_VSC_EX` translates a virtual-key code
+        // into a scan code whose high byte encodes the `0xE0`/`0xE1` extended-key prefix.
+        let raw = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
+        let scan = (raw & 0xFF) as u16;
+        let is_extended = extended || matches!(raw >> 8, 0xE0 | 0xE1);
         let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
-        if extended {
+        if is_extended {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
 
@@ -367,47 +491,47 @@ mod imp {
     impl TextTyper for WindowsTyper {
         fn type_text(&self, text: &str, _paste_shortcut: PasteShortcut) -> Result<TypeTextResult> {
             let chars_typed = validate_printable_text(text)?;
-            let events = encode_unicode_key_events(text);
 
-            let inputs: Vec<INPUT> = events
-                .into_iter()
-                .map(|(unit, down)| {
-                    let dw_flags = if down {
-                        KEYEVENTF_UNICODE
-                    } else {
-                        KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
-                    };
-                    INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: 0,
-                                wScan: unit,
-                                dwFlags: dw_flags,
-                                time: 0,
-                                dwExtraInfo: 0,
+            for chunk_events in chunk_unicode_key_events(text, UNICODE_INPUT_CHUNK_SIZE) {
+                let inputs: Vec<INPUT> = chunk_events
+                    .into_iter()
+                    .map(|(unit, down)| {
+                        let dw_flags = if down {
+                            KEYEVENTF_UNICODE
+                        } else {
+                            KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                        };
+                        INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: 0,
+                                    wScan: unit,
+                                    dwFlags: dw_flags,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
                             },
-                        },
-                    }
-                })
-                .collect();
+                        }
+                    })
+                    .collect();
 
-            for chunk in inputs.chunks(UNICODE_INPUT_CHUNK_SIZE) {
-                // SAFETY: `chunk` points to `chunk.len()` initialized `INPUT` structs of size `size_of::<INPUT>()`.
-                let sent =
-                    unsafe { SendInput(chunk.len() as u32, chunk.as_ptr(), size_of::<INPUT>() as i32) };
-                if sent as usize != chunk.len() {
+                // SAFETY: `inputs` points to `inputs.len()` initialized `INPUT` structs of size `size_of::<INPUT>()`.
+                let sent = unsafe {
+                    SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32)
+                };
+                if sent as usize != inputs.len() {
                     // SAFETY: `GetLastError` reads the calling thread's last-error code.
                     let err = unsafe { GetLastError() };
                     if err == 0 || err == 5 {
                         bail!(
                             "SendInput unicode typing failed (sent {sent}/{}, Win32 error {err}; possible UIPI block: target window may be elevated/Administrator)",
-                            chunk.len()
+                            inputs.len()
                         );
                     }
                     bail!(
                         "SendInput unicode typing failed (sent {sent}/{}, Win32 error {err})",
-                        chunk.len()
+                        inputs.len()
                     );
                 }
             }
@@ -431,7 +555,12 @@ mod tests {
         let ascii = "Ab";
         assert_eq!(
             encode_unicode_key_events(ascii),
-            vec![(b'A' as u16, true), (b'A' as u16, false), (b'b' as u16, true), (b'b' as u16, false)]
+            vec![
+                (b'A' as u16, true),
+                (b'A' as u16, false),
+                (b'b' as u16, true),
+                (b'b' as u16, false)
+            ]
         );
 
         let vn = "Xin chào 😊";
@@ -440,10 +569,55 @@ mod tests {
         assert_eq!(events.len(), 2 * units.len());
         // Emoji 😊 is a surrogate pair (2 UTF-16 code units).
         assert_eq!(units.len(), vn.chars().count() + 1);
-        for (idx, unit) in units.iter().enumerate() {
+        let bmp_units = units.len() - 2;
+        for (idx, unit) in units[..bmp_units].iter().enumerate() {
             assert_eq!(events[idx * 2], (*unit, true));
             assert_eq!(events[idx * 2 + 1], (*unit, false));
         }
+        let hi = units[bmp_units];
+        let lo = units[bmp_units + 1];
+        assert_eq!(
+            &events[bmp_units * 2..],
+            &[(hi, true), (lo, true), (hi, false), (lo, false)]
+        );
+    }
+
+    #[test]
+    fn chunk_unicode_key_events_never_splits_surrogate_pairs() {
+        assert!(chunk_unicode_key_events("", 64).is_empty());
+
+        // 31 BMP chars (62 events) + 1 surrogate-pair emoji (4 events) = 66 events.
+        // At chunk size 64, the emoji must be flushed intact into the second chunk.
+        let mut text = "a".repeat(31);
+        text.push('😊');
+        let emoji_units: Vec<u16> = "😊".encode_utf16().collect();
+        let chunks = chunk_unicode_key_events(&text, 64);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 62);
+        assert_eq!(
+            chunks[1],
+            vec![
+                (emoji_units[0], true),
+                (emoji_units[1], true),
+                (emoji_units[0], false),
+                (emoji_units[1], false),
+            ]
+        );
+
+        // Chunk sizes smaller than 4 are clamped to 4 so a surrogate pair always fits.
+        let tiny_chunks = chunk_unicode_key_events("a😊b", 1);
+        assert_eq!(tiny_chunks.len(), 3);
+        assert_eq!(tiny_chunks[0], vec![(b'a' as u16, true), (b'a' as u16, false)]);
+        assert_eq!(
+            tiny_chunks[1],
+            vec![
+                (emoji_units[0], true),
+                (emoji_units[1], true),
+                (emoji_units[0], false),
+                (emoji_units[1], false),
+            ]
+        );
+        assert_eq!(tiny_chunks[2], vec![(b'b' as u16, true), (b'b' as u16, false)]);
     }
 
     #[cfg(target_os = "windows")]
