@@ -23,8 +23,7 @@ pub const CLICK_SCREEN_ERROR_NOTICE_TEXT: &str =
     "Không thể nhấn chuột vào vị trí đó lúc này, trợ lý vẫn sẽ trả lời bạn.";
 
 const CLICK_SCREEN_SYSTEM_INSTRUCTION: &str = "\
-Call click_screen when the user asks to click or as an intermediate UI step to fulfill the user's current request. \
-Never click proactively without a user request. \
+Use click_screen only when it helps fulfill the user's request. \
 Describe target specifically using its visible label, icon, or control (use context to disambiguate similar controls). \
 Do not click permanent deletion, payment, or sensitive confirmation controls without explicit user confirmation. \
 After clicking, check verification.screen_changed and the latest screen frame before confirming completion. \

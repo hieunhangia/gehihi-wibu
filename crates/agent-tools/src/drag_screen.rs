@@ -23,8 +23,7 @@ pub const DRAG_SCREEN_ERROR_NOTICE_TEXT: &str =
     "Không thể kéo thả trên màn hình lúc này, trợ lý vẫn sẽ trả lời bạn.";
 
 const DRAG_SCREEN_SYSTEM_INSTRUCTION: &str = "\
-Use drag_screen when the user asks to drag or as an intermediate UI step to fulfill the user's current request. \
-Never drag proactively without a user request. \
+Use drag_screen only when it helps fulfill the user's request. \
 Describe both start and destination elements clearly as visible on screen. \
 After dragging, check verification.screen_changed and the latest screen frame before confirming completion.";
 

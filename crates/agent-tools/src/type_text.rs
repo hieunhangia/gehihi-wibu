@@ -18,8 +18,7 @@ pub const TYPE_TEXT_ERROR_NOTICE_TEXT: &str =
     "Không thể gõ chữ vào máy lúc này, trợ lý vẫn sẽ trả lời bạn.";
 
 const TYPE_TEXT_SYSTEM_INSTRUCTION: &str = "\
-Call type_text when the user explicitly asks to type or as an intermediate step (for example entering search text in an app or dialog) to fulfill the user's current request. \
-Never call type_text proactively when the user has not requested an action. \
+Use type_text only when it helps fulfill the user's request. \
 When the text to enter is clear, call type_text immediately without asking for confirmation again; ask briefly only if the text is unclear or missing. \
 Pass only printable characters (letters, numbers, spaces, punctuation, symbols) at the current cursor position; never include newlines/Enter, Tab, control characters, or hotkeys. \
 Use default paste_shortcut \"ctrl_v\" for normal apps, and \"ctrl_shift_v\" (or \"shift_insert\") for terminals. \
@@ -86,7 +85,7 @@ impl Tool for TypeTextTool {
     fn declaration(&self) -> FunctionDeclaration {
         FunctionDeclaration {
             name: TYPE_TEXT_TOOL_NAME.to_string(),
-            description: "Type exact printable text at the user's current cursor position. Call when the user explicitly asks to type or as an intermediate step to fulfill the user's current request; NEVER call proactively when no action was requested. When the text is clear, execute immediately without asking for confirmation again. Printable characters only (letters, numbers, spaces, punctuation, symbols); NEVER include Enter/newlines, Tab, control characters, or hotkeys. This tool never submits or presses Enter.".to_string(),
+            description: "Type exact printable text at the user's current cursor position. Use only when it helps fulfill the user's request. When the text is clear, execute immediately without asking for confirmation again. Printable characters only (letters, numbers, spaces, punctuation, symbols); NEVER include Enter/newlines, Tab, control characters, or hotkeys. This tool never submits or presses Enter.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -309,7 +308,7 @@ mod tests {
 
         let instruction = tool.system_instruction().unwrap();
         assert!(instruction.contains("type_text"));
-        assert!(instruction.contains("intermediate step"));
+        assert!(instruction.contains("only when it helps fulfill the user's request"));
         assert!(instruction.contains("without asking for confirmation again"));
         assert!(instruction.contains("never include newlines/Enter"));
         assert!(instruction.contains("ctrl_shift_v"));

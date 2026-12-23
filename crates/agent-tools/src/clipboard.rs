@@ -14,7 +14,7 @@ pub const MAX_CLIPBOARD_WRITE_CHARS: usize = 50_000;
 pub const MAX_CLIPBOARD_READ_CHARS: usize = 8_000;
 
 const CLIPBOARD_SYSTEM_INSTRUCTION: &str = "\
-Use clipboard to read, write, or clear plain text in the system clipboard when requested or needed to complete a task. \
+Use clipboard to read, write, or clear plain text in the system clipboard; use only when it helps fulfill the user's request. \
 If clipboard access fails, report it briefly.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

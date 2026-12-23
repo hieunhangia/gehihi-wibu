@@ -20,7 +20,7 @@ pub const MAX_HOTKEY_REPEAT: u32 = 10;
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(30);
 
 const PRESS_HOTKEY_SYSTEM_INSTRUCTION: &str = "\
-Call press_hotkey directly or as an intermediate step (including system shortcuts like Super+A, Super+I, and media/hardware keys) to fulfill the user's current request. \
+Use press_hotkey only when it helps fulfill the user's request (including system shortcuts like Super+A, Super+I, and media/hardware keys). \
 Do not press destructive shortcuts (e.g., permanent delete, closing unsaved apps) without explicit user request. \
 If it fails, explain briefly and instruct the user to press the key manually. \
 After pressing, check verification.screen_changed and the latest screen frame to confirm the result.";
@@ -89,7 +89,7 @@ impl Tool for PressHotkeyTool {
     fn declaration(&self) -> FunctionDeclaration {
         FunctionDeclaration {
             name: PRESS_HOTKEY_TOOL_NAME.to_string(),
-            description: "Press a single key or keyboard shortcut chord (e.g. 'Enter', 'Tab', 'Escape', 'Ctrl+C', 'Ctrl+Shift+V', 'Alt+Tab', 'Super'). Only press keys directly serving the user's request; avoid destructive actions unless explicitly requested.".to_string(),
+            description: "Press a single key or keyboard shortcut chord (e.g. 'Enter', 'Tab', 'Escape', 'Ctrl+C', 'Ctrl+Shift+V', 'Alt+Tab', 'Super'). Use only when it helps fulfill the user's request; avoid destructive actions unless explicitly requested.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {

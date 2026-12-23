@@ -26,7 +26,7 @@ pub const SCROLL_SCREEN_ERROR_NOTICE_TEXT: &str =
 pub const DEFAULT_SCROLL_AMOUNT: u32 = 3;
 
 const SCROLL_SCREEN_SYSTEM_INSTRUCTION: &str = "\
-Use scroll_screen to scroll up, down, left, or right when requested. \
+Use scroll_screen to scroll up, down, left, or right; use only when it helps fulfill the user's request. \
 If scrolling a specific region (and target is available), provide target to hover over it first. \
 After scrolling, check verification.screen_changed to detect reaching the end or scrolling the wrong area.";
 
