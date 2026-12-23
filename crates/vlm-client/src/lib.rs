@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn config_validation_and_debug_redaction() {
         let cfg = VlmClientConfig {
-            profile: GroundingProfile::Holo2_4b,
+            profile: GroundingProfile::Holo3_1,
             base_url: "http://127.0.0.1:8000/v1".to_string(),
             model: None,
             api_key: Some("super-secret-vlm-key".to_string()),
@@ -378,7 +378,7 @@ mod tests {
 
         assert!(
             VlmClient::new(VlmClientConfig {
-                profile: GroundingProfile::Lfm3Vl2b,
+                profile: GroundingProfile::Lfm3Vl,
                 base_url: "ftp://example.com".to_string(),
                 model: None,
                 api_key: None,
@@ -388,7 +388,7 @@ mod tests {
         );
         assert!(
             VlmClient::new(VlmClientConfig {
-                profile: GroundingProfile::Lfm3Vl2b,
+                profile: GroundingProfile::Lfm3Vl,
                 base_url: "http://".to_string(),
                 model: None,
                 api_key: None,
@@ -398,7 +398,7 @@ mod tests {
         );
         assert!(
             VlmClient::new(VlmClientConfig {
-                profile: GroundingProfile::Lfm3Vl2b,
+                profile: GroundingProfile::Lfm3Vl,
                 base_url: "http://127.0.0.1:8000/v1".to_string(),
                 model: None,
                 api_key: None,
@@ -422,7 +422,7 @@ mod tests {
             spawn_mock_server("HTTP/1.1 200 OK", response_body, Duration::ZERO).await;
 
         let client = VlmClient::new(VlmClientConfig {
-            profile: GroundingProfile::Lfm3Vl2b,
+            profile: GroundingProfile::Lfm3Vl,
             base_url: format!("{base_url}/v1"),
             model: Some("   ".to_string()),
             api_key: None,
@@ -459,7 +459,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn locate_holo2_with_bearer_key_and_custom_model_override() {
+    async fn locate_holo3_1_with_bearer_key_and_custom_model_override() {
         let response_body = json!({
             "choices": [{
                 "message": {
@@ -474,9 +474,9 @@ mod tests {
             spawn_mock_server("HTTP/1.1 200 OK", response_body, Duration::ZERO).await;
 
         let client = VlmClient::new(VlmClientConfig {
-            profile: GroundingProfile::Holo2_4b,
+            profile: GroundingProfile::Holo3_1,
             base_url: format!("{base_url}/v1/chat/completions"),
-            model: Some("my-local-holo2".to_string()),
+            model: Some("my-local-holo3.1".to_string()),
             api_key: Some("secret-bearer".to_string()),
             timeout: DEFAULT_VLM_TIMEOUT,
         })
@@ -506,7 +506,8 @@ mod tests {
         assert_eq!(req.path, "/v1/chat/completions");
         assert_eq!(req.authorization.as_deref(), Some("Bearer secret-bearer"));
         let sent: Value = serde_json::from_slice(&req.body).unwrap();
-        assert_eq!(sent["model"], "my-local-holo2");
+        assert_eq!(sent["model"], "my-local-holo3.1");
+        assert_eq!(sent["response_format"]["type"], "json_schema");
     }
 
     #[tokio::test]
@@ -520,7 +521,7 @@ mod tests {
         .await;
 
         let client = VlmClient::new(VlmClientConfig {
-            profile: GroundingProfile::Holo2_4b,
+            profile: GroundingProfile::Holo3_1,
             base_url,
             model: None,
             api_key: Some(secret.to_string()),
@@ -552,7 +553,7 @@ mod tests {
         .await;
 
         let fast_client = VlmClient::new(VlmClientConfig {
-            profile: GroundingProfile::Lfm3Vl2b,
+            profile: GroundingProfile::Lfm3Vl,
             base_url: slow_url,
             model: None,
             api_key: None,

@@ -1,50 +1,58 @@
-mod holo2_4b;
-mod lfm3_vl_2b;
+mod holo3_1;
+mod lfm3_vl;
+mod manina_hd_1_1;
 
 use anyhow::{Result, bail};
 use serde_json::Value;
 
 use crate::{GroundingPoint, GroundingRequest, GroundingResult};
 
-pub use holo2_4b::Holo2_4bAdapter;
-pub use lfm3_vl_2b::Lfm3Vl2bAdapter;
+pub use holo3_1::Holo3_1Adapter;
+pub use lfm3_vl::Lfm3VlAdapter;
+pub use manina_hd_1_1::ManinaHd1_1Adapter;
 
-static LFM3_VL_2B_ADAPTER: Lfm3Vl2bAdapter = Lfm3Vl2bAdapter;
-static HOLO2_4B_ADAPTER: Holo2_4bAdapter = Holo2_4bAdapter;
+static LFM3_VL_ADAPTER: Lfm3VlAdapter = Lfm3VlAdapter;
+static HOLO3_1_ADAPTER: Holo3_1Adapter = Holo3_1Adapter;
+static MANINA_HD_1_1_ADAPTER: ManinaHd1_1Adapter = ManinaHd1_1Adapter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroundingProfile {
-    Lfm3Vl2b,
-    Holo2_4b,
+    Lfm3Vl,
+    Holo3_1,
+    ManinaHd1_1,
 }
 
 impl GroundingProfile {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "lfm3-vl-2b" | "lfm3_vl_2b" | "liquidai/lfm3-vl-2b" => Some(Self::Lfm3Vl2b),
-            "holo2-4b" | "holo2_4b" | "hcompany/holo2-4b" => Some(Self::Holo2_4b),
+        match raw.trim() {
+            "lfm3-vl" => Some(Self::Lfm3Vl),
+            "holo3.1" => Some(Self::Holo3_1),
+            "manina-hd-1.1" => Some(Self::ManinaHd1_1),
             _ => None,
         }
     }
 
     pub fn canonical_id(self) -> &'static str {
         match self {
-            Self::Lfm3Vl2b => "lfm3-vl-2b",
-            Self::Holo2_4b => "holo2-4b",
+            Self::Lfm3Vl => "lfm3-vl",
+            Self::Holo3_1 => "holo3.1",
+            Self::ManinaHd1_1 => "manina-hd-1.1",
         }
     }
 
     pub fn default_model_name(self) -> &'static str {
         match self {
-            Self::Lfm3Vl2b => "LiquidAI/LFM3-VL-2B",
-            Self::Holo2_4b => "Hcompany/Holo2-4B",
+            Self::Lfm3Vl => "LiquidAI/LFM3-VL-2B",
+            Self::Holo3_1 => "Hcompany/Holo-3.1-4B",
+            Self::ManinaHd1_1 => "manina-ai/Manina-4B-HD-1.1",
         }
     }
 
     pub fn adapter(self) -> &'static dyn GroundingModelAdapter {
         match self {
-            Self::Lfm3Vl2b => &LFM3_VL_2B_ADAPTER,
-            Self::Holo2_4b => &HOLO2_4B_ADAPTER,
+            Self::Lfm3Vl => &LFM3_VL_ADAPTER,
+            Self::Holo3_1 => &HOLO3_1_ADAPTER,
+            Self::ManinaHd1_1 => &MANINA_HD_1_1_ADAPTER,
         }
     }
 }
@@ -190,54 +198,53 @@ mod tests {
     #[test]
     fn profile_parse_canonical_id_and_default_model() {
         assert_eq!(
-            GroundingProfile::parse("lfm3-vl-2b"),
-            Some(GroundingProfile::Lfm3Vl2b)
+            GroundingProfile::parse("lfm3-vl"),
+            Some(GroundingProfile::Lfm3Vl)
         );
         assert_eq!(
-            GroundingProfile::parse(" LFM3_VL_2B "),
-            Some(GroundingProfile::Lfm3Vl2b)
+            GroundingProfile::parse("holo3.1"),
+            Some(GroundingProfile::Holo3_1)
         );
         assert_eq!(
-            GroundingProfile::parse("LiquidAI/LFM3-VL-2B"),
-            Some(GroundingProfile::Lfm3Vl2b)
-        );
-
-        assert_eq!(
-            GroundingProfile::parse("holo2-4b"),
-            Some(GroundingProfile::Holo2_4b)
-        );
-        assert_eq!(
-            GroundingProfile::parse(" HOLO2_4B "),
-            Some(GroundingProfile::Holo2_4b)
-        );
-        assert_eq!(
-            GroundingProfile::parse("Hcompany/Holo2-4B"),
-            Some(GroundingProfile::Holo2_4b)
+            GroundingProfile::parse("manina-hd-1.1"),
+            Some(GroundingProfile::ManinaHd1_1)
         );
 
         assert_eq!(GroundingProfile::parse("qwen"), None);
-        assert_eq!(GroundingProfile::parse("gemini"), None);
+        assert_eq!(GroundingProfile::parse("LFM3-VL"), None);
         assert_eq!(GroundingProfile::parse(""), None);
 
-        assert_eq!(GroundingProfile::Lfm3Vl2b.canonical_id(), "lfm3-vl-2b");
-        assert_eq!(GroundingProfile::Holo2_4b.canonical_id(), "holo2-4b");
+        assert_eq!(GroundingProfile::Lfm3Vl.canonical_id(), "lfm3-vl");
+        assert_eq!(GroundingProfile::Holo3_1.canonical_id(), "holo3.1");
+        assert_eq!(
+            GroundingProfile::ManinaHd1_1.canonical_id(),
+            "manina-hd-1.1"
+        );
 
         assert_eq!(
-            GroundingProfile::Lfm3Vl2b.default_model_name(),
+            GroundingProfile::Lfm3Vl.default_model_name(),
             "LiquidAI/LFM3-VL-2B"
         );
         assert_eq!(
-            GroundingProfile::Holo2_4b.default_model_name(),
-            "Hcompany/Holo2-4B"
+            GroundingProfile::Holo3_1.default_model_name(),
+            "Hcompany/Holo-3.1-4B"
+        );
+        assert_eq!(
+            GroundingProfile::ManinaHd1_1.default_model_name(),
+            "manina-ai/Manina-4B-HD-1.1"
         );
 
         assert_eq!(
-            GroundingProfile::Lfm3Vl2b.adapter().profile(),
-            GroundingProfile::Lfm3Vl2b
+            GroundingProfile::Lfm3Vl.adapter().profile(),
+            GroundingProfile::Lfm3Vl
         );
         assert_eq!(
-            GroundingProfile::Holo2_4b.adapter().profile(),
-            GroundingProfile::Holo2_4b
+            GroundingProfile::Holo3_1.adapter().profile(),
+            GroundingProfile::Holo3_1
+        );
+        assert_eq!(
+            GroundingProfile::ManinaHd1_1.adapter().profile(),
+            GroundingProfile::ManinaHd1_1
         );
     }
 

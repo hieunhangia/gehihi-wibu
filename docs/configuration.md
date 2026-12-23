@@ -23,7 +23,7 @@ Tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/ge
 | `GEMINI_GREET_ON_CONNECT` | Không | `true` | AI chủ động chào hỏi theo khung giờ khi mới kết nối (`true`/`false`). |
 | `TAVILY_API_KEY` | Không | *(trống)* | API key Tavily; khi cấu hình sẽ tự động kích hoạt tool `web_search`. |
 | `TAVILY_API_URL` | Không | `https://api.tavily.com/search` | Endpoint của Tavily Search API. |
-| `VLM_PROFILE` | Tùy chọn* | *(trống)* | Hồ sơ grounding VLM: `lfm3-vl-2b` hoặc `holo2-4b`. Bắt buộc nếu bất kỳ biến `VLM_*` nào được đặt; cần thiết để kích hoạt `click_screen` và `drag_screen`. |
+| `VLM_PROFILE` | Tùy chọn* | *(trống)* | Hồ sơ grounding VLM: `lfm3-vl`, `holo3.1`, hoặc `manina-hd-1.1`. Bắt buộc nếu bất kỳ biến `VLM_*` nào được đặt; cần thiết để kích hoạt `click_screen` và `drag_screen`. |
 | `VLM_BASE_URL` | Tùy chọn* | *(trống)* | Endpoint OpenAI-compatible của server VLM (ví dụ `http://127.0.0.1:8080/v1`). Bắt buộc nếu bất kỳ biến `VLM_*` nào được đặt; cần thiết để kích hoạt `click_screen` và `drag_screen`. |
 | `VLM_MODEL` | Không | *(theo profile)* | Ghi đè tên model gửi tới endpoint VLM. |
 | `VLM_API_KEY` | Không | *(trống)* | API key tùy chọn cho endpoint VLM (không fallback về `GEMINI_API_KEY`). |

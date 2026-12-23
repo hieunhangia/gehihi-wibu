@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn build_builtin_tools_registers_vlm_pointer_tools_when_configured() {
         let vlm_cfg = vlm_client::VlmClientConfig {
-            profile: vlm_client::GroundingProfile::Holo2_4b,
+            profile: vlm_client::GroundingProfile::Holo3_1,
             base_url: "http://127.0.0.1:8000/v1".to_string(),
             model: None,
             api_key: None,
@@ -500,7 +500,7 @@ mod tests {
     fn build_builtin_tools_rejects_invalid_vlm_config() {
         let cfg = BuiltinToolsConfig {
             vlm: Some(vlm_client::VlmClientConfig {
-                profile: vlm_client::GroundingProfile::Holo2_4b,
+                profile: vlm_client::GroundingProfile::Holo3_1,
                 base_url: "not-a-url".to_string(),
                 model: None,
                 api_key: None,
@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn all_registered_builtin_tools_are_non_blocking_with_expected_scheduling() {
         let vlm_cfg = vlm_client::VlmClientConfig {
-            profile: vlm_client::GroundingProfile::Holo2_4b,
+            profile: vlm_client::GroundingProfile::Holo3_1,
             base_url: "http://127.0.0.1:8000/v1".to_string(),
             model: None,
             api_key: None,

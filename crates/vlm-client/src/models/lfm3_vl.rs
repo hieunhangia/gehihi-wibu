@@ -8,11 +8,11 @@ use super::{
     normalize_1000, strip_markdown_fences, strip_thinking_blocks,
 };
 
-pub struct Lfm3Vl2bAdapter;
+pub struct Lfm3VlAdapter;
 
-impl GroundingModelAdapter for Lfm3Vl2bAdapter {
+impl GroundingModelAdapter for Lfm3VlAdapter {
     fn profile(&self) -> GroundingProfile {
-        GroundingProfile::Lfm3Vl2b
+        GroundingProfile::Lfm3Vl
     }
 
     fn build_request_body(&self, model: &str, req: &GroundingRequest<'_>, data_url: &str) -> Value {
@@ -47,9 +47,9 @@ impl GroundingModelAdapter for Lfm3Vl2bAdapter {
         let without_think = strip_thinking_blocks(raw_text);
         let stripped = strip_markdown_fences(&without_think);
         let json_slice = extract_first_json_value(stripped)
-            .context("no JSON array or object found in LFM3-VL-2B response")?;
+            .context("no JSON array or object found in LFM3-VL response")?;
         let value: Value = serde_json::from_str(json_slice)
-            .context("failed to parse LFM3-VL-2B grounding JSON")?;
+            .context("failed to parse LFM3-VL grounding JSON")?;
 
         let obj: &Map<String, Value> = match &value {
             Value::Array(items) => {
@@ -62,10 +62,10 @@ impl GroundingModelAdapter for Lfm3Vl2bAdapter {
                 }
                 items[0]
                     .as_object()
-                    .context("LFM3-VL-2B grounding array element must be a JSON object")?
+                    .context("LFM3-VL grounding array element must be a JSON object")?
             }
             Value::Object(map) => map,
-            _ => bail!("LFM3-VL-2B grounding JSON must be an array or object"),
+            _ => bail!("LFM3-VL grounding JSON must be an array or object"),
         };
 
         let reason = obj
@@ -79,37 +79,37 @@ impl GroundingModelAdapter for Lfm3Vl2bAdapter {
             let arr = point_val
                 .as_array()
                 .filter(|a| a.len() == 2)
-                .context("LFM3-VL-2B 'point_2d' must be an array of 2 numbers")?;
+                .context("LFM3-VL 'point_2d' must be an array of 2 numbers")?;
             let x = arr[0]
                 .as_f64()
-                .context("LFM3-VL-2B 'point_2d[0]' must be numeric")?;
+                .context("LFM3-VL 'point_2d[0]' must be numeric")?;
             let y = arr[1]
                 .as_f64()
-                .context("LFM3-VL-2B 'point_2d[1]' must be numeric")?;
+                .context("LFM3-VL 'point_2d[1]' must be numeric")?;
             (x, y)
         } else if let Some(bbox_val) = obj.get("bbox_2d") {
             let arr = bbox_val
                 .as_array()
                 .filter(|a| a.len() == 4)
-                .context("LFM3-VL-2B 'bbox_2d' must be an array of 4 numbers")?;
+                .context("LFM3-VL 'bbox_2d' must be an array of 4 numbers")?;
             let xmin = arr[0]
                 .as_f64()
-                .context("LFM3-VL-2B 'bbox_2d[0]' must be numeric")?;
+                .context("LFM3-VL 'bbox_2d[0]' must be numeric")?;
             let ymin = arr[1]
                 .as_f64()
-                .context("LFM3-VL-2B 'bbox_2d[1]' must be numeric")?;
+                .context("LFM3-VL 'bbox_2d[1]' must be numeric")?;
             let xmax = arr[2]
                 .as_f64()
-                .context("LFM3-VL-2B 'bbox_2d[2]' must be numeric")?;
+                .context("LFM3-VL 'bbox_2d[2]' must be numeric")?;
             let ymax = arr[3]
                 .as_f64()
-                .context("LFM3-VL-2B 'bbox_2d[3]' must be numeric")?;
+                .context("LFM3-VL 'bbox_2d[3]' must be numeric")?;
             if ![xmin, ymin, xmax, ymax].iter().all(|v| v.is_finite()) {
-                bail!("LFM3-VL-2B 'bbox_2d' contains non-finite coordinates");
+                bail!("LFM3-VL 'bbox_2d' contains non-finite coordinates");
             }
             ((xmin + xmax) / 2.0, (ymin + ymax) / 2.0)
         } else {
-            bail!("LFM3-VL-2B grounding object missing 'point_2d' or 'bbox_2d'");
+            bail!("LFM3-VL grounding object missing 'point_2d' or 'bbox_2d'");
         };
 
         let point = normalize_1000(raw_x, raw_y)?;
@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn builds_expected_request_body_with_image_first() {
-        let adapter = Lfm3Vl2bAdapter;
+        let adapter = Lfm3VlAdapter;
         let req = GroundingRequest {
             target: "Submit button",
             context: Some("bottom right"),
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn parses_point_bbox_empty_thinking_and_fences() {
-        let adapter = Lfm3Vl2bAdapter;
+        let adapter = Lfm3VlAdapter;
 
         let res = adapter
             .parse_response(r#"<think>reasoning...</think>[{"point_2d":[500,250],"label":"btn"}]"#)

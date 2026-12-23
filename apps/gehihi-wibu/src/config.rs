@@ -185,7 +185,7 @@ impl AppConfig {
                 vlm_profile_raw.context("missing or empty required env var VLM_PROFILE")?;
             let profile = GroundingProfile::parse(&profile_str).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "invalid VLM_PROFILE value '{profile_str}': expected lfm3-vl-2b or holo2-4b"
+                    "invalid VLM_PROFILE value '{profile_str}': expected lfm3-vl, holo3.1, or manina-hd-1.1"
                 )
             })?;
 
@@ -606,13 +606,13 @@ mod tests {
             ("GEMINI_API_KEY", "gemini-should-not-fallback"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROFILE", "lfm3-vl-2b"),
+            ("VLM_PROFILE", "lfm3-vl"),
             ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
         ]))
         .unwrap();
 
         let vlm = cfg.vlm.expect("expected vlm config");
-        assert_eq!(vlm.profile, GroundingProfile::Lfm3Vl2b);
+        assert_eq!(vlm.profile, GroundingProfile::Lfm3Vl);
         assert_eq!(vlm.base_url, "http://127.0.0.1:8080/v1");
         assert_eq!(vlm.model, None);
         assert_eq!(vlm.api_key, None);
@@ -620,30 +620,30 @@ mod tests {
     }
 
     #[test]
-    fn parses_vlm_holo2_with_api_key_and_custom_options() {
+    fn parses_vlm_holo3_1_with_api_key_and_custom_options() {
         let cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "gemini-key"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROFILE", "holo2-4b"),
+            ("VLM_PROFILE", "holo3.1"),
             ("VLM_BASE_URL", "http://127.0.0.1:11434/v1"),
-            ("VLM_MODEL", "my-local-holo2"),
+            ("VLM_MODEL", "my-local-holo3.1"),
             ("VLM_API_KEY", "holo-key"),
             ("VLM_TIMEOUT_MS", "2500"),
         ]))
         .unwrap();
 
         let vlm = cfg.vlm.as_ref().expect("expected vlm config");
-        assert_eq!(vlm.profile, GroundingProfile::Holo2_4b);
+        assert_eq!(vlm.profile, GroundingProfile::Holo3_1);
         assert_eq!(vlm.base_url, "http://127.0.0.1:11434/v1");
-        assert_eq!(vlm.model.as_deref(), Some("my-local-holo2"));
+        assert_eq!(vlm.model.as_deref(), Some("my-local-holo3.1"));
         assert_eq!(vlm.api_key.as_deref(), Some("holo-key"));
         assert_eq!(vlm.timeout, Duration::from_millis(2500));
 
         let builtin = cfg.to_builtin_tools_config(Vec::new());
         assert_eq!(
             builtin.vlm.as_ref().and_then(|v| v.model.as_deref()),
-            Some("my-local-holo2")
+            Some("my-local-holo3.1")
         );
     }
 
@@ -662,7 +662,7 @@ mod tests {
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROFILE", "lfm3-vl-2b"),
+            ("VLM_PROFILE", "lfm3-vl"),
         ]))
         .unwrap_err();
         assert!(err.to_string().contains("VLM_BASE_URL"));
@@ -676,14 +676,15 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.to_string().contains("VLM_PROFILE"));
-        assert!(err.to_string().contains("lfm3-vl-2b"));
-        assert!(err.to_string().contains("holo2-4b"));
+        assert!(err.to_string().contains("lfm3-vl"));
+        assert!(err.to_string().contains("holo3.1"));
+        assert!(err.to_string().contains("manina-hd-1.1"));
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROFILE", "holo2-4b"),
+            ("VLM_PROFILE", "holo3.1"),
             ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
             ("VLM_TIMEOUT_MS", "0"),
         ]))
@@ -694,7 +695,7 @@ mod tests {
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROFILE", "holo2-4b"),
+            ("VLM_PROFILE", "holo3.1"),
             ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
             ("VLM_TIMEOUT_MS", "abc"),
         ]))
@@ -705,7 +706,7 @@ mod tests {
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("VLM_PROFILE", "holo2-4b"),
+            ("VLM_PROFILE", "holo3.1"),
             ("VLM_BASE_URL", "not-a-url"),
         ]))
         .unwrap_err();
@@ -719,7 +720,7 @@ mod tests {
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("TAVILY_API_KEY", "super-secret-tavily-key"),
-            ("VLM_PROFILE", "holo2-4b"),
+            ("VLM_PROFILE", "holo3.1"),
             ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
             ("VLM_API_KEY", "super-secret-vlm-key"),
         ]))
