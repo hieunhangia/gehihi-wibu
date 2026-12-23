@@ -313,7 +313,6 @@ pub async fn run_controller_loop(
                 }
             },
             audio_ev = recv_opt(&mut rt.audio_rx) => match audio_ev {
-                Some(AudioEvent::InputLevel(_)) => RuntimeStep::Continue,
                 Some(AudioEvent::PlaybackReferenceChunk {
                     sample_rate,
                     samples,

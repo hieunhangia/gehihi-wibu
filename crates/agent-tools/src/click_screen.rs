@@ -26,7 +26,7 @@ const CLICK_SCREEN_SYSTEM_INSTRUCTION: &str = "\
 Use click_screen only when it helps fulfill the user's request. \
 Describe target specifically using its visible label, icon, or control (use context to disambiguate similar controls). \
 Do not click permanent deletion, payment, or sensitive confirmation controls without explicit user confirmation. \
-After clicking, check verification.screen_changed and the latest screen frame before confirming completion. \
+After clicking, check verified (true/false/null), verification.status, verification.frame_sent, and the latest screen frame before confirming completion; never claim success when verified is false (ok: false / unchanged), and never pretend a post-action frame was seen when verification.frame_sent is false. \
 If the target is not found, explain briefly.";
 
 pub struct ClickScreenTool {

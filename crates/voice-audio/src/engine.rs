@@ -15,8 +15,7 @@ use tracing::{debug, info, warn};
 
 use crate::dsp::{
     CAPTURE_APM_FRAME_SAMPLES, CAPTURE_CHUNK_SAMPLES, CAPTURE_SAMPLE_RATE, LinearResampler,
-    PLAYBACK_SAMPLE_RATE, VoiceProcessor, compute_rms, f32_to_pcm16_le, format_audio_level,
-    pcm16_le_to_f32,
+    PLAYBACK_SAMPLE_RATE, VoiceProcessor, compute_rms, f32_to_pcm16_le, pcm16_le_to_f32,
 };
 use crate::echo_guard::{EchoGuard, EchoGuardConfig};
 use crate::voice_fx::{VoiceFxConfig, VoiceFxProcessor};
@@ -34,7 +33,6 @@ pub enum CaptureEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioEvent {
-    InputLevel(f32),
     PlaybackReferenceChunk {
         sample_rate: u32,
         samples: Vec<f32>,
@@ -915,7 +913,6 @@ fn run_audio_dsp_thread(
                 if decision.barge_in_changed {
                     let _ = event_tx.try_send(AudioEvent::BargeInStateChanged(false));
                 }
-                let _ = event_tx.try_send(AudioEvent::InputLevel(0.0));
             }
             // Drain capture RB so stale audio never accumulates while muted.
             while capture_cons.pop_slice(&mut scratch_pop) > 0 {
@@ -946,7 +943,6 @@ fn run_audio_dsp_thread(
                 if processed_chunk.len() >= CAPTURE_CHUNK_SAMPLES {
                     let chunk = &processed_chunk[..CAPTURE_CHUNK_SAMPLES];
                     let rms = compute_rms(chunk);
-                    let level = format_audio_level(rms);
                     let in_gate_window = is_playing || echo_guard.is_in_hangover();
                     let decision = echo_guard.evaluate_chunk(rms, is_playing, false);
 
@@ -958,8 +954,6 @@ fn run_audio_dsp_thread(
                         let _ = event_tx
                             .try_send(AudioEvent::BargeInStateChanged(decision.barge_in_active));
                     }
-
-                    let _ = event_tx.try_send(AudioEvent::InputLevel(level));
 
                     if decision.send_to_gemini || in_gate_window {
                         pcm_bytes.clear();

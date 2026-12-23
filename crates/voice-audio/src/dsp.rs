@@ -138,16 +138,6 @@ pub fn compute_rms(samples: &[f32]) -> f32 {
     ((sum_sq / samples.len() as f64).sqrt() as f32).clamp(0.0, 1.0)
 }
 
-/// Formats an RMS value into a normalized UI audio level in `[0.0, 1.0]`,
-/// snapping near-silence (`<= 0.005`) to `0.0`.
-pub fn format_audio_level(rms: f32) -> f32 {
-    if !rms.is_finite() {
-        return 0.0;
-    }
-    let scaled = (rms * 6.0).clamp(0.0, 1.0);
-    if scaled <= 0.005 { 0.0 } else { scaled }
-}
-
 /// Pure-Rust WebRTC Audio Processing wrapper (AEC3, NS, HPF, AGC2) at 16 kHz mono.
 pub struct VoiceProcessor {
     apm: AudioProcessing,
@@ -321,16 +311,11 @@ mod tests {
     }
 
     #[test]
-    fn rms_and_audio_level_formatting() {
+    fn compute_rms_handles_empty_silence_signal_and_clamping() {
         assert_eq!(compute_rms(&[]), 0.0);
         assert_eq!(compute_rms(&[0.0, 0.0]), 0.0);
         assert!((compute_rms(&[0.5, -0.5]) - 0.5).abs() < 1e-6);
         assert_eq!(compute_rms(&[2.0, 2.0]), 1.0);
-
-        assert_eq!(format_audio_level(0.0), 0.0);
-        assert_eq!(format_audio_level(0.0005), 0.0); // 0.003 <= 0.005 -> snaps to 0.0
-        assert!((format_audio_level(0.1) - 0.6).abs() < 1e-6);
-        assert_eq!(format_audio_level(0.5), 1.0);
     }
 
     #[test]

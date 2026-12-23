@@ -23,7 +23,7 @@ When the text to enter is clear, call type_text immediately without asking for c
 Pass only printable characters (letters, numbers, spaces, punctuation, symbols) at the current cursor position; never include newlines/Enter, Tab, control characters, or hotkeys. \
 Use default paste_shortcut \"ctrl_v\" for normal apps, and \"ctrl_shift_v\" (or \"shift_insert\") for terminals. \
 If it fails, explain briefly and instruct the user to type manually. \
-After typing, check verification.screen_changed and the latest screen frame to confirm the text appeared in the right input field.";
+After typing, check verified (true/false/null), verification.status, verification.frame_sent, and the latest screen frame before confirming the text appeared in the right input field; never claim success when verified is false (ok: false / unchanged), and never pretend a post-action frame was seen when verification.frame_sent is false.";
 
 fn paste_shortcut_canonical(shortcut: PasteShortcut) -> &'static str {
     match shortcut {

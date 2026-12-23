@@ -638,95 +638,23 @@ async fn run_session_inner(
             tool_msg = tool_done_rx.recv() => {
                 match tool_msg {
                     Some(mut msg) => {
-                        if let Some(run_id) = msg.run_id {
+                        let is_busy = if let Some(run_id) = msg.run_id {
                             tool_handles.remove(&run_id);
                             active_tool_meta.remove(&run_id);
-                            if !session_state.finish_tool(msg.session_gen, run_id) {
-                                LoopStep::Continue
-                            } else {
-                                if let Some(sig) = msg.signature.take()
-                                    && let Some(warning) =
-                                        session_guard.after_call(sig, msg.failed, msg.observation)
-                                {
-                                    inject_guardrail_warning(&mut msg.payload.response, warning);
-                                }
-                                let tool_name = msg.payload.name.clone();
-                                let followup = expects_model_followup(msg.payload.scheduling);
-                                let had_post_action_frame = msg.post_action_frame.is_some();
-                                let write_res = if let Some(tx) = active_tx.as_mut() {
-                                    match send_post_action_frame_if_allowed(
-                                        tx,
-                                        session_state.screen_active(),
-                                        msg.post_action_frame.take(),
-                                    )
-                                    .await
-                                    {
-                                        Ok(sent) => {
-                                            if sent {
-                                                let now = tokio::time::Instant::now();
-                                                last_post_action_frame_at = Some(now);
-                                                last_periodic_video_at = Some(now);
-                                            }
-                                            if had_post_action_frame {
-                                                annotate_verification_frame_sent(
-                                                    &mut msg.payload.response,
-                                                    sent,
-                                                );
-                                            }
-                                            send_with_timeout(tx.send_tool_response(&[msg.payload]))
-                                                .await
-                                        }
-                                        Err(err) => Err(err),
-                                    }
-                                } else {
-                                    Ok(())
-                                };
-
-                                match write_res {
-                                    Ok(()) => {
-                                        session_state.on_tool_response_sent(followup);
-                                        if let Some(message) = msg.error_notice
-                                            && !emit_event(
-                                                event_tx,
-                                                SessionEvent::ToolError {
-                                                    tool: tool_name,
-                                                    message,
-                                                },
-                                            )
-                                            .await
-                                        {
-                                            LoopStep::Break
-                                        } else if !flush_activity(&mut session_state, event_tx).await {
-                                            LoopStep::Break
-                                        } else if session_state.should_reconnect_for_go_away() {
-                                            LoopStep::Reconnect {
-                                                immediate_first_attempt: true,
-                                                emit_error_if_unresumable: true,
-                                            }
-                                        } else {
-                                            LoopStep::Continue
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(error = %err, "Failed to send toolResponse to Gemini");
-                                        LoopStep::Reconnect {
-                                            immediate_first_attempt: false,
-                                            emit_error_if_unresumable: true,
-                                        }
-                                    }
-                                }
-                            }
-                        } else if msg.session_gen != session_state.session_gen() {
-                            LoopStep::Continue
+                            session_state.finish_tool(msg.session_gen, run_id).then_some(true)
                         } else {
+                            (msg.session_gen == session_state.session_gen()).then_some(false)
+                        };
+
+                        if let Some(is_busy) = is_busy {
                             if let Some(sig) = msg.signature.take()
                                 && let Some(warning) =
                                     session_guard.after_call(sig, msg.failed, msg.observation)
                             {
                                 inject_guardrail_warning(&mut msg.payload.response, warning);
                             }
+                            let tool_name = msg.payload.name.clone();
                             let followup = expects_model_followup(msg.payload.scheduling);
-                            let had_post_action_frame = msg.post_action_frame.is_some();
                             let write_res = if let Some(tx) = active_tx.as_mut() {
                                 match send_post_action_frame_if_allowed(
                                     tx,
@@ -741,12 +669,10 @@ async fn run_session_inner(
                                             last_post_action_frame_at = Some(now);
                                             last_periodic_video_at = Some(now);
                                         }
-                                        if had_post_action_frame {
-                                            annotate_verification_frame_sent(
-                                                &mut msg.payload.response,
-                                                sent,
-                                            );
-                                        }
+                                        annotate_verification_frame_sent(
+                                            &mut msg.payload.response,
+                                            sent,
+                                        );
                                         send_with_timeout(tx.send_tool_response(&[msg.payload]))
                                             .await
                                     }
@@ -759,7 +685,31 @@ async fn run_session_inner(
                             match write_res {
                                 Ok(()) => {
                                     session_state.on_tool_response_sent(followup);
-                                    if session_state.should_reconnect_for_go_away() {
+                                    if is_busy {
+                                        if let Some(message) = msg.error_notice
+                                            && !emit_event(
+                                                event_tx,
+                                                SessionEvent::ToolError {
+                                                    tool: tool_name,
+                                                    message,
+                                                },
+                                            )
+                                            .await
+                                        {
+                                            LoopStep::Break
+                                        } else if !flush_activity(&mut session_state, event_tx)
+                                            .await
+                                        {
+                                            LoopStep::Break
+                                        } else if session_state.should_reconnect_for_go_away() {
+                                            LoopStep::Reconnect {
+                                                immediate_first_attempt: true,
+                                                emit_error_if_unresumable: true,
+                                            }
+                                        } else {
+                                            LoopStep::Continue
+                                        }
+                                    } else if session_state.should_reconnect_for_go_away() {
                                         LoopStep::Reconnect {
                                             immediate_first_attempt: true,
                                             emit_error_if_unresumable: true,
@@ -769,13 +719,19 @@ async fn run_session_inner(
                                     }
                                 }
                                 Err(err) => {
-                                    tracing::warn!(error = %err, "Failed to send silent toolResponse to Gemini");
+                                    tracing::warn!(
+                                        error = %err,
+                                        is_busy,
+                                        "Failed to send toolResponse to Gemini"
+                                    );
                                     LoopStep::Reconnect {
                                         immediate_first_attempt: false,
                                         emit_error_if_unresumable: true,
                                     }
                                 }
                             }
+                        } else {
+                            LoopStep::Continue
                         }
                     }
                     None => LoopStep::Continue,
@@ -884,44 +840,37 @@ async fn handle_command(
             }
         }
         SessionCommand::VideoFrame { mime_type, data } => {
-            if session_state.screen_active() {
-                if session_state.active_tool_count() > 0 {
+            let suppressed = session_state.screen_active()
+                && (if session_state.active_tool_count() > 0 {
                     tracing::debug!("Suppressing periodic video frame while desktop tool is active");
-                    Ok(())
+                    true
                 } else if last_post_action_frame_at
                     .is_some_and(|t| t.elapsed() < POST_ACTION_VIDEO_COOLDOWN)
                 {
                     tracing::debug!(
                         "Suppressing periodic video frame during post-action cooldown"
                     );
-                    Ok(())
+                    true
                 } else if last_periodic_video_at
                     .is_some_and(|t| t.elapsed() < PERIODIC_VIDEO_MIN_INTERVAL)
                 {
                     tracing::debug!("Suppressing periodic video frame below min interval");
-                    Ok(())
+                    true
                 } else {
-                    match validate_video_frame_bytes(mime_type, &data) {
-                        Ok(norm_mime) => {
-                            let res = send_with_timeout(tx.send_video_frame(norm_mime, &data)).await;
-                            if res.is_ok() {
-                                *last_periodic_video_at = Some(tokio::time::Instant::now());
-                            }
-                            res
-                        }
-                        Err(reason) => {
-                            tracing::debug!(
-                                reason,
-                                size = data.len(),
-                                "Ignoring invalid video frame"
-                            );
-                            Ok(())
-                        }
-                    }
-                }
+                    false
+                });
+
+            if suppressed {
+                Ok(())
             } else {
                 match validate_video_frame_bytes(mime_type, &data) {
-                    Ok(norm_mime) => send_with_timeout(tx.send_video_frame(norm_mime, &data)).await,
+                    Ok(norm_mime) => {
+                        let res = send_with_timeout(tx.send_video_frame(norm_mime, &data)).await;
+                        if res.is_ok() && session_state.screen_active() {
+                            *last_periodic_video_at = Some(tokio::time::Instant::now());
+                        }
+                        res
+                    }
                     Err(reason) => {
                         tracing::debug!(reason, size = data.len(), "Ignoring invalid video frame");
                         Ok(())
@@ -3531,6 +3480,7 @@ mod tests {
         struct VerifyTool {
             name: &'static str,
             frame: Option<(&'static str, Bytes)>,
+            include_verification: bool,
         }
 
         impl Tool for VerifyTool {
@@ -3546,11 +3496,17 @@ mod tests {
             }
             fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
                 let frame = self.frame.clone();
+                let include_verification = self.include_verification;
                 Box::pin(async move {
-                    let mut outcome = ToolOutcome::ok(json!({
-                        "ok": true,
-                        "verification": { "changed": true }
-                    }));
+                    let payload = if include_verification {
+                        json!({
+                            "ok": true,
+                            "verification": { "changed": true }
+                        })
+                    } else {
+                        json!({ "ok": true })
+                    };
+                    let mut outcome = ToolOutcome::ok(payload);
                     if let Some((mime, data)) = frame {
                         outcome = outcome.with_post_action_frame(mime, data);
                     }
@@ -3604,7 +3560,7 @@ mod tests {
                 false
             );
 
-            // 3. No post_action_frame -> frame_sent omitted
+            // 3. No post_action_frame with verification object -> frame_sent = false
             write
                 .send(Message::text(
                     json!({ "toolCall": { "functionCalls": [{ "id": "vf-3", "name": "vf_none", "args": {} }] } }).to_string(),
@@ -3613,13 +3569,27 @@ mod tests {
                 .unwrap();
             let r3: Value =
                 serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                r3["toolResponse"]["functionResponses"][0]["response"]["verification"]["frame_sent"],
+                false
+            );
+
+            // 4. Tool without verification object -> does NOT create verification field
+            write
+                .send(Message::text(
+                    json!({ "toolCall": { "functionCalls": [{ "id": "vf-no-obj", "name": "vf_no_obj", "args": {} }] } }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let r_no_obj: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
             assert!(
-                r3["toolResponse"]["functionResponses"][0]["response"]["verification"]
-                    .get("frame_sent")
+                r_no_obj["toolResponse"]["functionResponses"][0]["response"]
+                    .get("verification")
                     .is_none()
             );
 
-            // 4. screen_active = false + valid frame -> frame_sent = false
+            // 5. screen_active = false + valid frame -> frame_sent = false
             let _ctx: Value =
                 serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
             write
@@ -3647,16 +3617,25 @@ mod tests {
         reg.register(VerifyTool {
             name: "vf_ok",
             frame: Some(("image/jpeg", Bytes::from_static(b"ok-frame"))),
+            include_verification: true,
         })
         .unwrap();
         reg.register(VerifyTool {
             name: "vf_bad",
             frame: Some(("image/gif", Bytes::from_static(b"bad-frame"))),
+            include_verification: true,
         })
         .unwrap();
         reg.register(VerifyTool {
             name: "vf_none",
             frame: None,
+            include_verification: true,
+        })
+        .unwrap();
+        reg.register(VerifyTool {
+            name: "vf_no_obj",
+            frame: None,
+            include_verification: false,
         })
         .unwrap();
 
@@ -3671,7 +3650,7 @@ mod tests {
         );
 
         assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
-        for _ in 0..3 {
+        for _ in 0..4 {
             assert!(matches!(recv_event(&mut rx).await, SessionEvent::Activity(_)));
             assert_eq!(
                 recv_event(&mut rx).await,

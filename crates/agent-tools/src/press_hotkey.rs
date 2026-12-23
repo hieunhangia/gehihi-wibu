@@ -23,7 +23,7 @@ const PRESS_HOTKEY_SYSTEM_INSTRUCTION: &str = "\
 Use press_hotkey only when it helps fulfill the user's request (including system shortcuts like Super+A, Super+I, and media/hardware keys). \
 Do not press destructive shortcuts (e.g., permanent delete, closing unsaved apps) without explicit user request. \
 If it fails, explain briefly and instruct the user to press the key manually. \
-After pressing, check verification.screen_changed and the latest screen frame to confirm the result.";
+After pressing, check verified (true/false/null), verification.status, verification.frame_sent, and the latest screen frame before confirming completion; never claim success when verified is false (ok: false / unchanged), and never pretend a post-action frame was seen when verification.frame_sent is false.";
 
 pub struct PressHotkeyTool {
     keyboard: Arc<dyn KeyboardPort>,

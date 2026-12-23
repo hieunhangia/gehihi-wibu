@@ -25,7 +25,7 @@ pub const DRAG_SCREEN_ERROR_NOTICE_TEXT: &str =
 const DRAG_SCREEN_SYSTEM_INSTRUCTION: &str = "\
 Use drag_screen only when it helps fulfill the user's request. \
 Describe both start and destination elements clearly as visible on screen. \
-After dragging, check verification.screen_changed and the latest screen frame before confirming completion.";
+After dragging, check verified (true/false/null), verification.status, verification.frame_sent, and the latest screen frame before confirming completion; never claim success when verified is false (ok: false / unchanged), and never pretend a post-action frame was seen when verification.frame_sent is false.";
 
 pub struct DragScreenTool {
     grounder: Arc<dyn ScreenGrounder>,

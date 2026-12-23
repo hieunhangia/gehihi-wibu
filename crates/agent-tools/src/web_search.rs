@@ -8,7 +8,6 @@ pub const WEB_SEARCH_TOOL_NAME: &str = "web_search";
 
 const WEB_SEARCH_SYSTEM_INSTRUCTION: &str = "\
 Call web_search for up-to-date information or when uncertain about current events, prices, weather, schedules, or news. \
-While waiting for results, briefly let the user know you are checking. \
 Summarize results concisely and do not read raw URLs aloud.";
 
 pub struct WebSearchTool {
@@ -33,10 +32,10 @@ impl Tool for WebSearchTool {
             description: "Search the web for up-to-date information."
                 .to_string(),
             parameters: json!({
-                "type": "OBJECT",
+                "type": "object",
                 "properties": {
                     "query": {
-                        "type": "STRING",
+                        "type": "string",
                         "description": "Search query or question."
                     }
                 },
@@ -145,13 +144,18 @@ mod tests {
 
         let decl = tool.declaration();
         assert_eq!(decl.name, WEB_SEARCH_TOOL_NAME);
+        assert_eq!(decl.parameters["type"], "object");
+        assert_eq!(decl.parameters["properties"]["query"]["type"], "string");
         assert_eq!(decl.parameters["required"], json!(["query"]));
         assert_eq!(tool.busy_status_text(), "Đang tra cứu thông tin...");
         assert_eq!(
             tool.error_notice_text(),
             "Lúc này chưa tra cứu thêm được thông tin, trợ lý vẫn sẽ trả lời bạn."
         );
-        assert!(tool.system_instruction().is_some());
+        let instruction = tool.system_instruction().unwrap();
+        assert!(!instruction.contains("While waiting for results"));
+        assert!(instruction.contains("Summarize results concisely"));
+        assert!(instruction.contains("do not read raw URLs aloud"));
     }
 
     #[tokio::test]
