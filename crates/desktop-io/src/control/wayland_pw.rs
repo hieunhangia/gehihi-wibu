@@ -9,13 +9,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use pipewire as pw;
 use pw::properties::properties;
-use pw::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
-use pw::spa::param::format_utils::parse_format;
-use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
-use pw::spa::pod::Pod;
-use pw::spa::pod::serialize::PodSerializer;
 
-use crate::screen::frame::{PixelFormat, RawFrame};
+use crate::screen::frame::RawFrame;
+use crate::screen::pw_common::{
+    StreamVideoFormat, build_buffers_param_pod, build_enum_format_pod, extract_raw_frame,
+    parse_raw_video_format,
+};
 
 const REFRESH_INTERVAL: Duration = Duration::from_millis(150);
 const FRESH_FRAME_WAIT: Duration = Duration::from_millis(200);
@@ -25,13 +24,6 @@ struct SnapshotState {
     frame: Option<RawFrame>,
     seq: u64,
     error: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct StreamVideoFormat {
-    width: u32,
-    height: u32,
-    pixel_format: PixelFormat,
 }
 
 pub(crate) struct PipeWireSnapshotReceiver {
@@ -244,39 +236,36 @@ fn run_snapshot_pw_loop(
             }
             _ => {}
         })
-        .param_changed(move |_stream, user_data, id, param| {
+        .param_changed(move |stream, user_data, id, param| {
             let Some(param) = param else {
                 return;
             };
             if id != pw::spa::param::ParamType::Format.as_raw() {
                 return;
             }
-            let Ok((media_type, media_subtype)) = parse_format(param) else {
+            let Some(fmt) = parse_raw_video_format(param) else {
                 return;
             };
-            if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
-                return;
+
+            user_data.video_format = Some(fmt);
+
+            let mut buffers_buf = Vec::new();
+            match build_buffers_param_pod(&mut buffers_buf) {
+                Ok(buffers_pod) => {
+                    if let Err(err) = stream.update_params(&mut [buffers_pod]) {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to negotiate PipeWire SPA_PARAM_Buffers via update_params"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to build PipeWire SPA_PARAM_Buffers pod"
+                    );
+                }
             }
-
-            let mut info = VideoInfoRaw::new();
-            if info.parse(param).is_err() {
-                return;
-            }
-
-            let pixel_format = match info.format() {
-                VideoFormat::BGRx => PixelFormat::Bgrx,
-                VideoFormat::BGRA => PixelFormat::Bgra,
-                VideoFormat::RGBx => PixelFormat::Rgbx,
-                VideoFormat::RGBA => PixelFormat::Rgba,
-                _ => return,
-            };
-
-            let size = info.size();
-            user_data.video_format = Some(StreamVideoFormat {
-                width: size.width,
-                height: size.height,
-                pixel_format,
-            });
         })
         .process(move |stream, user_data| {
             let Some(mut buffer) = stream.dequeue_buffer() else {
@@ -294,7 +283,7 @@ fn run_snapshot_pw_loop(
                 let (lock, _) = &*proc_state;
                 lock.lock().map(|g| g.frame.is_none()).unwrap_or(false)
             };
-            let forced = proc_immediate.swap(false, Ordering::AcqRel);
+            let forced = proc_immediate.load(Ordering::Acquire);
             let due = needs_first
                 || forced
                 || user_data
@@ -304,37 +293,8 @@ fn run_snapshot_pw_loop(
                 return;
             }
 
-            let datas = buffer.datas_mut();
-            let Some(plane) = datas.first_mut() else {
+            let Some(frame) = extract_raw_frame(&mut buffer, fmt) else {
                 return;
-            };
-            let chunk = plane.chunk();
-            let offset = chunk.offset() as usize;
-            let size = chunk.size() as usize;
-            let chunk_stride = chunk.stride();
-
-            let Some(raw_bytes) = plane.data() else {
-                return;
-            };
-            let Some(end) = offset.checked_add(size) else {
-                return;
-            };
-            if end > raw_bytes.len() || size == 0 {
-                return;
-            }
-
-            let stride = if chunk_stride > 0 {
-                chunk_stride as usize
-            } else {
-                fmt.width as usize * 4
-            };
-
-            let frame = RawFrame {
-                width: fmt.width,
-                height: fmt.height,
-                stride,
-                format: fmt.pixel_format,
-                data: raw_bytes[offset..end].to_vec(),
             };
 
             let (lock, cvar) = &*proc_state;
@@ -342,6 +302,9 @@ fn run_snapshot_pw_loop(
                 guard.frame = Some(frame);
                 guard.seq = guard.seq.wrapping_add(1);
                 user_data.last_copy = Some(now);
+                if forced {
+                    proc_immediate.store(false, Ordering::Release);
+                }
             }
             cvar.notify_all();
         })
@@ -363,57 +326,4 @@ fn run_snapshot_pw_loop(
 
     mainloop.run();
     Ok(())
-}
-
-fn build_enum_format_pod(buf: &mut Vec<u8>) -> Result<&Pod> {
-    let obj = pw::spa::pod::object!(
-        pw::spa::utils::SpaTypes::ObjectParamFormat,
-        pw::spa::param::ParamType::EnumFormat,
-        pw::spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
-        pw::spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
-        pw::spa::pod::property!(
-            FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            VideoFormat::BGRx,
-            VideoFormat::BGRx,
-            VideoFormat::BGRA,
-            VideoFormat::RGBx,
-            VideoFormat::RGBA
-        ),
-        pw::spa::pod::property!(
-            FormatProperties::VideoSize,
-            Choice,
-            Range,
-            Rectangle,
-            pw::spa::utils::Rectangle {
-                width: 1920,
-                height: 1080,
-            },
-            pw::spa::utils::Rectangle {
-                width: 1,
-                height: 1,
-            },
-            pw::spa::utils::Rectangle {
-                width: 8192,
-                height: 8192,
-            }
-        ),
-        pw::spa::pod::property!(
-            FormatProperties::VideoFramerate,
-            Choice,
-            Range,
-            Fraction,
-            pw::spa::utils::Fraction { num: 15, denom: 1 },
-            pw::spa::utils::Fraction { num: 0, denom: 1 },
-            pw::spa::utils::Fraction { num: 60, denom: 1 }
-        ),
-    );
-
-    let cursor = std::io::Cursor::new(buf);
-    let (cursor, _) = PodSerializer::serialize(cursor, &pw::spa::pod::Value::Object(obj))
-        .map_err(|err| anyhow!("failed to serialize PipeWire EnumFormat pod: {err:?}"))?;
-    let bytes = cursor.into_inner();
-    Pod::from_bytes(bytes).context("serialized PipeWire EnumFormat pod is invalid")
 }

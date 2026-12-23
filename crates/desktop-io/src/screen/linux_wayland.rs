@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::os::fd::OwnedFd;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self as std_mpsc, TrySendError};
@@ -12,15 +14,16 @@ use ashpd::desktop::screencast::{
 use ashpd::desktop::{PersistMode, ResponseError, Session};
 use pipewire as pw;
 use pw::properties::properties;
-use pw::spa::param::format::{FormatProperties, MediaSubtype, MediaType};
-use pw::spa::param::format_utils::parse_format;
-use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
 use pw::spa::pod::Pod;
 use pw::spa::pod::serialize::PodSerializer;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::cursor::{CursorCoordinateSpace, GlobalCursorSample, cursor_sample_changed};
-use crate::screen::frame::{FrameDeduplicator, PixelFormat, RawFrame, draw_cursor_marker};
+use crate::screen::frame::{FrameDeduplicator, RawFrame, draw_cursor_marker};
+use crate::screen::pw_common::{
+    StreamVideoFormat, build_buffers_param_pod, build_enum_format_pod, extract_raw_frame,
+    parse_raw_video_format,
+};
 use crate::screen::token_store::{
     clear_restore_token, default_restore_token_path, load_restore_token, save_restore_token,
 };
@@ -219,7 +222,7 @@ async fn run_wayland_session(
     let pw_thread = match thread::Builder::new()
         .name("screen-pw".to_string())
         .spawn(move || {
-            let mut ready_tx = Some(pw_ready_tx);
+            let ready_tx = Rc::new(RefCell::new(Some(pw_ready_tx)));
             if let Err(err) = run_pipewire_loop(
                 pw_fd,
                 pw_node_id,
@@ -231,9 +234,9 @@ async fn run_wayland_session(
                 frame_tx,
                 pw_quit_rx,
                 pw_event_tx.clone(),
-                &mut ready_tx,
+                Rc::clone(&ready_tx),
             ) {
-                if let Some(tx) = ready_tx.take() {
+                if let Some(tx) = ready_tx.borrow_mut().take() {
                     let _ = tx.send(Err(err));
                 } else {
                     let msg = format_screen_error_vietnamese(&err.to_string());
@@ -499,13 +502,6 @@ async fn try_portal_handshake(
     Ok((session, node_id, fd, new_token))
 }
 
-#[derive(Debug, Clone, Copy)]
-struct StreamVideoFormat {
-    width: u32,
-    height: u32,
-    pixel_format: PixelFormat,
-}
-
 fn extract_pipewire_cursor_pos(buffer: &pw::buffer::Buffer) -> Option<(i32, i32)> {
     let cursor = buffer.find_meta::<pw::spa::buffer::meta::MetaCursor>()?;
     if cursor.is_valid() {
@@ -528,7 +524,7 @@ fn run_pipewire_loop(
     frame_tx: std_mpsc::SyncSender<RawFrame>,
     quit_rx: pw::channel::Receiver<()>,
     event_tx: mpsc::Sender<ScreenEvent>,
-    ready_tx: &mut Option<oneshot::Sender<Result<()>>>,
+    ready_tx: Rc<RefCell<Option<oneshot::Sender<Result<()>>>>>,
 ) -> Result<()> {
     pw::init();
 
@@ -579,12 +575,25 @@ fn run_pipewire_loop(
     let state_mainloop_weak = mainloop.downgrade();
     let state_running = Arc::clone(&running);
     let state_event_tx = event_tx;
+    let state_ready_tx = Rc::clone(&ready_tx);
+    let param_ready_tx = Rc::clone(&ready_tx);
 
     let _listener = stream
         .add_local_listener_with_user_data(user_data)
         .state_changed(move |_stream, _user_data, old, new| match new {
+            pw::stream::StreamState::Streaming => {
+                if let Some(tx) = state_ready_tx.borrow_mut().take() {
+                    let _ = tx.send(Ok(()));
+                }
+            }
             pw::stream::StreamState::Error(msg) => {
-                if state_running.load(Ordering::Acquire) {
+                if let Some(tx) = state_ready_tx.borrow_mut().take() {
+                    let _ = tx.send(Err(anyhow!("PipeWire stream error: {msg}")));
+                    state_running.store(false, Ordering::Release);
+                    if let Some(ml) = state_mainloop_weak.upgrade() {
+                        ml.quit();
+                    }
+                } else if state_running.load(Ordering::Acquire) {
                     tracing::warn!(error = %msg, "PipeWire stream error");
                     let formatted =
                         format_screen_error_vietnamese(&format!("PipeWire stream error: {msg}"));
@@ -596,17 +605,26 @@ fn run_pipewire_loop(
                     }
                 }
             }
-            pw::stream::StreamState::Unconnected
-                if matches!(
+            pw::stream::StreamState::Unconnected => {
+                if let Some(tx) = state_ready_tx.borrow_mut().take() {
+                    let _ = tx.send(Err(anyhow!(
+                        "PipeWire stream disconnected before becoming ready"
+                    )));
+                    state_running.store(false, Ordering::Release);
+                    if let Some(ml) = state_mainloop_weak.upgrade() {
+                        ml.quit();
+                    }
+                } else if matches!(
                     old,
                     pw::stream::StreamState::Streaming | pw::stream::StreamState::Paused
-                ) && state_running.load(Ordering::Acquire) =>
-            {
-                tracing::info!("PipeWire screencast stream stopped externally");
-                let _ = state_event_tx.try_send(ScreenEvent::StateChanged { active: false });
-                state_running.store(false, Ordering::Release);
-                if let Some(ml) = state_mainloop_weak.upgrade() {
-                    ml.quit();
+                ) && state_running.load(Ordering::Acquire)
+                {
+                    tracing::info!("PipeWire screencast stream stopped externally");
+                    let _ = state_event_tx.try_send(ScreenEvent::StateChanged { active: false });
+                    state_running.store(false, Ordering::Release);
+                    if let Some(ml) = state_mainloop_weak.upgrade() {
+                        ml.quit();
+                    }
                 }
             }
             _ => {}
@@ -618,54 +636,82 @@ fn run_pipewire_loop(
             if id != pw::spa::param::ParamType::Format.as_raw() {
                 return;
             }
-            let Ok((media_type, media_subtype)) = parse_format(param) else {
+            let Some(fmt) = parse_raw_video_format(param) else {
                 return;
             };
-            if media_type != MediaType::Video || media_subtype != MediaSubtype::Raw {
-                return;
+
+            user_data.video_format = Some(fmt);
+            if let Some(tx) = param_ready_tx.borrow_mut().take() {
+                let _ = tx.send(Ok(()));
             }
 
-            let mut info = VideoInfoRaw::new();
-            if info.parse(param).is_err() {
-                return;
-            }
-
-            let pixel_format = match info.format() {
-                VideoFormat::BGRx => PixelFormat::Bgrx,
-                VideoFormat::BGRA => PixelFormat::Bgra,
-                VideoFormat::RGBx => PixelFormat::Rgbx,
-                VideoFormat::RGBA => PixelFormat::Rgba,
-                _ => return,
+            let mut buffers_buf = Vec::new();
+            let buffers_pod = match build_buffers_param_pod(&mut buffers_buf) {
+                Ok(pod) => Some(pod),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to build PipeWire SPA_PARAM_Buffers pod"
+                    );
+                    None
+                }
             };
 
-            let size = info.size();
-            user_data.video_format = Some(StreamVideoFormat {
-                width: size.width,
-                height: size.height,
-                pixel_format,
-            });
-
-            if using_metadata_cursor {
-                let mut meta_buf = Vec::new();
+            let mut meta_buf = Vec::new();
+            let meta_pod = if using_metadata_cursor {
                 match build_cursor_meta_pod(&mut meta_buf) {
-                    Ok(meta_pod) => match stream.update_params(&mut [meta_pod]) {
-                        Ok(()) => {
-                            tracing::info!("Negotiated PipeWire SPA_PARAM_Meta (SPA_META_Cursor)");
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                "Failed to negotiate PipeWire SPA_META_Cursor via update_params; continuing without cursor metadata"
-                            );
-                        }
-                    },
+                    Ok(pod) => Some(pod),
                     Err(err) => {
                         tracing::warn!(
                             error = %err,
                             "Failed to build PipeWire SPA_META_Cursor pod; continuing without cursor metadata"
                         );
+                        None
                     }
                 }
+            } else {
+                None
+            };
+
+            match (buffers_pod, meta_pod) {
+                (Some(buffers_pod), Some(meta_pod)) => {
+                    match stream.update_params(&mut [buffers_pod, meta_pod]) {
+                        Ok(()) => {
+                            tracing::info!(
+                                "Negotiated PipeWire SPA_PARAM_Buffers and SPA_PARAM_Meta (SPA_META_Cursor)"
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "Failed to negotiate PipeWire SPA_PARAM_Buffers/SPA_META_Cursor via update_params"
+                            );
+                        }
+                    }
+                }
+                (Some(buffers_pod), None) => match stream.update_params(&mut [buffers_pod]) {
+                    Ok(()) => {
+                        tracing::debug!("Negotiated PipeWire SPA_PARAM_Buffers");
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to negotiate PipeWire SPA_PARAM_Buffers via update_params"
+                        );
+                    }
+                },
+                (None, Some(meta_pod)) => match stream.update_params(&mut [meta_pod]) {
+                    Ok(()) => {
+                        tracing::info!("Negotiated PipeWire SPA_PARAM_Meta (SPA_META_Cursor)");
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "Failed to negotiate PipeWire SPA_META_Cursor via update_params; continuing without cursor metadata"
+                        );
+                    }
+                },
+                (None, None) => {}
             }
         })
         .process(move |stream, user_data| {
@@ -749,38 +795,8 @@ fn run_pipewire_loop(
                 return;
             }
 
-            let datas = buffer.datas_mut();
-            let Some(plane) = datas.first_mut() else {
+            let Some(mut frame) = extract_raw_frame(&mut buffer, fmt) else {
                 return;
-            };
-
-            let chunk = plane.chunk();
-            let offset = chunk.offset() as usize;
-            let size = chunk.size() as usize;
-            let chunk_stride = chunk.stride();
-
-            let Some(raw_bytes) = plane.data() else {
-                return;
-            };
-            let Some(end) = offset.checked_add(size) else {
-                return;
-            };
-            if end > raw_bytes.len() || size == 0 {
-                return;
-            }
-
-            let stride = if chunk_stride > 0 {
-                chunk_stride as usize
-            } else {
-                fmt.width as usize * 4
-            };
-
-            let mut frame = RawFrame {
-                width: fmt.width,
-                height: fmt.height,
-                stride,
-                format: fmt.pixel_format,
-                data: raw_bytes[offset..end].to_vec(),
             };
 
             if using_metadata_cursor && let Some((cx, cy)) = user_data.last_cursor {
@@ -813,73 +829,9 @@ fn run_pipewire_loop(
         )
         .context("failed to connect PipeWire stream")?;
 
-    if let Some(tx) = ready_tx.take() {
-        let _ = tx.send(Ok(()));
-    }
     mainloop.run();
 
     Ok(())
-}
-
-fn build_enum_format_pod(buf: &mut Vec<u8>) -> Result<&Pod> {
-    let obj = pw::spa::pod::object!(
-        pw::spa::utils::SpaTypes::ObjectParamFormat,
-        pw::spa::param::ParamType::EnumFormat,
-        pw::spa::pod::property!(
-            FormatProperties::MediaType,
-            Id,
-            MediaType::Video
-        ),
-        pw::spa::pod::property!(
-            FormatProperties::MediaSubtype,
-            Id,
-            MediaSubtype::Raw
-        ),
-        pw::spa::pod::property!(
-            FormatProperties::VideoFormat,
-            Choice,
-            Enum,
-            Id,
-            VideoFormat::BGRx,
-            VideoFormat::BGRx,
-            VideoFormat::BGRA,
-            VideoFormat::RGBx,
-            VideoFormat::RGBA
-        ),
-        pw::spa::pod::property!(
-            FormatProperties::VideoSize,
-            Choice,
-            Range,
-            Rectangle,
-            pw::spa::utils::Rectangle {
-                width: 1920,
-                height: 1080,
-            },
-            pw::spa::utils::Rectangle {
-                width: 1,
-                height: 1,
-            },
-            pw::spa::utils::Rectangle {
-                width: 8192,
-                height: 8192,
-            }
-        ),
-        pw::spa::pod::property!(
-            FormatProperties::VideoFramerate,
-            Choice,
-            Range,
-            Fraction,
-            pw::spa::utils::Fraction { num: 15, denom: 1 },
-            pw::spa::utils::Fraction { num: 0, denom: 1 },
-            pw::spa::utils::Fraction { num: 60, denom: 1 }
-        ),
-    );
-
-    let cursor = std::io::Cursor::new(buf);
-    let (cursor, _) = PodSerializer::serialize(cursor, &pw::spa::pod::Value::Object(obj))
-        .map_err(|err| anyhow!("failed to serialize PipeWire EnumFormat pod: {err:?}"))?;
-    let bytes = cursor.into_inner();
-    Pod::from_bytes(bytes).context("serialized PipeWire EnumFormat pod is invalid")
 }
 
 fn cursor_meta_size(width: usize, height: usize) -> i32 {

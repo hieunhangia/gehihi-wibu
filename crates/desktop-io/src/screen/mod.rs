@@ -3,6 +3,8 @@ pub use crate::token_store;
 
 #[cfg(target_os = "linux")]
 mod linux_wayland;
+#[cfg(target_os = "linux")]
+pub(crate) mod pw_common;
 #[cfg(target_os = "windows")]
 pub(crate) mod windows;
 
