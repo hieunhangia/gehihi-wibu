@@ -10,7 +10,6 @@ use desktop_io::control::{
 use live_session::tool::{ToolObservation, ToolOutcome, ToolVisualFrame};
 
 pub const DEFAULT_INPUT_SETTLE_DELAY: Duration = Duration::from_millis(250);
-pub const DEFAULT_APP_SETTLE_DELAY: Duration = Duration::from_millis(500);
 pub const POST_ACTION_FRAME_MAX_DIMENSION: u32 = desktop_io::screen::frame::DEFAULT_MAX_DIMENSION;
 pub const POST_ACTION_FRAME_JPEG_QUALITY: u8 = desktop_io::screen::frame::DEFAULT_JPEG_QUALITY;
 

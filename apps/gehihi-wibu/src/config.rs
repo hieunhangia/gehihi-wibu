@@ -1,5 +1,4 @@
 use std::fmt;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -32,7 +31,6 @@ pub struct AppConfig {
     pub vlm: Option<VlmClientConfig>,
     pub enabled_tools: ToolEnableConfig,
     pub session_guard: SessionGuardConfig,
-    pub file_allowed_roots: Vec<PathBuf>,
 }
 
 impl fmt::Debug for AppConfig {
@@ -55,7 +53,6 @@ impl fmt::Debug for AppConfig {
             .field("vlm", &self.vlm)
             .field("enabled_tools", &self.enabled_tools)
             .field("session_guard", &self.session_guard)
-            .field("file_allowed_roots", &self.file_allowed_roots)
             .finish()
     }
 }
@@ -164,29 +161,9 @@ impl AppConfig {
                 get_trimmed("TOOL_DRAG_SCREEN_ENABLED"),
                 true,
             )?,
-            open_target: parse_bool_var(
-                "TOOL_OPEN_TARGET_ENABLED",
-                get_trimmed("TOOL_OPEN_TARGET_ENABLED"),
-                true,
-            )?,
-            window_control: parse_bool_var(
-                "TOOL_WINDOW_CONTROL_ENABLED",
-                get_trimmed("TOOL_WINDOW_CONTROL_ENABLED"),
-                true,
-            )?,
             system_control: parse_bool_var(
                 "TOOL_SYSTEM_CONTROL_ENABLED",
                 get_trimmed("TOOL_SYSTEM_CONTROL_ENABLED"),
-                true,
-            )?,
-            run_shell: parse_bool_var(
-                "TOOL_RUN_SHELL_ENABLED",
-                get_trimmed("TOOL_RUN_SHELL_ENABLED"),
-                true,
-            )?,
-            file_ops: parse_bool_var(
-                "TOOL_FILE_OPS_ENABLED",
-                get_trimmed("TOOL_FILE_OPS_ENABLED"),
                 true,
             )?,
         };
@@ -262,13 +239,6 @@ impl AppConfig {
             ..SessionGuardConfig::default()
         };
 
-        let file_allowed_roots = match get_trimmed("AGENT_FILE_ALLOWED_ROOTS") {
-            Some(raw) => std::env::split_paths(&raw)
-                .filter(|p| !p.as_os_str().is_empty())
-                .collect(),
-            None => Vec::new(),
-        };
-
         Ok(Self {
             gemini_api_key,
             gemini_model,
@@ -284,7 +254,6 @@ impl AppConfig {
             vlm,
             enabled_tools,
             session_guard,
-            file_allowed_roots,
         })
     }
 
@@ -601,11 +570,7 @@ mod tests {
             ("TOOL_CLICK_SCREEN_ENABLED", "off"),
             ("TOOL_SCROLL_SCREEN_ENABLED", "no"),
             ("TOOL_DRAG_SCREEN_ENABLED", "false"),
-            ("TOOL_OPEN_TARGET_ENABLED", "0"),
-            ("TOOL_WINDOW_CONTROL_ENABLED", "off"),
             ("TOOL_SYSTEM_CONTROL_ENABLED", "0"),
-            ("TOOL_RUN_SHELL_ENABLED", "true"),
-            ("TOOL_FILE_OPS_ENABLED", "yes"),
         ]))
         .unwrap();
 
@@ -621,11 +586,7 @@ mod tests {
                 click_screen: false,
                 scroll_screen: false,
                 drag_screen: false,
-                open_target: false,
-                window_control: false,
                 system_control: false,
-                run_shell: true,
-                file_ops: true,
             }
         );
 
@@ -633,10 +594,10 @@ mod tests {
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
-            ("TOOL_RUN_SHELL_ENABLED", "maybe"),
+            ("TOOL_SYSTEM_CONTROL_ENABLED", "maybe"),
         ]))
         .unwrap_err();
-        assert!(err.to_string().contains("TOOL_RUN_SHELL_ENABLED"));
+        assert!(err.to_string().contains("TOOL_SYSTEM_CONTROL_ENABLED"));
     }
 
     #[test]
@@ -842,25 +803,13 @@ mod tests {
     }
 
     #[test]
-    fn file_allowed_roots_parse_cleanly() {
+    fn default_enabled_tools_include_system_control() {
         let defaults = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
             ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
         ]))
         .unwrap();
-        assert!(defaults.file_allowed_roots.is_empty());
-        assert!(defaults.enabled_tools.run_shell);
-        assert!(defaults.enabled_tools.file_ops);
         assert!(defaults.enabled_tools.system_control);
-
-        let custom = AppConfig::from_lookup(map_lookup(&[
-            ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
-            ("GEMINI_VOICE", "v"),
-            ("AGENT_FILE_ALLOWED_ROOTS", "/tmp"),
-        ]))
-        .unwrap();
-        assert_eq!(custom.file_allowed_roots, vec![PathBuf::from("/tmp")]);
     }
 }

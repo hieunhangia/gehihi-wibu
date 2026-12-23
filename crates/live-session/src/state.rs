@@ -612,7 +612,7 @@ mod tests {
         // Filler speech starts while tool runs
         state.on_model_output();
         let sgen = state.session_gen();
-        let t = state.start_tool(Some("c1".to_string()), "open_target", "Opening");
+        let t = state.start_tool(Some("c1".to_string()), "type_text", "Typing");
         assert!(state.finish_tool(sgen, t.run_id));
         state.on_tool_response_sent(true);
         assert!(state.has_pending_tool_followup());

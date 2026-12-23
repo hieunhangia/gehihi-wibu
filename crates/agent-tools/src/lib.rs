@@ -2,19 +2,15 @@ pub mod avatar_state;
 pub mod click_screen;
 pub mod clipboard;
 pub mod drag_screen;
-pub mod file_ops;
 pub mod grounding;
-pub mod open_target;
 pub mod policy;
 pub mod press_hotkey;
-pub mod run_shell;
 pub mod scroll_screen;
 pub mod system_control;
 pub mod type_text;
 pub mod verification;
 pub mod wait;
 pub mod web_search;
-pub mod window_control;
 
 use std::sync::Arc;
 
@@ -28,18 +24,14 @@ pub use avatar_state::{SET_AVATAR_STATE_TOOL_NAME, SetAvatarStateTool};
 pub use click_screen::{CLICK_SCREEN_TOOL_NAME, ClickScreenTool};
 pub use clipboard::{CLIPBOARD_TOOL_NAME, ClipboardTool};
 pub use drag_screen::{DRAG_SCREEN_TOOL_NAME, DragScreenTool};
-pub use file_ops::{FILE_OPS_TOOL_NAME, FileOpsTool};
 pub use grounding::{ScreenGrounder, VlmScreenGrounder};
-pub use open_target::{OPEN_TARGET_TOOL_NAME, OpenTargetTool};
-pub use policy::{DesktopPolicyConfig, DesktopToolPolicy};
+pub use policy::DesktopToolPolicy;
 pub use press_hotkey::{PRESS_HOTKEY_TOOL_NAME, PressHotkeyTool};
-pub use run_shell::{RUN_SHELL_TOOL_NAME, RunShellTool};
 pub use scroll_screen::{SCROLL_SCREEN_TOOL_NAME, ScrollScreenTool};
 pub use system_control::{SYSTEM_CONTROL_TOOL_NAME, SystemControlTool};
 pub use type_text::{TYPE_TEXT_BUSY_STATUS_TEXT, TYPE_TEXT_TOOL_NAME, TypeTextTool};
 pub use wait::{WAIT_TOOL_NAME, WaitTool};
 pub use web_search::{WEB_SEARCH_TOOL_NAME, WebSearchTool};
-pub use window_control::{WINDOW_CONTROL_TOOL_NAME, WindowControlTool};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolEnableConfig {
@@ -52,11 +44,7 @@ pub struct ToolEnableConfig {
     pub click_screen: bool,
     pub scroll_screen: bool,
     pub drag_screen: bool,
-    pub open_target: bool,
-    pub window_control: bool,
     pub system_control: bool,
-    pub run_shell: bool,
-    pub file_ops: bool,
 }
 
 impl Default for ToolEnableConfig {
@@ -71,11 +59,7 @@ impl Default for ToolEnableConfig {
             click_screen: true,
             scroll_screen: true,
             drag_screen: true,
-            open_target: true,
-            window_control: true,
             system_control: true,
-            run_shell: true,
-            file_ops: true,
         }
     }
 }
@@ -148,9 +132,7 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
         || config.enabled_tools.clipboard
         || has_click
         || has_scroll
-        || has_drag
-        || config.enabled_tools.open_target
-        || config.enabled_tools.window_control;
+        || has_drag;
     if needs_control {
         let control_ports = desktop_io::control::create_platform_control_ports();
 
@@ -202,29 +184,9 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
                 Arc::clone(&input_lock),
             ))?;
         }
-        if config.enabled_tools.open_target {
-            registry.register(
-                OpenTargetTool::platform_default()
-                    .with_exec_lock(Arc::clone(&input_lock))
-                    .with_snapshot(Arc::clone(&control_ports.snapshot)),
-            )?;
-        }
-        if config.enabled_tools.window_control {
-            registry.register(
-                WindowControlTool::platform_default()
-                    .with_exec_lock(Arc::clone(&input_lock))
-                    .with_snapshot(Arc::clone(&control_ports.snapshot)),
-            )?;
-        }
     }
     if config.enabled_tools.system_control {
         registry.register(SystemControlTool::platform_default())?;
-    }
-    if config.enabled_tools.run_shell {
-        registry.register(RunShellTool::new())?;
-    }
-    if config.enabled_tools.file_ops {
-        registry.register(FileOpsTool::new())?;
     }
     if config.enabled_tools.wait {
         registry.register(WaitTool::new().with_exec_lock(Arc::clone(&input_lock)))?;
@@ -257,16 +219,12 @@ mod tests {
     fn build_builtin_tools_with_and_without_tavily_key() {
         let without_search = build_builtin_tools(&BuiltinToolsConfig::default()).unwrap();
         assert!(!without_search.registry.is_empty());
-        assert_eq!(without_search.registry.len(), 11);
+        assert_eq!(without_search.registry.len(), 7);
         assert!(without_search.registry.contains(TYPE_TEXT_TOOL_NAME));
         assert!(without_search.registry.contains(PRESS_HOTKEY_TOOL_NAME));
         assert!(without_search.registry.contains(CLIPBOARD_TOOL_NAME));
         assert!(without_search.registry.contains(SCROLL_SCREEN_TOOL_NAME));
-        assert!(without_search.registry.contains(OPEN_TARGET_TOOL_NAME));
-        assert!(without_search.registry.contains(WINDOW_CONTROL_TOOL_NAME));
         assert!(without_search.registry.contains(SYSTEM_CONTROL_TOOL_NAME));
-        assert!(without_search.registry.contains(RUN_SHELL_TOOL_NAME));
-        assert!(without_search.registry.contains(FILE_OPS_TOOL_NAME));
         assert!(!without_search.registry.contains(CLICK_SCREEN_TOOL_NAME));
         assert!(!without_search.registry.contains(DRAG_SCREEN_TOOL_NAME));
         assert!(without_search.registry.contains(WAIT_TOOL_NAME));
@@ -296,11 +254,7 @@ mod tests {
                 PRESS_HOTKEY_TOOL_NAME,
                 CLIPBOARD_TOOL_NAME,
                 SCROLL_SCREEN_TOOL_NAME,
-                OPEN_TARGET_TOOL_NAME,
-                WINDOW_CONTROL_TOOL_NAME,
                 SYSTEM_CONTROL_TOOL_NAME,
-                RUN_SHELL_TOOL_NAME,
-                FILE_OPS_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -312,17 +266,13 @@ mod tests {
         })
         .unwrap();
         assert!(!with_search.registry.is_empty());
-        assert_eq!(with_search.registry.len(), 12);
+        assert_eq!(with_search.registry.len(), 8);
         assert!(with_search.registry.contains(WEB_SEARCH_TOOL_NAME));
         assert!(with_search.registry.contains(TYPE_TEXT_TOOL_NAME));
         assert!(with_search.registry.contains(PRESS_HOTKEY_TOOL_NAME));
         assert!(with_search.registry.contains(CLIPBOARD_TOOL_NAME));
         assert!(with_search.registry.contains(SCROLL_SCREEN_TOOL_NAME));
-        assert!(with_search.registry.contains(OPEN_TARGET_TOOL_NAME));
-        assert!(with_search.registry.contains(WINDOW_CONTROL_TOOL_NAME));
         assert!(with_search.registry.contains(SYSTEM_CONTROL_TOOL_NAME));
-        assert!(with_search.registry.contains(RUN_SHELL_TOOL_NAME));
-        assert!(with_search.registry.contains(FILE_OPS_TOOL_NAME));
         assert!(with_search.registry.contains(WAIT_TOOL_NAME));
         assert!(with_search.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
         let _rx = with_search.subscribe_avatar_state();
@@ -334,11 +284,7 @@ mod tests {
                 PRESS_HOTKEY_TOOL_NAME,
                 CLIPBOARD_TOOL_NAME,
                 SCROLL_SCREEN_TOOL_NAME,
-                OPEN_TARGET_TOOL_NAME,
-                WINDOW_CONTROL_TOOL_NAME,
                 SYSTEM_CONTROL_TOOL_NAME,
-                RUN_SHELL_TOOL_NAME,
-                FILE_OPS_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -391,11 +337,7 @@ mod tests {
         assert!(cfg.click_screen);
         assert!(cfg.scroll_screen);
         assert!(cfg.drag_screen);
-        assert!(cfg.open_target);
-        assert!(cfg.window_control);
         assert!(cfg.system_control);
-        assert!(cfg.run_shell);
-        assert!(cfg.file_ops);
     }
 
     #[test]
@@ -412,11 +354,7 @@ mod tests {
                 click_screen: false,
                 scroll_screen: false,
                 drag_screen: false,
-                open_target: false,
-                window_control: false,
                 system_control: false,
-                run_shell: false,
-                file_ops: false,
             },
             ..Default::default()
         };
@@ -431,11 +369,7 @@ mod tests {
         assert!(!bundle.registry.contains(CLICK_SCREEN_TOOL_NAME));
         assert!(!bundle.registry.contains(DRAG_SCREEN_TOOL_NAME));
         assert!(!bundle.registry.contains(WAIT_TOOL_NAME));
-        assert!(!bundle.registry.contains(OPEN_TARGET_TOOL_NAME));
-        assert!(!bundle.registry.contains(WINDOW_CONTROL_TOOL_NAME));
         assert!(!bundle.registry.contains(SYSTEM_CONTROL_TOOL_NAME));
-        assert!(!bundle.registry.contains(RUN_SHELL_TOOL_NAME));
-        assert!(!bundle.registry.contains(FILE_OPS_TOOL_NAME));
         assert!(!bundle.registry.contains(SET_AVATAR_STATE_TOOL_NAME));
 
         let mut rx = bundle.subscribe_avatar_state();
@@ -466,11 +400,7 @@ mod tests {
                 PRESS_HOTKEY_TOOL_NAME,
                 CLIPBOARD_TOOL_NAME,
                 SCROLL_SCREEN_TOOL_NAME,
-                OPEN_TARGET_TOOL_NAME,
-                WINDOW_CONTROL_TOOL_NAME,
                 SYSTEM_CONTROL_TOOL_NAME,
-                RUN_SHELL_TOOL_NAME,
-                FILE_OPS_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -484,11 +414,7 @@ mod tests {
                 press_hotkey: false,
                 clipboard: false,
                 scroll_screen: false,
-                open_target: false,
-                window_control: false,
                 system_control: false,
-                run_shell: false,
-                file_ops: false,
                 ..Default::default()
             },
             ..Default::default()
@@ -519,11 +445,7 @@ mod tests {
                 PRESS_HOTKEY_TOOL_NAME,
                 CLIPBOARD_TOOL_NAME,
                 SCROLL_SCREEN_TOOL_NAME,
-                OPEN_TARGET_TOOL_NAME,
-                WINDOW_CONTROL_TOOL_NAME,
                 SYSTEM_CONTROL_TOOL_NAME,
-                RUN_SHELL_TOOL_NAME,
-                FILE_OPS_TOOL_NAME,
             ]
         );
     }
@@ -552,11 +474,7 @@ mod tests {
                 CLICK_SCREEN_TOOL_NAME,
                 SCROLL_SCREEN_TOOL_NAME,
                 DRAG_SCREEN_TOOL_NAME,
-                OPEN_TARGET_TOOL_NAME,
-                WINDOW_CONTROL_TOOL_NAME,
                 SYSTEM_CONTROL_TOOL_NAME,
-                RUN_SHELL_TOOL_NAME,
-                FILE_OPS_TOOL_NAME,
                 WAIT_TOOL_NAME,
                 SET_AVATAR_STATE_TOOL_NAME,
             ]
@@ -594,25 +512,6 @@ mod tests {
     }
 
     #[test]
-    fn build_builtin_tools_opt_in_shell_and_file_ops() {
-        let default_bundle = build_builtin_tools(&BuiltinToolsConfig::default()).unwrap();
-        assert!(default_bundle.registry.contains(RUN_SHELL_TOOL_NAME));
-        assert!(default_bundle.registry.contains(FILE_OPS_TOOL_NAME));
-
-        let disabled_bundle = build_builtin_tools(&BuiltinToolsConfig {
-            enabled_tools: ToolEnableConfig {
-                run_shell: false,
-                file_ops: false,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .unwrap();
-        assert!(!disabled_bundle.registry.contains(RUN_SHELL_TOOL_NAME));
-        assert!(!disabled_bundle.registry.contains(FILE_OPS_TOOL_NAME));
-    }
-
-    #[test]
     fn all_registered_builtin_tools_are_non_blocking_with_expected_scheduling() {
         let vlm_cfg = vlm_client::VlmClientConfig {
             profile: vlm_client::GroundingProfile::Holo2_4b,
@@ -629,7 +528,7 @@ mod tests {
         .unwrap();
 
         let decls = bundle.registry.declarations();
-        assert_eq!(decls.len(), 14);
+        assert_eq!(decls.len(), 10);
         for decl in &decls {
             let wire = serde_json::to_value(decl).unwrap();
             assert_eq!(
