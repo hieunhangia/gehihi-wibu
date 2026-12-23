@@ -3,6 +3,8 @@
 pub mod sys_ctrl;
 pub mod verify;
 #[cfg(target_os = "linux")]
+pub(crate) mod wayland_ext_capture;
+#[cfg(target_os = "linux")]
 pub mod wayland_pw;
 #[cfg(target_os = "windows")]
 pub mod windows;

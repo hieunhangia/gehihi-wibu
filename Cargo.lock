@@ -797,6 +797,7 @@ dependencies = [
  "image",
  "pipewire",
  "reis",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tokio",

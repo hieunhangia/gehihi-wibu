@@ -3,14 +3,14 @@
 //! `ext-data-control-v1`.
 
 use std::env;
-use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use rustix::fs::{MemfdFlags, SealFlags, fcntl_add_seals, memfd_create};
 use tokio::io::unix::AsyncFd;
 use tokio::runtime::Builder;
 use tokio::sync::{mpsc, oneshot};
@@ -35,6 +35,10 @@ use wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1:
 use wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::{
     self, ExtDataControlSourceV1,
 };
+#[cfg(feature = "control")]
+use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1;
+#[cfg(feature = "control")]
+use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::{self, ZxdgOutputV1};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
 #[cfg(feature = "control")]
@@ -49,6 +53,8 @@ use ashpd::desktop::screencast::{
 #[cfg(feature = "control")]
 use ashpd::desktop::{PersistMode, Session};
 
+#[cfg(feature = "control")]
+use crate::control::wayland_ext_capture;
 #[cfg(feature = "control")]
 use crate::control::wayland_pw::PipeWireSnapshotReceiver;
 #[cfg(feature = "control")]
@@ -90,6 +96,8 @@ const WLR_SCREENCAST_TOKEN_FILE: &str = "wayland_wlr_screencast_restore_token";
 
 const CLIPBOARD_UNSUPPORTED_MSG: &str =
     "Wayland data-control clipboard is not supported by the active compositor (missing ext-data-control-v1)";
+const CLIPBOARD_FINISHED_MSG: &str =
+    "Wayland data-control device was invalidated by the compositor";
 
 #[cfg_attr(not(feature = "control"), allow(dead_code))]
 pub(crate) const WLR_POINTER_EXTENT: u32 = 65_535;
@@ -514,6 +522,9 @@ pub(crate) fn probe_wayland_protocols() -> Result<WaylandProtocolSupport> {
 struct TrackedOutput {
     global_name: u32,
     output: WlOutput,
+    xdg_output: Option<ZxdgOutputV1>,
+    has_logical_pos: bool,
+    has_logical_size: bool,
     meta: WlrOutputMeta,
 }
 
@@ -528,10 +539,17 @@ struct WlrState {
     outputs: Vec<TrackedOutput>,
     #[cfg(feature = "control")]
     bound_output_global: Option<u32>,
+    #[cfg(feature = "control")]
+    xdg_output_mgr: Option<ZxdgOutputManagerV1>,
+    #[cfg(feature = "control")]
+    has_ext_copy_capture_mgr: bool,
+    #[cfg(feature = "control")]
+    has_ext_output_source_mgr: bool,
     vk_mgr: Option<ZwpVirtualKeyboardManagerV1>,
     #[cfg(feature = "control")]
     vp_mgr: Option<(ZwlrVirtualPointerManagerV1, u32)>,
     ext_dc_mgr: Option<ExtDataControlManagerV1>,
+    clipboard_finished: bool,
     pending_offers: Vec<PendingOffer>,
     current_offer: Option<PendingOffer>,
     active_source: Option<ExtDataControlSourceV1>,
@@ -546,15 +564,62 @@ impl WlrState {
             outputs: Vec::new(),
             #[cfg(feature = "control")]
             bound_output_global: None,
+            #[cfg(feature = "control")]
+            xdg_output_mgr: None,
+            #[cfg(feature = "control")]
+            has_ext_copy_capture_mgr: false,
+            #[cfg(feature = "control")]
+            has_ext_output_source_mgr: false,
             vk_mgr: None,
             #[cfg(feature = "control")]
             vp_mgr: None,
             ext_dc_mgr: None,
+            clipboard_finished: false,
             pending_offers: Vec::new(),
             current_offer: None,
             active_source: None,
             owned_text: None,
         }
+    }
+
+    #[cfg(feature = "control")]
+    fn attach_xdg_outputs(&mut self, qh: &QueueHandle<Self>) {
+        let Some(ref mgr) = self.xdg_output_mgr else {
+            return;
+        };
+        for out in &mut self.outputs {
+            if out.xdg_output.is_none() {
+                out.xdg_output = Some(mgr.get_xdg_output(&out.output, qh, out.global_name));
+            }
+        }
+    }
+
+    #[cfg(feature = "control")]
+    fn supports_ext_image_copy_capture(&self) -> bool {
+        self.has_ext_copy_capture_mgr && self.has_ext_output_source_mgr
+    }
+
+    #[cfg(feature = "control")]
+    fn bound_output_name(&self) -> Option<String> {
+        let global = self.bound_output_global?;
+        self.outputs
+            .iter()
+            .find(|o| o.global_name == global)
+            .and_then(|o| o.meta.name.clone())
+    }
+
+    fn invalidate_clipboard(&mut self) {
+        self.clipboard_finished = true;
+        if let Some(old) = self.current_offer.take() {
+            old.offer.destroy();
+        }
+        for pending in self.pending_offers.drain(..) {
+            pending.offer.destroy();
+        }
+        if let Some(src) = self.active_source.take() {
+            src.destroy();
+        }
+        self.owned_text = None;
     }
 
     fn record_ext_offer_mime(&mut self, offer: &ExtDataControlOfferV1, mime: String) {
@@ -629,12 +694,37 @@ impl Dispatch<WlRegistry, ()> for WlrState {
                     if !state.outputs.iter().any(|o| o.global_name == name) {
                         let output =
                             registry.bind::<WlOutput, _, _>(name, version.min(4), qh, name);
+                        let xdg_output = state
+                            .xdg_output_mgr
+                            .as_ref()
+                            .map(|mgr| mgr.get_xdg_output(&output, qh, name));
                         state.outputs.push(TrackedOutput {
                             global_name: name,
                             output,
+                            xdg_output,
+                            has_logical_pos: false,
+                            has_logical_size: false,
                             meta: WlrOutputMeta::default(),
                         });
                     }
+                }
+                #[cfg(feature = "control")]
+                "zxdg_output_manager_v1" if state.xdg_output_mgr.is_none() => {
+                    state.xdg_output_mgr = Some(registry.bind::<ZxdgOutputManagerV1, _, _>(
+                        name,
+                        version.min(3),
+                        qh,
+                        (),
+                    ));
+                    state.attach_xdg_outputs(qh);
+                }
+                #[cfg(feature = "control")]
+                "ext_image_copy_capture_manager_v1" => {
+                    state.has_ext_copy_capture_mgr = true;
+                }
+                #[cfg(feature = "control")]
+                "ext_output_image_capture_source_manager_v1" => {
+                    state.has_ext_output_source_mgr = true;
                 }
                 "zwp_virtual_keyboard_manager_v1" if state.vk_mgr.is_none() => {
                     state.vk_mgr = Some(registry.bind::<ZwpVirtualKeyboardManagerV1, _, _>(
@@ -669,6 +759,9 @@ impl Dispatch<WlRegistry, ()> for WlrState {
             wl_registry::Event::GlobalRemove { name } => {
                 if let Some(idx) = state.outputs.iter().position(|o| o.global_name == name) {
                     let removed = state.outputs.remove(idx);
+                    if let Some(xdg_out) = removed.xdg_output {
+                        xdg_out.destroy();
+                    }
                     if removed.output.version() >= 3 {
                         removed.output.release();
                     }
@@ -704,7 +797,7 @@ impl Dispatch<WlOutput, u32> for WlrState {
             wl_output::Event::Name { name } => {
                 entry.meta.name = Some(name);
             }
-            wl_output::Event::Geometry { x, y, .. } => {
+            wl_output::Event::Geometry { x, y, .. } if !entry.has_logical_pos => {
                 entry.meta.x = x;
                 entry.meta.y = y;
             }
@@ -713,14 +806,52 @@ impl Dispatch<WlOutput, u32> for WlrState {
                 width,
                 height,
                 ..
-            } if flags
-                .into_result()
-                .is_ok_and(|m| m.contains(wl_output::Mode::Current))
+            } if !entry.has_logical_size
+                && flags
+                    .into_result()
+                    .is_ok_and(|m| m.contains(wl_output::Mode::Current))
                 && width > 0
                 && height > 0 =>
             {
                 entry.meta.width = width as u32;
                 entry.meta.height = height as u32;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "control")]
+impl Dispatch<ZxdgOutputV1, u32> for WlrState {
+    fn event(
+        state: &mut Self,
+        _proxy: &ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        global_name: &u32,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        let Some(entry) = state
+            .outputs
+            .iter_mut()
+            .find(|o| o.global_name == *global_name)
+        else {
+            return;
+        };
+
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                entry.meta.x = x;
+                entry.meta.y = y;
+                entry.has_logical_pos = true;
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } if width > 0 && height > 0 => {
+                entry.meta.width = width as u32;
+                entry.meta.height = height as u32;
+                entry.has_logical_size = true;
+            }
+            zxdg_output_v1::Event::Name { name } if entry.meta.name.is_none() => {
+                entry.meta.name = Some(name);
             }
             _ => {}
         }
@@ -734,6 +865,8 @@ wayland_client::delegate_noop!(WlrState: ignore ZwpVirtualKeyboardV1);
 wayland_client::delegate_noop!(WlrState: ignore ZwlrVirtualPointerManagerV1);
 #[cfg(feature = "control")]
 wayland_client::delegate_noop!(WlrState: ignore ZwlrVirtualPointerV1);
+#[cfg(feature = "control")]
+wayland_client::delegate_noop!(WlrState: ignore ZxdgOutputManagerV1);
 wayland_client::delegate_noop!(WlrState: ignore ExtDataControlManagerV1);
 
 impl Dispatch<ExtDataControlDeviceV1, ()> for WlrState {
@@ -763,7 +896,9 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WlrState {
                     offer.destroy();
                 }
             }
-            ext_data_control_device_v1::Event::Finished => {}
+            ext_data_control_device_v1::Event::Finished => {
+                state.invalidate_clipboard();
+            }
             _ => {}
         }
     }
@@ -816,33 +951,21 @@ impl Dispatch<ExtDataControlSourceV1, ()> for WlrState {
     }
 }
 
-fn create_unlinked_keymap_file(keymap_with_nul: &[u8]) -> Result<std::fs::File> {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path = env::temp_dir().join(format!(
-        "gehihi_wlr_keymap_{}_{nonce}.xkb",
-        std::process::id()
-    ));
+fn create_keymap_memfd(keymap_with_nul: &[u8]) -> Result<OwnedFd> {
+    let fd = memfd_create(
+        c"gehihi-xkb-keymap",
+        MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
+    )
+    .context("memfd_create failed for XKB keymap")?;
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .with_context(|| format!("failed to create temporary keymap file {}", path.display()))?;
-
-    let remove_res = fs::remove_file(&path);
-    if let Err(err) = remove_res {
-        tracing::warn!(path = %path.display(), error = %err, "failed to unlink temporary keymap file");
-    }
-
+    let mut file = std::fs::File::from(fd);
     file.write_all(keymap_with_nul)
-        .context("failed to write XKB keymap to temporary file")?;
+        .context("failed to write XKB keymap to memfd")?;
     file.seek(SeekFrom::Start(0))
-        .context("failed to rewind temporary keymap file")?;
-    Ok(file)
+        .context("failed to rewind XKB keymap memfd")?;
+    let fd = OwnedFd::from(file);
+    let _ = fcntl_add_seals(&fd, SealFlags::SHRINK | SealFlags::SEAL);
+    Ok(fd)
 }
 
 enum WlrCommand {
@@ -880,12 +1003,20 @@ enum WlrCommand {
         reply: oneshot::Sender<Result<()>>,
     },
     #[cfg(feature = "control")]
+    QueryCaptureCapabilities {
+        reply: oneshot::Sender<(bool, Option<String>)>,
+    },
+    #[cfg(feature = "control")]
     AcquireSnapshotReceiver {
         reply: oneshot::Sender<Result<Arc<PipeWireSnapshotReceiver>>>,
     },
     #[cfg(feature = "control")]
     BindPointerOutput {
         stream_info: PortalStreamInfo,
+    },
+    #[cfg(feature = "control")]
+    BindPointerOutputByName {
+        output_name: String,
     },
     #[cfg(feature = "control")]
     InvalidateScreenCast {
@@ -936,7 +1067,9 @@ fn init_wlr_objects(include_control: bool) -> Result<WlrObjects> {
 
     #[cfg(feature = "control")]
     let (vp_mgr, vp) = if include_control {
-        // Roundtrip once after binding globals so wl_output Name/Geometry/Mode events populate.
+        // Ensure any wl_output registered before zxdg_output_manager_v1 gets an xdg_output.
+        state.attach_xdg_outputs(&qh);
+        // Roundtrip once after binding globals so wl_output / zxdg_output metadata populate.
         event_queue
             .roundtrip(&mut state)
             .context("Wayland wl_output metadata roundtrip failed")?;
@@ -981,10 +1114,10 @@ fn init_wlr_objects(include_control: bool) -> Result<WlrObjects> {
     let vk = vk_mgr.create_virtual_keyboard(&seat, &qh, ());
     let mut keymap_bytes = build_minimal_xkb_keymap().into_bytes();
     keymap_bytes.push(0);
-    let keymap_file = create_unlinked_keymap_file(&keymap_bytes)?;
+    let keymap_fd = create_keymap_memfd(&keymap_bytes)?;
     vk.keymap(
         KeymapFormat::XkbV1.into(),
-        keymap_file.as_fd(),
+        keymap_fd.as_fd(),
         keymap_bytes.len() as u32,
     );
 
@@ -1162,6 +1295,10 @@ async fn run_wlr_loop(
                             let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
                             continue;
                         }
+                        if state.clipboard_finished {
+                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_FINISHED_MSG}")));
+                            continue;
+                        }
                         if let Some(ref owned) = state.owned_text {
                             let _ = reply.send(Ok(Some(owned.clone())));
                             continue;
@@ -1202,6 +1339,10 @@ async fn run_wlr_loop(
                             let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
                             continue;
                         };
+                        if state.clipboard_finished {
+                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_FINISHED_MSG}")));
+                            continue;
+                        }
                         let src = mgr.create_data_source(&qh, ());
                         for &mime in ADVERTISED_TEXT_MIMES {
                             src.offer(mime.to_string());
@@ -1219,6 +1360,10 @@ async fn run_wlr_loop(
                             let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
                             continue;
                         };
+                        if state.clipboard_finished {
+                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_FINISHED_MSG}")));
+                            continue;
+                        }
                         state.owned_text = None;
                         dev.set_selection(None);
                         if let Some(old_src) = state.active_source.take() {
@@ -1226,6 +1371,13 @@ async fn run_wlr_loop(
                         }
                         let res = flush_ignore_wouldblock(&conn);
                         let _ = reply.send(res);
+                    }
+                    #[cfg(feature = "control")]
+                    WlrCommand::QueryCaptureCapabilities { reply } => {
+                        let _ = reply.send((
+                            state.supports_ext_image_copy_capture(),
+                            state.bound_output_name(),
+                        ));
                     }
                     #[cfg(feature = "control")]
                     WlrCommand::AcquireSnapshotReceiver { reply } => {
@@ -1257,6 +1409,28 @@ async fn run_wlr_loop(
                                 state.bound_output_global = Some(target.global_name);
                                 let _ = flush_ignore_wouldblock(&conn);
                             }
+                        }
+                    }
+                    #[cfg(feature = "control")]
+                    WlrCommand::BindPointerOutputByName { output_name } => {
+                        if let Some(target) = state
+                            .outputs
+                            .iter()
+                            .find(|o| o.meta.name.as_deref() == Some(output_name.as_str()))
+                            && state.bound_output_global != Some(target.global_name)
+                            && let Some(ref mgr) = vp_mgr
+                        {
+                            if let Some(old) = vp.take() {
+                                old.destroy();
+                            }
+                            vp = Some(mgr.create_virtual_pointer_with_output(
+                                Some(&seat),
+                                Some(&target.output),
+                                &qh,
+                                (),
+                            ));
+                            state.bound_output_global = Some(target.global_name);
+                            let _ = flush_ignore_wouldblock(&conn);
                         }
                     }
                     #[cfg(feature = "control")]
@@ -1802,6 +1976,50 @@ impl ScreenSnapshotPort for WaylandWlrSession {
             bail!("Wayland wlroots session is no longer active");
         }
 
+        let (cap_tx, cap_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(WlrCommand::QueryCaptureCapabilities { reply: cap_tx })
+            .map_err(|_| anyhow!("Wayland wlroots session channel closed"))?;
+        let (supports_ext_capture, bound_output_name) = cap_rx
+            .blocking_recv()
+            .context("Wayland wlroots session dropped capture capability reply")?;
+
+        if supports_ext_capture {
+            match wayland_ext_capture::capture_output_snapshot(
+                bound_output_name.as_deref(),
+                SNAPSHOT_TIMEOUT,
+            ) {
+                Ok((raw, matched_name)) => {
+                    if let Some(name) = matched_name
+                        && bound_output_name.as_deref() != Some(name.as_str())
+                    {
+                        let _ = self
+                            .cmd_tx
+                            .send(WlrCommand::BindPointerOutputByName { output_name: name });
+                    }
+                    let encoded = encode_frame_jpeg(&raw, max_dimension, jpeg_quality)?;
+                    return Ok(ScreenSnapshot {
+                        mime_type: encoded.mime_type,
+                        data: encoded.data,
+                        width: encoded.width,
+                        height: encoded.height,
+                        source_width: raw.width,
+                        source_height: raw.height,
+                    });
+                }
+                Err(err) => {
+                    if err
+                        .downcast_ref::<wayland_ext_capture::ExtCaptureUnsupportedError>()
+                        .is_some()
+                    {
+                        tracing::debug!(error = %err, "ext-image-copy-capture-v1 unavailable; falling back to ScreenCast");
+                    } else {
+                        tracing::warn!(error = %err, "ext-image-copy-capture-v1 snapshot failed; falling back to ScreenCast");
+                    }
+                }
+            }
+        }
+
         let (reply_tx, reply_rx) = oneshot::channel();
         self.cmd_tx
             .send(WlrCommand::AcquireSnapshotReceiver { reply: reply_tx })
@@ -2149,6 +2367,23 @@ mod tests {
 
         // Calling again on an empty slot is a clean no-op.
         assert!(take_matching_entry(&mut slot, |e| e, &first).is_none());
+    }
+
+    #[test]
+    fn create_keymap_memfd_roundtrips_bytes_and_nul() {
+        use std::io::Read;
+
+        let mut payload = build_minimal_xkb_keymap().into_bytes();
+        payload.push(0);
+
+        let fd = create_keymap_memfd(&payload).expect("memfd creation should succeed");
+        let mut file = std::fs::File::from(fd);
+        let mut read_back = Vec::new();
+        file.read_to_end(&mut read_back)
+            .expect("memfd should be readable from offset 0");
+
+        assert_eq!(read_back, payload);
+        assert_eq!(read_back.last(), Some(&0));
     }
 
     #[cfg(feature = "control")]
