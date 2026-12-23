@@ -43,11 +43,11 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_man
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
 #[cfg(feature = "control")]
-use std::collections::HashMap;
+use ashpd::desktop::screencast::{
+    CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
+};
 #[cfg(feature = "control")]
-use zbus::Proxy;
-#[cfg(feature = "control")]
-use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, Value};
+use ashpd::desktop::{PersistMode, Session};
 
 #[cfg(feature = "control")]
 use crate::control::wayland_pw::PipeWireSnapshotReceiver;
@@ -62,16 +62,15 @@ use crate::screen::frame::encode_frame_jpeg;
 use crate::token_store::{clear_restore_token, load_restore_token, save_restore_token};
 use crate::typing::wayland::{
     ADVERTISED_TEXT_MIMES, DEFAULT_CLIPBOARD_TIMEOUT, MAX_CLIPBOARD_BYTES,
-    TRANSFER_WRITE_TIMEOUT, decode_clipboard_bytes, read_owned_fd_with_timeout,
-    select_preferred_text_mime, write_owned_fd_with_timeout,
+    TRANSFER_WRITE_TIMEOUT, decode_clipboard_bytes, encode_clipboard_bytes,
+    read_owned_fd_with_timeout, select_preferred_text_mime, write_owned_fd_with_timeout,
 };
 #[cfg(feature = "control")]
 use crate::typing::wayland_eis::PortalStreamInfo;
 #[cfg(feature = "control")]
 use crate::typing::wayland::{
-    DEFAULT_PORTAL_START_TIMEOUT, HANDSHAKE_TIMEOUT, PORTAL_PERSIST_UNTIL_REVOKED,
-    SCREENCAST_IFACE, call_portal_request, close_portal_session, extract_string_value,
-    is_portal_cancelled_error, next_portal_token, parse_portal_streams, restore_token_path,
+    DEFAULT_PORTAL_START_TIMEOUT, HANDSHAKE_TIMEOUT, close_portal_session,
+    is_portal_cancelled_error, restore_token_path,
 };
 use crate::typing::{ClipboardPort, KeyCombo, KeyboardPort, send_key_combo_with};
 
@@ -88,10 +87,6 @@ const DRAG_STEP_DELAY: Duration = Duration::from_millis(15);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(feature = "control")]
 const WLR_SCREENCAST_TOKEN_FILE: &str = "wayland_wlr_screencast_restore_token";
-#[cfg(feature = "control")]
-const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
-#[cfg(feature = "control")]
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 
 const CLIPBOARD_UNSUPPORTED_MSG: &str =
     "Wayland data-control clipboard is not supported by the active compositor (missing ext-data-control-v1)";
@@ -605,7 +600,8 @@ impl WlrState {
         };
 
         tokio::spawn(async move {
-            let _ = write_owned_fd_with_timeout(fd, text.into_bytes(), TRANSFER_WRITE_TIMEOUT).await;
+            let encoded = encode_clipboard_bytes(&mime_type, &text);
+            let _ = write_owned_fd_with_timeout(fd, encoded, TRANSFER_WRITE_TIMEOUT).await;
         });
     }
 }
@@ -1317,7 +1313,7 @@ async fn run_wlr_loop(
         let taken = screencast.lock().await.take();
         if let Some(sc) = taken {
             sc.pw_receiver.stop();
-            close_portal_session(&sc.conn, &sc.session_path).await;
+            close_portal_session(&sc.session).await;
         }
     }
     let _ = conn.flush();
@@ -1327,8 +1323,7 @@ async fn run_wlr_loop(
 
 #[cfg(feature = "control")]
 struct WlrScreenCastState {
-    conn: zbus::Connection,
-    session_path: OwnedObjectPath,
+    session: Session<Screencast>,
     pw_receiver: Arc<PipeWireSnapshotReceiver>,
     stream_info: PortalStreamInfo,
 }
@@ -1378,7 +1373,7 @@ async fn invalidate_screencast_receiver(
     };
     if let Some(sc) = taken {
         sc.pw_receiver.stop();
-        close_portal_session(&sc.conn, &sc.session_path).await;
+        close_portal_session(&sc.session).await;
     }
 }
 
@@ -1407,98 +1402,89 @@ async fn connect_wlr_screencast() -> Result<WlrScreenCastState> {
 
 #[cfg(feature = "control")]
 async fn try_connect_wlr_screencast(saved_token: Option<&str>) -> Result<WlrScreenCastState> {
-    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, zbus::Connection::session())
+    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, ashpd::zbus::Connection::session())
         .await
         .context("timed out connecting to D-Bus session bus for ScreenCast")?
         .context("failed to connect to D-Bus session bus for ScreenCast")?;
 
-    let sc = Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, SCREENCAST_IFACE)
+    let sc = tokio::time::timeout(HANDSHAKE_TIMEOUT, Screencast::with_connection(conn))
         .await
+        .context("timed out creating ScreenCast portal proxy")?
         .context("failed to create ScreenCast portal proxy")?;
 
-    let create_token = next_portal_token("wlr_sc_req");
-    let session_token = next_portal_token("wlr_sc_sess");
-    let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
-    create_opts.insert("handle_token", Value::from(create_token.as_str()));
-    create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
-
-    let create_results = call_portal_request(
-        &conn,
-        &sc,
-        "CreateSession",
-        &(create_opts,),
-        &create_token,
-        HANDSHAKE_TIMEOUT,
-    )
-    .await?;
-
-    let session_handle_str = create_results
-        .get("session_handle")
-        .and_then(extract_string_value)
-        .context("ScreenCast.CreateSession did not return a session_handle")?;
-    let session_path = OwnedObjectPath::try_from(session_handle_str)
-        .context("invalid ScreenCast session_handle object path")?;
+    let session = tokio::time::timeout(HANDSHAKE_TIMEOUT, sc.create_session(Default::default()))
+        .await
+        .context("timed out calling ScreenCast.CreateSession")?
+        .context("ScreenCast.CreateSession failed")?;
 
     let init_res: Result<(PipeWireSnapshotReceiver, PortalStreamInfo)> = async {
-        let select_token = next_portal_token("wlr_sc_sel");
-        let mut select_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        select_opts.insert("handle_token", Value::from(select_token.as_str()));
-        select_opts.insert("types", Value::from(1u32)); // MONITOR
-        select_opts.insert("multiple", Value::from(false));
-        select_opts.insert("cursor_mode", Value::from(2u32)); // EMBEDDED
-        select_opts.insert("persist_mode", Value::from(PORTAL_PERSIST_UNTIL_REVOKED));
-        if let Some(tok) = saved_token {
-            select_opts.insert("restore_token", Value::from(tok));
-        }
-
-        call_portal_request(
-            &conn,
-            &sc,
-            "SelectSources",
-            &(&session_path, select_opts),
-            &select_token,
+        let select_sources_req = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
+            sc.select_sources(
+                &session,
+                SelectSourcesOptions::default()
+                    .set_sources(SourceType::MONITOR)
+                    .set_multiple(false)
+                    .set_cursor_mode(CursorMode::EMBEDDED)
+                    .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                    .set_restore_token(saved_token),
+            ),
         )
-        .await?;
+        .await
+        .context("timed out calling ScreenCast.SelectSources")?
+        .context("ScreenCast.SelectSources failed")?;
+        select_sources_req
+            .response()
+            .context("ScreenCast.SelectSources response failed")?;
 
-        let start_token = next_portal_token("wlr_sc_start");
-        let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        start_opts.insert("handle_token", Value::from(start_token.as_str()));
-
-        let start_results = call_portal_request(
-            &conn,
-            &sc,
-            "Start",
-            &(&session_path, "", start_opts),
-            &start_token,
+        let start_req = tokio::time::timeout(
             DEFAULT_PORTAL_START_TIMEOUT,
+            sc.start(&session, None, Default::default()),
         )
-        .await?;
+        .await
+        .context("timed out waiting for ScreenCast.Start portal dialog")?
+        .context("ScreenCast.Start request failed")?;
 
-        if let Some(new_token) = start_results
-            .get("restore_token")
-            .and_then(extract_string_value)
+        let start_response = start_req
+            .response()
+            .context("ScreenCast.Start response failed")?;
+
+        if let Some(new_token) = start_response
+            .restore_token()
             .filter(|t| !t.trim().is_empty())
             && let Some(path) = restore_token_path(WLR_SCREENCAST_TOKEN_FILE)
-            && let Err(err) = save_restore_token(&path, &new_token)
+            && let Err(err) = save_restore_token(&path, new_token)
         {
             tracing::debug!(error = %err, "failed to persist wlroots ScreenCast restore token");
         }
 
-        let info = start_results
-            .get("streams")
-            .and_then(parse_portal_streams)
+        let first_stream = start_response
+            .streams()
+            .first()
             .context("ScreenCast.Start did not return any streams")?;
+        let info = PortalStreamInfo {
+            node_id: first_stream.pipe_wire_node_id(),
+            logical_size: first_stream.size().and_then(|(w, h)| {
+                if w > 0 && h > 0 {
+                    Some((w as u32, h as u32))
+                } else {
+                    None
+                }
+            }),
+            position: first_stream.position(),
+            mapping_id: first_stream
+                .mapping_id()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        };
 
-        let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        let zfd: ZOwnedFd = tokio::time::timeout(
+        let pw_fd: OwnedFd = tokio::time::timeout(
             HANDSHAKE_TIMEOUT,
-            sc.call("OpenPipeWireRemote", &(&session_path, empty_opts)),
+            sc.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default()),
         )
         .await
         .context("timed out calling ScreenCast.OpenPipeWireRemote")?
         .context("ScreenCast.OpenPipeWireRemote failed")?;
-        let pw_fd: OwnedFd = zfd.into();
         let pw_receiver = PipeWireSnapshotReceiver::start(pw_fd, info.node_id)?;
         Ok((pw_receiver, info))
     }
@@ -1506,13 +1492,12 @@ async fn try_connect_wlr_screencast(saved_token: Option<&str>) -> Result<WlrScre
 
     match init_res {
         Ok((pw_receiver, stream_info)) => Ok(WlrScreenCastState {
-            conn,
-            session_path,
+            session,
             pw_receiver: Arc::new(pw_receiver),
             stream_info,
         }),
         Err(err) => {
-            close_portal_session(&conn, &session_path).await;
+            close_portal_session(&session).await;
             Err(err)
         }
     }

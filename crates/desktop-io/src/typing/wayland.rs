@@ -1,21 +1,26 @@
 //! Native Linux Wayland typing and control backend using `xdg-desktop-portal` v2
 //! (`org.freedesktop.portal.RemoteDesktop` + `ConnectToEIS` via `reis`, with optional `org.freedesktop.portal.Clipboard`).
 
-use std::collections::HashMap;
 use std::env;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use futures_util::StreamExt;
+use ashpd::desktop::clipboard::{Clipboard, SetSelectionOptions};
+use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions};
+#[cfg(feature = "control")]
+use ashpd::desktop::screencast::{
+    CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType, Stream,
+};
+use ashpd::desktop::{PersistMode, ResponseError, Session, SessionPortal};
+use futures_util::{Stream as FuturesStream, StreamExt};
 use tokio::runtime::Builder;
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
-use zbus::zvariant::{OwnedFd as ZOwnedFd, OwnedObjectPath, OwnedValue, Str, Value};
-use zbus::{Connection, Proxy};
 
 use crate::token_store::{clear_restore_token, load_restore_token, save_restore_token};
 use crate::typing::wayland_eis::{EisClient, PortalStreamInfo};
@@ -35,20 +40,6 @@ use crate::control::{
 };
 #[cfg(feature = "control")]
 use crate::screen::frame::encode_frame_jpeg;
-
-const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
-const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
-const REMOTE_DESKTOP_IFACE: &str = "org.freedesktop.portal.RemoteDesktop";
-const CLIPBOARD_IFACE: &str = "org.freedesktop.portal.Clipboard";
-const REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
-const SESSION_IFACE: &str = "org.freedesktop.portal.Session";
-
-const PORTAL_DEVICE_KEYBOARD: u32 = 1;
-#[cfg(feature = "control")]
-const PORTAL_DEVICE_POINTER: u32 = 2;
-#[cfg(feature = "control")]
-pub(crate) const SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
-pub(crate) const PORTAL_PERSIST_UNTIL_REVOKED: u32 = 2;
 
 pub(crate) const ADVERTISED_TEXT_MIMES: &[&str] = &[
     "text/plain;charset=utf-8",
@@ -82,8 +73,6 @@ const APP_STATE_DIR: &str = "gehihi-wibu";
 const TYPING_TOKEN_FILE_NAME: &str = "wayland_typing_restore_token";
 #[cfg(feature = "control")]
 const CONTROL_TOKEN_FILE_NAME: &str = "wayland_control_restore_token";
-
-static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn is_wayland_env(xdg_session_type: Option<&str>, wayland_display: Option<&str>) -> bool {
     let is_xdg_wayland = xdg_session_type
@@ -130,148 +119,25 @@ fn control_restore_token_path() -> Option<PathBuf> {
     restore_token_path(CONTROL_TOKEN_FILE_NAME)
 }
 
-fn expected_request_path(unique_name: &str, token: &str) -> String {
-    let sender = unique_name.trim_start_matches(':').replace('.', "_");
-    format!("/org/freedesktop/portal/desktop/request/{sender}/{token}")
-}
-
-pub(crate) fn next_portal_token(prefix: &str) -> String {
-    let seq = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let sanitized: String = prefix
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-        .collect();
-    format!("{sanitized}_{}_{seq}", std::process::id())
-}
-
-fn unwrap_value<'a>(mut val: &'a Value<'a>) -> &'a Value<'a> {
-    while let Value::Value(inner) = val {
-        val = inner.as_ref();
-    }
-    val
-}
-
-fn extract_bool_value(owned: &OwnedValue) -> bool {
-    let val: &Value<'_> = owned;
-    matches!(unwrap_value(val), Value::Bool(true))
-}
-
-pub(crate) fn extract_string_value(owned: &OwnedValue) -> Option<String> {
-    let val: &Value<'_> = owned;
-    match unwrap_value(val) {
-        Value::Str(s) => Some(s.as_str().to_string()),
-        Value::ObjectPath(p) => Some(p.as_str().to_string()),
-        _ => None,
-    }
-}
-
-fn extract_string_array(val: &Value<'_>) -> Option<Vec<String>> {
-    match unwrap_value(val) {
-        Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr.iter() {
-                if let Value::Str(s) = unwrap_value(item) {
-                    out.push(s.as_str().to_string());
-                }
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
-fn extract_portal_mime_types(owned: &OwnedValue) -> Vec<String> {
-    let val: &Value<'_> = owned;
-    match unwrap_value(val) {
-        Value::Structure(s) => s
-            .fields()
-            .first()
-            .and_then(extract_string_array)
-            .unwrap_or_default(),
-        other => extract_string_array(other).unwrap_or_default(),
-    }
-}
-
 #[cfg(feature = "control")]
-pub(crate) fn parse_portal_streams(owned: &OwnedValue) -> Option<PortalStreamInfo> {
-    let val: &Value<'_> = owned;
-    let Value::Array(arr) = unwrap_value(val) else {
-        return None;
-    };
-    let first = arr.iter().next()?;
-    let Value::Structure(s) = unwrap_value(first) else {
-        return None;
-    };
-    let fields = s.fields();
-    let node_id = match unwrap_value(fields.first()?) {
-        Value::U32(id) => *id,
-        _ => return None,
-    };
-
-    let (logical_size, position, mapping_id) = match fields.get(1).map(unwrap_value) {
-        Some(Value::Dict(dict)) => {
-            let logical_size = dict
-                .get::<Str<'_>, Value<'_>>(&Str::from("size"))
-                .ok()
-                .flatten()
-                .and_then(|size_val| {
-                    let Value::Structure(sz) = unwrap_value(&size_val) else {
-                        return None;
-                    };
-                    let sz_fields = sz.fields();
-                    let w = match unwrap_value(sz_fields.first()?) {
-                        Value::I32(v) if *v > 0 => *v as u32,
-                        Value::U32(v) if *v > 0 => *v,
-                        _ => return None,
-                    };
-                    let h = match unwrap_value(sz_fields.get(1)?) {
-                        Value::I32(v) if *v > 0 => *v as u32,
-                        Value::U32(v) if *v > 0 => *v,
-                        _ => return None,
-                    };
-                    Some((w, h))
-                });
-
-            let position = dict
-                .get::<Str<'_>, Value<'_>>(&Str::from("position"))
-                .ok()
-                .flatten()
-                .and_then(|pos_val| {
-                    let Value::Structure(pos) = unwrap_value(&pos_val) else {
-                        return None;
-                    };
-                    let pos_fields = pos.fields();
-                    let x = match unwrap_value(pos_fields.first()?) {
-                        Value::I32(v) => *v,
-                        _ => return None,
-                    };
-                    let y = match unwrap_value(pos_fields.get(1)?) {
-                        Value::I32(v) => *v,
-                        _ => return None,
-                    };
-                    Some((x, y))
-                });
-
-            let mapping_id = dict
-                .get::<Str<'_>, Value<'_>>(&Str::from("mapping_id"))
-                .ok()
-                .flatten()
-                .and_then(|mid_val| match unwrap_value(&mid_val) {
-                    Value::Str(s) if !s.as_str().is_empty() => Some(s.as_str().to_string()),
-                    _ => None,
-                });
-
-            (logical_size, position, mapping_id)
+fn stream_to_portal_info(stream: &Stream) -> PortalStreamInfo {
+    let logical_size = stream.size().and_then(|(w, h)| {
+        if w > 0 && h > 0 {
+            Some((w as u32, h as u32))
+        } else {
+            None
         }
-        _ => (None, None, None),
-    };
-
-    Some(PortalStreamInfo {
-        node_id,
+    });
+    let mapping_id = stream
+        .mapping_id()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    PortalStreamInfo {
+        node_id: stream.pipe_wire_node_id(),
         logical_size,
-        position,
+        position: stream.position(),
         mapping_id,
-    })
+    }
 }
 
 pub(crate) fn select_preferred_text_mime(available: &[String]) -> Option<&str> {
@@ -291,6 +157,16 @@ pub(crate) fn decode_clipboard_bytes(mime: &str, bytes: &[u8]) -> String {
         bytes.iter().map(|&b| char::from(b)).collect()
     } else {
         String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+pub(crate) fn encode_clipboard_bytes(mime: &str, text: &str) -> Vec<u8> {
+    if mime == "STRING" {
+        text.chars()
+            .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+            .collect()
+    } else {
+        text.as_bytes().to_vec()
     }
 }
 
@@ -387,6 +263,10 @@ enum PortalCommand {
         pressed: bool,
         reply: oneshot::Sender<Result<()>>,
     },
+    TypeTextUtf8 {
+        text: String,
+        reply: oneshot::Sender<Result<bool>>,
+    },
     #[cfg(feature = "control")]
     PointerMotionAbsolute {
         point: NormalizedPoint,
@@ -420,64 +300,12 @@ enum PortalCommand {
     Shutdown,
 }
 
-pub(crate) async fn call_portal_request(
-    conn: &Connection,
-    proxy: &Proxy<'_>,
-    method: &str,
-    body: &(impl serde::Serialize + zbus::zvariant::DynamicType),
-    handle_token: &str,
-    timeout: Duration,
-) -> Result<HashMap<String, OwnedValue>> {
-    let unique_name = conn
-        .unique_name()
-        .context("D-Bus session connection lacks a unique name")?;
-    let req_path = expected_request_path(unique_name.as_str(), handle_token);
-    let req_proxy = Proxy::new(conn, PORTAL_BUS, req_path.as_str(), REQUEST_IFACE)
+pub(crate) async fn close_portal_session<T: SessionPortal>(session: &Session<T>) {
+    if tokio::time::timeout(SESSION_CLOSE_TIMEOUT, session.close())
         .await
-        .with_context(|| format!("failed to create portal request proxy at {req_path}"))?;
-    let mut responses = req_proxy
-        .receive_signal("Response")
-        .await
-        .context("failed to subscribe to portal Request.Response")?;
-
-    let returned_path: OwnedObjectPath = tokio::time::timeout(timeout, proxy.call(method, body))
-        .await
-        .with_context(|| format!("timed out calling {method}"))?
-        .with_context(|| format!("portal call {method} failed"))?;
-
-    if returned_path.as_str() != req_path {
-        let actual_proxy = Proxy::new(conn, PORTAL_BUS, returned_path.as_str(), REQUEST_IFACE)
-            .await
-            .context("failed to create portal request proxy for returned path")?;
-        responses = actual_proxy
-            .receive_signal("Response")
-            .await
-            .context("failed to subscribe to returned portal Request.Response")?;
-    }
-
-    let msg = tokio::time::timeout(timeout, responses.next())
-        .await
-        .with_context(|| format!("timed out waiting for {method} portal response"))?
-        .with_context(|| format!("portal response stream ended for {method}"))?;
-
-    let (code, results): (u32, HashMap<String, OwnedValue>) = msg
-        .body()
-        .deserialize()
-        .with_context(|| format!("failed to deserialize {method} portal response"))?;
-
-    match code {
-        0 => Ok(results),
-        1 => bail!("Wayland portal request {method} was cancelled or denied by the user"),
-        other => bail!("Wayland portal request {method} failed with response code {other}"),
-    }
-}
-
-pub(crate) async fn close_portal_session(conn: &Connection, session_path: &OwnedObjectPath) {
-    if let Ok(session_proxy) = Proxy::new(conn, PORTAL_BUS, session_path.as_str(), SESSION_IFACE).await
+        .is_err()
     {
-        let _: std::result::Result<_, _> =
-            tokio::time::timeout(SESSION_CLOSE_TIMEOUT, session_proxy.call::<_, _, ()>("Close", &()))
-                .await;
+        tracing::warn!("timed out closing Wayland portal session");
     }
 }
 
@@ -487,23 +315,23 @@ struct ControlStreamState {
 }
 
 pub(crate) fn is_portal_cancelled_error(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}");
-    msg.contains("cancelled or denied")
+    err.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<ashpd::Error>(),
+            Some(ashpd::Error::Response(ResponseError::Cancelled))
+        )
+    })
 }
 
-struct PortalHandles {
-    conn: Connection,
-    session_path: OwnedObjectPath,
-    eis: EisClient,
-    clipboard: Proxy<'static>,
-    clipboard_enabled: bool,
-    owner_changed: Option<zbus::proxy::SignalStream<'static>>,
-    transfer_req: Option<zbus::proxy::SignalStream<'static>>,
+async fn run_portal_worker(
+    include_control: bool,
     #[cfg(feature = "control")]
-    control_stream: Option<ControlStreamState>,
-}
-
-async fn connect_portal_session(include_control: bool) -> Result<PortalHandles> {
+    ready_tx: std::sync::mpsc::SyncSender<Result<Option<ControlStreamState>>>,
+    #[cfg(not(feature = "control"))]
+    ready_tx: std::sync::mpsc::SyncSender<Result<()>>,
+    cmd_rx: mpsc::UnboundedReceiver<PortalCommand>,
+    alive: Arc<AtomicBool>,
+) {
     #[cfg(feature = "control")]
     let token_path = if include_control {
         control_restore_token_path()
@@ -514,9 +342,17 @@ async fn connect_portal_session(include_control: bool) -> Result<PortalHandles> 
     let token_path = typing_restore_token_path();
 
     let saved_token = token_path.as_ref().and_then(|p| load_restore_token(p));
-    match try_connect_portal_session(include_control, saved_token.as_deref()).await {
-        Ok(handles) => Ok(handles),
-        Err(err) => {
+    let retry_cmd_rx = match try_connect_and_run_portal(
+        include_control,
+        saved_token.as_deref(),
+        &ready_tx,
+        cmd_rx,
+        &alive,
+    )
+    .await
+    {
+        Ok(()) => return,
+        Err((err, cmd_rx)) => {
             if saved_token.is_some() && !is_portal_cancelled_error(&err) {
                 if let Some(ref path) = token_path {
                     clear_restore_token(path);
@@ -526,278 +362,525 @@ async fn connect_portal_session(include_control: bool) -> Result<PortalHandles> 
                     include_control,
                     "Wayland portal handshake with restore token failed; cleared stale token and retrying once"
                 );
-                return try_connect_portal_session(include_control, None).await;
+                Some(cmd_rx)
+            } else {
+                alive.store(false, Ordering::Release);
+                let _ = ready_tx.send(Err(err));
+                return;
             }
-            Err(err)
         }
-    }
-}
-
-async fn try_connect_portal_session(
-    include_control: bool,
-    saved_token: Option<&str>,
-) -> Result<PortalHandles> {
-    let conn = tokio::time::timeout(HANDSHAKE_TIMEOUT, Connection::session())
-        .await
-        .context("timed out connecting to D-Bus session bus")?
-        .context("failed to connect to D-Bus session bus")?;
-
-    let remote_desktop = Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE)
-        .await
-        .context("failed to create RemoteDesktop portal proxy")?;
-    let clipboard = Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, CLIPBOARD_IFACE)
-        .await
-        .context("failed to create Clipboard portal proxy")?;
-
-    #[cfg(feature = "control")]
-    let prefix = if include_control { "ctrl" } else { "typing" };
-    #[cfg(not(feature = "control"))]
-    let prefix = {
-        let _ = include_control;
-        "typing"
     };
 
-    let create_token = next_portal_token(&format!("{prefix}_req"));
-    let session_token = next_portal_token(&format!("{prefix}_sess"));
-    let mut create_opts: HashMap<&str, Value<'_>> = HashMap::new();
-    create_opts.insert("handle_token", Value::from(create_token.as_str()));
-    create_opts.insert("session_handle_token", Value::from(session_token.as_str()));
-
-    let create_results = call_portal_request(
-        &conn,
-        &remote_desktop,
-        "CreateSession",
-        &(create_opts,),
-        &create_token,
-        HANDSHAKE_TIMEOUT,
-    )
-    .await?;
-
-    let session_handle_str = create_results
-        .get("session_handle")
-        .and_then(extract_string_value)
-        .context("RemoteDesktop.CreateSession did not return a session_handle")?;
-    let session_path = OwnedObjectPath::try_from(session_handle_str)
-        .context("invalid RemoteDesktop session_handle object path")?;
-
-    struct InitHandles {
-        eis: EisClient,
-        clipboard_enabled: bool,
-        owner_changed: Option<zbus::proxy::SignalStream<'static>>,
-        transfer_req: Option<zbus::proxy::SignalStream<'static>>,
-        #[cfg(feature = "control")]
-        control_stream: Option<ControlStreamState>,
-    }
-
-    let init_res: Result<InitHandles> = async {
-        let select_token = next_portal_token(&format!("{prefix}_sel"));
-        #[cfg(feature = "control")]
-        let device_types = if include_control {
-            PORTAL_DEVICE_KEYBOARD | PORTAL_DEVICE_POINTER
-        } else {
-            PORTAL_DEVICE_KEYBOARD
-        };
-        #[cfg(not(feature = "control"))]
-        let device_types = PORTAL_DEVICE_KEYBOARD;
-
-        let mut select_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        select_opts.insert("handle_token", Value::from(select_token.as_str()));
-        select_opts.insert("types", Value::from(device_types));
-        select_opts.insert("persist_mode", Value::from(PORTAL_PERSIST_UNTIL_REVOKED));
-        if let Some(tok) = saved_token {
-            select_opts.insert("restore_token", Value::from(tok));
-        }
-
-        call_portal_request(
-            &conn,
-            &remote_desktop,
-            "SelectDevices",
-            &(&session_path, select_opts),
-            &select_token,
-            HANDSHAKE_TIMEOUT,
-        )
-        .await?;
-
-        #[cfg(feature = "control")]
-        let screencast_proxy = if include_control {
-            let sc = Proxy::new(&conn, PORTAL_BUS, PORTAL_PATH, SCREENCAST_IFACE)
-                .await
-                .context("failed to create ScreenCast portal proxy")?;
-            let sc_select_token = next_portal_token("ctrl_sc_sel");
-            let mut sc_select_opts: HashMap<&str, Value<'_>> = HashMap::new();
-            sc_select_opts.insert("handle_token", Value::from(sc_select_token.as_str()));
-            sc_select_opts.insert("types", Value::from(1u32)); // MONITOR
-            sc_select_opts.insert("multiple", Value::from(false));
-            sc_select_opts.insert("cursor_mode", Value::from(2u32)); // EMBEDDED
-            call_portal_request(
-                &conn,
-                &sc,
-                "SelectSources",
-                &(&session_path, sc_select_opts),
-                &sc_select_token,
-                HANDSHAKE_TIMEOUT,
-            )
-            .await?;
-            Some(sc)
-        } else {
-            None
-        };
-
-        let clip_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        let clipboard_requested = match tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            clipboard.call::<_, _, ()>("RequestClipboard", &(&session_path, clip_opts)),
-        )
-        .await
-        {
-            Ok(Ok(())) => true,
-            Ok(Err(err)) => {
-                tracing::warn!(
-                    error = %err,
-                    "Clipboard.RequestClipboard is not supported by the active portal; continuing without portal clipboard"
-                );
-                false
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "timed out calling Clipboard.RequestClipboard; continuing without portal clipboard"
-                );
-                false
-            }
-        };
-
-        let start_token = next_portal_token(&format!("{prefix}_start"));
-        let mut start_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        start_opts.insert("handle_token", Value::from(start_token.as_str()));
-
-        let start_results = call_portal_request(
-            &conn,
-            &remote_desktop,
-            "Start",
-            &(&session_path, "", start_opts),
-            &start_token,
-            DEFAULT_PORTAL_START_TIMEOUT,
-        )
-        .await?;
-
-        let clipboard_enabled = clipboard_requested
-            && start_results
-                .get("clipboard_enabled")
-                .is_some_and(extract_bool_value);
-        if !clipboard_enabled {
-            tracing::warn!(
-                clipboard_requested,
-                "Wayland portal clipboard is disabled for this session; keyboard/pointer input will continue without clipboard"
-            );
-        }
-
-        if let Some(new_token) = start_results
-            .get("restore_token")
-            .and_then(extract_string_value)
-            .filter(|t| !t.trim().is_empty())
-        {
-            #[cfg(feature = "control")]
-            let token_path = if include_control {
-                control_restore_token_path()
-            } else {
-                typing_restore_token_path()
-            };
-            #[cfg(not(feature = "control"))]
-            let token_path = typing_restore_token_path();
-
-            if let Some(path) = token_path
-                && let Err(err) = save_restore_token(&path, &new_token)
-            {
-                tracing::debug!(error = %err, "failed to persist Wayland restore token");
-            }
-        }
-
-        #[cfg(feature = "control")]
-        let (control_stream, stream_info) = if let Some(sc) = screencast_proxy {
-            let info = start_results
-                .get("streams")
-                .and_then(parse_portal_streams)
-                .context("RemoteDesktop.Start did not return any ScreenCast streams")?;
-
-            let empty_opts: HashMap<&str, Value<'_>> = HashMap::new();
-            let zfd: ZOwnedFd = tokio::time::timeout(
-                HANDSHAKE_TIMEOUT,
-                sc.call("OpenPipeWireRemote", &(&session_path, empty_opts)),
-            )
-            .await
-            .context("timed out calling ScreenCast.OpenPipeWireRemote")?
-            .context("ScreenCast.OpenPipeWireRemote failed")?;
-            let pw_fd: OwnedFd = zfd.into();
-            let pw_receiver = PipeWireSnapshotReceiver::start(pw_fd, info.node_id)?;
-            (Some(ControlStreamState { pw_receiver }), Some(info))
-        } else {
-            (None, None)
-        };
-        #[cfg(not(feature = "control"))]
-        let stream_info: Option<PortalStreamInfo> = None;
-
-        let eis_opts: HashMap<&str, Value<'_>> = HashMap::new();
-        let eis_zfd: ZOwnedFd = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            remote_desktop.call("ConnectToEIS", &(&session_path, eis_opts)),
-        )
-        .await
-        .context("timed out calling RemoteDesktop.ConnectToEIS")?
-        .context(
-            "RemoteDesktop.ConnectToEIS failed; compositor portal must support XDG RemoteDesktop Portal v2 with EIS",
-        )?;
-        let eis_fd: OwnedFd = eis_zfd.into();
-        let eis = EisClient::connect(eis_fd, include_control, stream_info, HANDSHAKE_TIMEOUT)
-            .await
-            .context("failed to establish EIS input session")?;
-
-        let (owner_changed, transfer_req) = if clipboard_enabled {
-            let oc = clipboard
-                .receive_signal("SelectionOwnerChanged")
-                .await
-                .context("failed to subscribe to Clipboard.SelectionOwnerChanged")?;
-            let tr = clipboard
-                .receive_signal("SelectionTransfer")
-                .await
-                .context("failed to subscribe to Clipboard.SelectionTransfer")?;
-            (Some(oc), Some(tr))
-        } else {
-            (None, None)
-        };
-
-        Ok(InitHandles {
-            eis,
-            clipboard_enabled,
-            owner_changed,
-            transfer_req,
-            #[cfg(feature = "control")]
-            control_stream,
-        })
-    }
-    .await;
-
-    match init_res {
-        Ok(init) => Ok(PortalHandles {
-            conn,
-            session_path,
-            eis: init.eis,
-            clipboard,
-            clipboard_enabled: init.clipboard_enabled,
-            owner_changed: init.owner_changed,
-            transfer_req: init.transfer_req,
-            #[cfg(feature = "control")]
-            control_stream: init.control_stream,
-        }),
-        Err(err) => {
-            close_portal_session(&conn, &session_path).await;
-            Err(err)
-        }
+    if let Some(cmd_rx) = retry_cmd_rx
+        && let Err((err, _)) =
+            try_connect_and_run_portal(include_control, None, &ready_tx, cmd_rx, &alive).await
+    {
+        alive.store(false, Ordering::Release);
+        let _ = ready_tx.send(Err(err));
     }
 }
 
-fn advertised_mime_value() -> Value<'static> {
-    let items: Vec<Str<'static>> = ADVERTISED_TEXT_MIMES.iter().map(|&m| Str::from(m)).collect();
-    Value::from(items)
+/// Extract the exact D-Bus object path from an `ashpd::desktop::Session` via its
+/// `serde::Serialize` impl (which delegates directly to `ObjectPath::serialize`).
+fn session_object_path<T: SessionPortal>(session: &Session<T>) -> Option<String> {
+    struct PathCapture;
+    #[derive(Debug)]
+    struct CaptureError;
+    impl std::fmt::Display for CaptureError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unexpected non-string serialization for Session object path")
+        }
+    }
+    impl std::error::Error for CaptureError {}
+    impl serde::ser::Error for CaptureError {
+        fn custom<M: std::fmt::Display>(_msg: M) -> Self {
+            Self
+        }
+    }
+    impl serde::Serializer for PathCapture {
+        type Ok = String;
+        type Error = CaptureError;
+        type SerializeSeq = serde::ser::Impossible<String, CaptureError>;
+        type SerializeTuple = serde::ser::Impossible<String, CaptureError>;
+        type SerializeTupleStruct = serde::ser::Impossible<String, CaptureError>;
+        type SerializeTupleVariant = serde::ser::Impossible<String, CaptureError>;
+        type SerializeMap = serde::ser::Impossible<String, CaptureError>;
+        type SerializeStruct = serde::ser::Impossible<String, CaptureError>;
+        type SerializeStructVariant = serde::ser::Impossible<String, CaptureError>;
+
+        fn serialize_str(self, v: &str) -> std::result::Result<String, CaptureError> {
+            Ok(v.to_string())
+        }
+        fn serialize_bool(self, _v: bool) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_i8(self, _v: i8) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_i16(self, _v: i16) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_i32(self, _v: i32) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_i64(self, _v: i64) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_u8(self, _v: u8) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_u16(self, _v: u16) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_u32(self, _v: u32) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_u64(self, _v: u64) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_f32(self, _v: f32) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_f64(self, _v: f64) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_char(self, _v: char) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_bytes(self, _v: &[u8]) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_none(self) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_some<V: ?Sized + serde::Serialize>(self, _v: &V) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_unit(self) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_unit_struct(self, _name: &'static str) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_unit_variant(self, _name: &'static str, _idx: u32, _var: &'static str) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_newtype_struct<V: ?Sized + serde::Serialize>(self, _name: &'static str, v: &V) -> std::result::Result<String, CaptureError> { v.serialize(self) }
+        fn serialize_newtype_variant<V: ?Sized + serde::Serialize>(self, _name: &'static str, _idx: u32, _var: &'static str, _v: &V) -> std::result::Result<String, CaptureError> { Err(CaptureError) }
+        fn serialize_seq(self, _len: Option<usize>) -> std::result::Result<Self::SerializeSeq, CaptureError> { Err(CaptureError) }
+        fn serialize_tuple(self, _len: usize) -> std::result::Result<Self::SerializeTuple, CaptureError> { Err(CaptureError) }
+        fn serialize_tuple_struct(self, _name: &'static str, _len: usize) -> std::result::Result<Self::SerializeTupleStruct, CaptureError> { Err(CaptureError) }
+        fn serialize_tuple_variant(self, _name: &'static str, _idx: u32, _var: &'static str, _len: usize) -> std::result::Result<Self::SerializeTupleVariant, CaptureError> { Err(CaptureError) }
+        fn serialize_map(self, _len: Option<usize>) -> std::result::Result<Self::SerializeMap, CaptureError> { Err(CaptureError) }
+        fn serialize_struct(self, _name: &'static str, _len: usize) -> std::result::Result<Self::SerializeStruct, CaptureError> { Err(CaptureError) }
+        fn serialize_struct_variant(self, _name: &'static str, _idx: u32, _var: &'static str, _len: usize) -> std::result::Result<Self::SerializeStructVariant, CaptureError> { Err(CaptureError) }
+    }
+    serde::Serialize::serialize(session, PathCapture).ok()
+}
+
+async fn try_connect_and_run_portal(
+    include_control: bool,
+    saved_token: Option<&str>,
+    #[cfg(feature = "control")]
+    ready_tx: &std::sync::mpsc::SyncSender<Result<Option<ControlStreamState>>>,
+    #[cfg(not(feature = "control"))]
+    ready_tx: &std::sync::mpsc::SyncSender<Result<()>>,
+    cmd_rx: mpsc::UnboundedReceiver<PortalCommand>,
+    alive: &Arc<AtomicBool>,
+) -> std::result::Result<(), (anyhow::Error, mpsc::UnboundedReceiver<PortalCommand>)> {
+    macro_rules! try_or_return {
+        ($expr:expr) => {
+            match $expr {
+                Ok(val) => val,
+                Err(err) => return Err((err, cmd_rx)),
+            }
+        };
+    }
+
+    let conn = try_or_return!(
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, ashpd::zbus::Connection::session())
+            .await
+            .context("timed out connecting to D-Bus session bus")
+            .and_then(|r| r.context("failed to connect to D-Bus session bus"))
+    );
+
+    let remote_desktop = try_or_return!(
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            RemoteDesktop::with_connection(conn.clone()),
+        )
+        .await
+        .context("timed out creating RemoteDesktop portal proxy")
+        .and_then(|r| r.context("failed to create RemoteDesktop portal proxy"))
+    );
+
+    let clipboard = Arc::new(try_or_return!(
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, Clipboard::with_connection(conn.clone()))
+            .await
+            .context("timed out creating Clipboard portal proxy")
+            .and_then(|r| r.context("failed to create Clipboard portal proxy"))
+    ));
+
+    #[cfg(feature = "control")]
+    let screencast = if include_control {
+        Some(try_or_return!(
+            tokio::time::timeout(HANDSHAKE_TIMEOUT, Screencast::with_connection(conn.clone()))
+                .await
+                .context("timed out creating ScreenCast portal proxy")
+                .and_then(|r| r.context("failed to create ScreenCast portal proxy"))
+        ))
+    } else {
+        None
+    };
+
+    let session = Arc::new(try_or_return!(
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            remote_desktop.create_session(Default::default()),
+        )
+        .await
+        .context("timed out calling RemoteDesktop.CreateSession")
+        .and_then(|r| r.context("RemoteDesktop.CreateSession failed"))
+    ));
+
+    macro_rules! try_or_close {
+        ($expr:expr) => {
+            match $expr {
+                Ok(val) => val,
+                Err(err) => {
+                    close_portal_session(&session).await;
+                    return Err((err, cmd_rx));
+                }
+            }
+        };
+    }
+
+    // Subscribe to Session.Closed right after creating the session so no early close is missed.
+    let mut session_closed = Box::pin(try_or_close!(
+        session
+            .receive_closed()
+            .await
+            .context("failed to subscribe to Session.Closed")
+    ));
+
+    #[cfg(feature = "control")]
+    let device_types = if include_control {
+        DeviceType::KEYBOARD | DeviceType::POINTER
+    } else {
+        DeviceType::KEYBOARD
+    };
+    #[cfg(not(feature = "control"))]
+    let device_types = DeviceType::KEYBOARD;
+
+    let select_devices_req = try_or_close!(
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            remote_desktop.select_devices(
+                &session,
+                SelectDevicesOptions::default()
+                    .set_devices(device_types)
+                    .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                    .set_restore_token(saved_token),
+            ),
+        )
+        .await
+        .context("timed out calling RemoteDesktop.SelectDevices")
+        .and_then(|r| r.context("RemoteDesktop.SelectDevices failed"))
+    );
+    try_or_close!(
+        select_devices_req
+            .response()
+            .context("RemoteDesktop.SelectDevices response failed")
+    );
+
+    #[cfg(feature = "control")]
+    if let Some(ref sc) = screencast {
+        let select_sources_req = try_or_close!(
+            tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                sc.select_sources(
+                    &session,
+                    SelectSourcesOptions::default()
+                        .set_sources(SourceType::MONITOR)
+                        .set_multiple(false)
+                        .set_cursor_mode(CursorMode::EMBEDDED),
+                ),
+            )
+            .await
+            .context("timed out calling ScreenCast.SelectSources")
+            .and_then(|r| r.context("ScreenCast.SelectSources failed"))
+        );
+        try_or_close!(
+            select_sources_req
+                .response()
+                .context("ScreenCast.SelectSources response failed")
+        );
+    }
+
+    let clipboard_requested = match tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        clipboard.request(&session, Default::default()),
+    )
+    .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                error = %err,
+                "Clipboard.RequestClipboard is not supported by the active portal; continuing without portal clipboard"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                "timed out calling Clipboard.RequestClipboard; continuing without portal clipboard"
+            );
+            false
+        }
+    };
+
+    // Subscribe to clipboard signals BEFORE calling Start so no initial SelectionOwnerChanged is missed.
+    let (mut owner_changed, mut transfer_req) = if clipboard_requested {
+        let oc = Box::pin(try_or_close!(
+            clipboard
+                .receive_selection_owner_changed::<RemoteDesktop>()
+                .await
+                .context("failed to subscribe to Clipboard.SelectionOwnerChanged")
+        ));
+        let tr = Box::pin(try_or_close!(
+            clipboard
+                .receive_selection_transfer::<RemoteDesktop>()
+                .await
+                .context("failed to subscribe to Clipboard.SelectionTransfer")
+        ));
+        (Some(oc), Some(tr))
+    } else {
+        (None, None)
+    };
+
+    let start_req = try_or_close!(
+        tokio::time::timeout(
+            DEFAULT_PORTAL_START_TIMEOUT,
+            remote_desktop.start(&session, None, Default::default()),
+        )
+        .await
+        .context("timed out waiting for RemoteDesktop.Start portal dialog")
+        .and_then(|r| r.context("RemoteDesktop.Start request failed"))
+    );
+
+    let start_response = try_or_close!(
+        start_req
+            .response()
+            .context("RemoteDesktop.Start response failed")
+    );
+
+    let clipboard_enabled = clipboard_requested && start_response.is_clipboard_enabled();
+    if !clipboard_enabled {
+        owner_changed = None;
+        transfer_req = None;
+        tracing::warn!(
+            clipboard_requested,
+            "Wayland portal clipboard is disabled for this session; keyboard/pointer input will continue without clipboard"
+        );
+    }
+
+    if let Some(new_token) = start_response
+        .restore_token()
+        .filter(|t| !t.trim().is_empty())
+    {
+        #[cfg(feature = "control")]
+        let token_path = if include_control {
+            control_restore_token_path()
+        } else {
+            typing_restore_token_path()
+        };
+        #[cfg(not(feature = "control"))]
+        let token_path = typing_restore_token_path();
+
+        if let Some(path) = token_path
+            && let Err(err) = save_restore_token(&path, new_token)
+        {
+            tracing::debug!(error = %err, "failed to persist Wayland restore token");
+        }
+    }
+
+    #[cfg(feature = "control")]
+    let (control_stream, stream_info) = if let Some(sc) = screencast {
+        let first_stream = try_or_close!(
+            start_response
+                .streams()
+                .first()
+                .context("RemoteDesktop.Start did not return any ScreenCast streams")
+        );
+        let info = stream_to_portal_info(first_stream);
+
+        let pw_fd: OwnedFd = try_or_close!(
+            tokio::time::timeout(
+                HANDSHAKE_TIMEOUT,
+                sc.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default()),
+            )
+            .await
+            .context("timed out calling ScreenCast.OpenPipeWireRemote")
+            .and_then(|r| r.context("ScreenCast.OpenPipeWireRemote failed"))
+        );
+        let pw_receiver = try_or_close!(PipeWireSnapshotReceiver::start(pw_fd, info.node_id));
+        (Some(ControlStreamState { pw_receiver }), Some(info))
+    } else {
+        (None, None)
+    };
+    #[cfg(not(feature = "control"))]
+    let stream_info: Option<PortalStreamInfo> = None;
+
+    let eis_fd: OwnedFd = try_or_close!(
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            remote_desktop.connect_to_eis(&session, Default::default()),
+        )
+        .await
+        .context("timed out calling RemoteDesktop.ConnectToEIS")
+        .and_then(|r| r.context(
+            "RemoteDesktop.ConnectToEIS failed; compositor portal must support XDG RemoteDesktop Portal v2 with EIS",
+        ))
+    );
+    let mut eis = try_or_close!(
+        EisClient::connect(eis_fd, include_control, stream_info, HANDSHAKE_TIMEOUT)
+            .await
+            .context("failed to establish EIS input session")
+    );
+
+    let session_path = try_or_close!(
+        session_object_path(&session)
+            .context("failed to extract D-Bus object path from RemoteDesktop session")
+    );
+
+    #[cfg(feature = "control")]
+    let _ = ready_tx.send(Ok(control_stream));
+    #[cfg(not(feature = "control"))]
+    let _ = ready_tx.send(Ok(()));
+
+    let state = Arc::new(AsyncMutex::new(ClipboardState::default()));
+    let mut cmd_rx = cmd_rx;
+
+    loop {
+        tokio::select! {
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else {
+                    break;
+                };
+                match cmd {
+                    PortalCommand::KeyboardKeycode { keycode, pressed, reply } => {
+                        let res = eis.send_key(keycode, pressed);
+                        let _ = reply.send(res);
+                    }
+                    PortalCommand::TypeTextUtf8 { text, reply } => {
+                        let res = eis.send_text_utf8(&text);
+                        let _ = reply.send(res);
+                    }
+                    #[cfg(feature = "control")]
+                    PortalCommand::PointerMotionAbsolute { point, reply } => {
+                        let res = eis.send_pointer_motion_absolute(point);
+                        let _ = reply.send(res);
+                    }
+                    #[cfg(feature = "control")]
+                    PortalCommand::PointerButton { button, pressed, reply } => {
+                        let res = eis.send_pointer_button(button, pressed);
+                        let _ = reply.send(res);
+                    }
+                    #[cfg(feature = "control")]
+                    PortalCommand::PointerScrollDiscrete { direction, ticks, reply } => {
+                        let res = eis.send_pointer_scroll_discrete(direction, ticks);
+                        let _ = reply.send(res);
+                    }
+                    PortalCommand::ClipboardGetText { timeout, reply } => {
+                        if !clipboard_enabled {
+                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
+                            continue;
+                        }
+                        let clipboard = Arc::clone(&clipboard);
+                        let session = Arc::clone(&session);
+                        let state = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let res = handle_clipboard_get_text(clipboard, session, state, timeout).await;
+                            let _ = reply.send(res);
+                        });
+                    }
+                    PortalCommand::ClipboardSetText { text, timeout, reply } => {
+                        if !clipboard_enabled {
+                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
+                            continue;
+                        }
+                        let prev_state = {
+                            let mut guard = state.lock().await;
+                            let prev = (guard.owned_text.clone(), guard.session_is_owner, guard.available_mimes.clone());
+                            guard.owned_text = Some(text);
+                            guard.session_is_owner = true;
+                            guard.available_mimes = ADVERTISED_TEXT_MIMES.iter().map(|&m| m.to_string()).collect();
+                            prev
+                        };
+
+                        let res = tokio::time::timeout(
+                            timeout,
+                            clipboard.set_selection(
+                                &session,
+                                SetSelectionOptions::default().set_mime_types(ADVERTISED_TEXT_MIMES),
+                            ),
+                        )
+                        .await
+                        .context("timed out calling Clipboard.SetSelection")
+                        .and_then(|r| r.context("Clipboard.SetSelection failed"));
+
+                        if res.is_err() {
+                            let mut guard = state.lock().await;
+                            guard.owned_text = prev_state.0;
+                            guard.session_is_owner = prev_state.1;
+                            guard.available_mimes = prev_state.2;
+                        }
+                        let _ = reply.send(res);
+                    }
+                    PortalCommand::ClipboardClear { timeout, reply } => {
+                        if !clipboard_enabled {
+                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
+                            continue;
+                        }
+                        {
+                            let mut guard = state.lock().await;
+                            guard.owned_text = None;
+                            guard.session_is_owner = false;
+                            guard.available_mimes.clear();
+                        }
+
+                        let res = tokio::time::timeout(
+                            timeout,
+                            clipboard.set_selection(
+                                &session,
+                                SetSelectionOptions::default().set_mime_types(&[]),
+                            ),
+                        )
+                        .await
+                        .context("timed out clearing Clipboard.SetSelection")
+                        .and_then(|r| r.context("Clipboard.SetSelection clear failed"));
+                        let _ = reply.send(res);
+                    }
+                    PortalCommand::Shutdown => {
+                        break;
+                    }
+                }
+            }
+            closed = session_closed.next() => {
+                tracing::info!(
+                    has_details = closed.is_some(),
+                    "Wayland RemoteDesktop portal session was closed by the compositor/user"
+                );
+                break;
+            }
+            eis_res = eis.next_event_and_handle() => {
+                if let Err(err) = eis_res {
+                    tracing::warn!(error = %err, "Wayland EIS event stream terminated");
+                    break;
+                }
+            }
+            sig = next_optional_signal(&mut owner_changed) => {
+                let Some((sig_session, details)) = sig else {
+                    break;
+                };
+                if session_object_path(&sig_session).as_deref() == Some(session_path.as_str()) {
+                    let is_owner = details.session_is_owner().unwrap_or(false);
+                    let mimes = details.mime_types().to_vec();
+                    let mut guard = state.lock().await;
+                    guard.session_is_owner = is_owner;
+                    guard.available_mimes = mimes;
+                    if !is_owner {
+                        guard.owned_text = None;
+                    }
+                }
+            }
+            sig = next_optional_signal(&mut transfer_req) => {
+                let Some((sig_session, mime_type, serial)) = sig else {
+                    break;
+                };
+                if session_object_path(&sig_session).as_deref() == Some(session_path.as_str()) {
+                    let clipboard = Arc::clone(&clipboard);
+                    let session = Arc::clone(&session);
+                    let state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        handle_selection_transfer(clipboard, session, state, mime_type, serial).await;
+                    });
+                }
+            }
+        }
+    }
+
+    drop(session_closed);
+    drop(owner_changed);
+    drop(transfer_req);
+    eis.shutdown();
+    alive.store(false, Ordering::Release);
+    close_portal_session(&session).await;
+    Ok(())
 }
 
 fn resolve_clipboard_read_candidates(available_mimes: &[String]) -> Option<(bool, Vec<String>)> {
@@ -812,8 +895,8 @@ fn resolve_clipboard_read_candidates(available_mimes: &[String]) -> Option<(bool
 }
 
 async fn handle_clipboard_get_text(
-    clipboard: Proxy<'static>,
-    session_path: OwnedObjectPath,
+    clipboard: Arc<Clipboard>,
+    session: Arc<Session<RemoteDesktop>>,
     state: Arc<AsyncMutex<ClipboardState>>,
     timeout: Duration,
 ) -> Result<Option<String>> {
@@ -829,8 +912,7 @@ async fn handle_clipboard_get_text(
     };
 
     for mime in candidates {
-        let args = (&session_path, mime.as_str());
-        let call = clipboard.call::<_, _, ZOwnedFd>("SelectionRead", &args);
+        let call = clipboard.selection_read(&session, mime.as_str());
         let Ok(res) = tokio::time::timeout(timeout, call).await else {
             bail!("timed out calling Clipboard.SelectionRead");
         };
@@ -858,8 +940,8 @@ async fn handle_clipboard_get_text(
 }
 
 async fn handle_selection_transfer(
-    clipboard: Proxy<'static>,
-    session_path: OwnedObjectPath,
+    clipboard: Arc<Clipboard>,
+    session: Arc<Session<RemoteDesktop>>,
     state: Arc<AsyncMutex<ClipboardState>>,
     mime_type: String,
     serial: u32,
@@ -876,7 +958,7 @@ async fn handle_selection_transfer(
     let Some(text) = payload_opt else {
         let _: std::result::Result<_, _> = tokio::time::timeout(
             SELECTION_WRITE_DONE_TIMEOUT,
-            clipboard.call::<_, _, ()>("SelectionWriteDone", &(&session_path, serial, false)),
+            clipboard.selection_write_done(&session, serial, false),
         )
         .await;
         return;
@@ -884,14 +966,15 @@ async fn handle_selection_transfer(
 
     let write_res = tokio::time::timeout(
         TRANSFER_WRITE_TIMEOUT,
-        clipboard.call::<_, _, ZOwnedFd>("SelectionWrite", &(&session_path, serial)),
+        clipboard.selection_write(&session, serial),
     )
     .await;
 
     let success = match write_res {
         Ok(Ok(zfd)) => {
             let std_fd: OwnedFd = zfd.into();
-            write_owned_fd_with_timeout(std_fd, text.into_bytes(), TRANSFER_WRITE_TIMEOUT)
+            let encoded = encode_clipboard_bytes(&mime_type, &text);
+            write_owned_fd_with_timeout(std_fd, encoded, TRANSFER_WRITE_TIMEOUT)
                 .await
                 .is_ok()
         }
@@ -900,170 +983,16 @@ async fn handle_selection_transfer(
 
     let _: std::result::Result<_, _> = tokio::time::timeout(
         SELECTION_WRITE_DONE_TIMEOUT,
-        clipboard.call::<_, _, ()>("SelectionWriteDone", &(&session_path, serial, success)),
+        clipboard.selection_write_done(&session, serial, success),
     )
     .await;
 }
 
-async fn next_optional_signal(
-    stream: &mut Option<zbus::proxy::SignalStream<'static>>,
-) -> Option<zbus::Message> {
+async fn next_optional_signal<S: FuturesStream>(stream: &mut Option<Pin<Box<S>>>) -> Option<S::Item> {
     match stream {
         Some(s) => s.next().await,
         None => std::future::pending().await,
     }
-}
-
-async fn run_portal_loop(
-    mut handles: PortalHandles,
-    mut cmd_rx: mpsc::UnboundedReceiver<PortalCommand>,
-    alive: Arc<AtomicBool>,
-) {
-    let state = Arc::new(AsyncMutex::new(ClipboardState::default()));
-
-    loop {
-        tokio::select! {
-            cmd = cmd_rx.recv() => {
-                let Some(cmd) = cmd else {
-                    break;
-                };
-                match cmd {
-                    PortalCommand::KeyboardKeycode { keycode, pressed, reply } => {
-                        let res = handles.eis.send_key(keycode, pressed);
-                        let _ = reply.send(res);
-                    }
-                    #[cfg(feature = "control")]
-                    PortalCommand::PointerMotionAbsolute { point, reply } => {
-                        let res = handles.eis.send_pointer_motion_absolute(point);
-                        let _ = reply.send(res);
-                    }
-                    #[cfg(feature = "control")]
-                    PortalCommand::PointerButton { button, pressed, reply } => {
-                        let res = handles.eis.send_pointer_button(button, pressed);
-                        let _ = reply.send(res);
-                    }
-                    #[cfg(feature = "control")]
-                    PortalCommand::PointerScrollDiscrete { direction, ticks, reply } => {
-                        let res = handles.eis.send_pointer_scroll_discrete(direction, ticks);
-                        let _ = reply.send(res);
-                    }
-                    PortalCommand::ClipboardGetText { timeout, reply } => {
-                        if !handles.clipboard_enabled {
-                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
-                            continue;
-                        }
-                        let clipboard = handles.clipboard.clone();
-                        let session_path = handles.session_path.clone();
-                        let state = Arc::clone(&state);
-                        tokio::spawn(async move {
-                            let res = handle_clipboard_get_text(clipboard, session_path, state, timeout).await;
-                            let _ = reply.send(res);
-                        });
-                    }
-                    PortalCommand::ClipboardSetText { text, timeout, reply } => {
-                        if !handles.clipboard_enabled {
-                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
-                            continue;
-                        }
-                        let prev_state = {
-                            let mut guard = state.lock().await;
-                            let prev = (guard.owned_text.clone(), guard.session_is_owner, guard.available_mimes.clone());
-                            guard.owned_text = Some(text);
-                            guard.session_is_owner = true;
-                            guard.available_mimes = ADVERTISED_TEXT_MIMES.iter().map(|&m| m.to_string()).collect();
-                            prev
-                        };
-
-                        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-                        opts.insert("mime_types", advertised_mime_value());
-                        let res = tokio::time::timeout(
-                            timeout,
-                            handles.clipboard.call::<_, _, ()>("SetSelection", &(&handles.session_path, opts)),
-                        )
-                        .await
-                        .context("timed out calling Clipboard.SetSelection")
-                        .and_then(|r| r.context("Clipboard.SetSelection failed"));
-
-                        if res.is_err() {
-                            let mut guard = state.lock().await;
-                            guard.owned_text = prev_state.0;
-                            guard.session_is_owner = prev_state.1;
-                            guard.available_mimes = prev_state.2;
-                        }
-                        let _ = reply.send(res);
-                    }
-                    PortalCommand::ClipboardClear { timeout, reply } => {
-                        if !handles.clipboard_enabled {
-                            let _ = reply.send(Err(anyhow!("{CLIPBOARD_UNSUPPORTED_MSG}")));
-                            continue;
-                        }
-                        {
-                            let mut guard = state.lock().await;
-                            guard.owned_text = None;
-                            guard.session_is_owner = false;
-                            guard.available_mimes.clear();
-                        }
-
-                        let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-                        opts.insert("mime_types", Value::from(Vec::<Str<'_>>::new()));
-                        let res = tokio::time::timeout(
-                            timeout,
-                            handles.clipboard.call::<_, _, ()>("SetSelection", &(&handles.session_path, opts)),
-                        )
-                        .await
-                        .context("timed out clearing Clipboard.SetSelection")
-                        .and_then(|r| r.context("Clipboard.SetSelection clear failed"));
-                        let _ = reply.send(res);
-                    }
-                    PortalCommand::Shutdown => {
-                        break;
-                    }
-                }
-            }
-            eis_res = handles.eis.next_event_and_handle() => {
-                if let Err(err) = eis_res {
-                    tracing::warn!(error = %err, "Wayland EIS event stream terminated");
-                    break;
-                }
-            }
-            sig = next_optional_signal(&mut handles.owner_changed) => {
-                let Some(msg) = sig else {
-                    break;
-                };
-                if let Ok((sig_session, opts)) = msg.body().deserialize::<(OwnedObjectPath, HashMap<String, OwnedValue>)>()
-                    && sig_session == handles.session_path
-                {
-                    let is_owner = opts.get("session_is_owner").is_some_and(extract_bool_value);
-                    let mimes = opts.get("mime_types").map(extract_portal_mime_types).unwrap_or_default();
-                    let mut guard = state.lock().await;
-                    guard.session_is_owner = is_owner;
-                    guard.available_mimes = mimes;
-                    if !is_owner {
-                        guard.owned_text = None;
-                    }
-                }
-            }
-            sig = next_optional_signal(&mut handles.transfer_req) => {
-                let Some(msg) = sig else {
-                    break;
-                };
-                if let Ok((sig_session, mime_type, serial)) = msg.body().deserialize::<(OwnedObjectPath, String, u32)>()
-                    && sig_session == handles.session_path
-                {
-                    let clipboard = handles.clipboard.clone();
-                    let session_path = handles.session_path.clone();
-                    let state = Arc::clone(&state);
-                    tokio::spawn(async move {
-                        handle_selection_transfer(clipboard, session_path, state, mime_type, serial).await;
-                    });
-                }
-            }
-        }
-    }
-
-    handles.eis.shutdown();
-    alive.store(false, Ordering::Release);
-    close_portal_session(&handles.conn, &handles.session_path).await;
 }
 
 /// Active Wayland `xdg-desktop-portal` session actor backing clipboard, keyboard,
@@ -1118,22 +1047,7 @@ impl WaylandPortalSession {
                 };
 
                 rt.block_on(async move {
-                    match connect_portal_session(include_control).await {
-                        #[allow(unused_mut)]
-                        Ok(mut handles) => {
-                            #[cfg(feature = "control")]
-                            let control_stream = handles.control_stream.take();
-                            #[cfg(feature = "control")]
-                            let _ = ready_tx.send(Ok(control_stream));
-                            #[cfg(not(feature = "control"))]
-                            let _ = ready_tx.send(Ok(()));
-                            run_portal_loop(handles, cmd_rx, alive_worker).await;
-                        }
-                        Err(err) => {
-                            alive_worker.store(false, Ordering::Release);
-                            let _ = ready_tx.send(Err(err));
-                        }
-                    }
+                    run_portal_worker(include_control, ready_tx, cmd_rx, alive_worker).await;
                 });
             })
             .context("failed to spawn wayland portal thread")?;
@@ -1193,6 +1107,24 @@ impl WaylandPortalSession {
         reply_rx
             .blocking_recv()
             .context("Wayland portal session dropped keyboard reply")?
+    }
+
+    /// Opportunistically inject UTF-8 text via EIS `ei_text.utf8`.
+    /// Returns `Ok(true)` if handled, or `Ok(false)` if the compositor did not advertise `ei::Text`.
+    pub fn try_type_text_utf8(&self, text: &str) -> Result<bool> {
+        if !self.is_alive() {
+            bail!("Wayland portal session is no longer active");
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.cmd_tx
+            .send(PortalCommand::TypeTextUtf8 {
+                text: text.to_string(),
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("Wayland portal session channel closed"))?;
+        reply_rx
+            .blocking_recv()
+            .context("Wayland portal session dropped text utf8 reply")?
     }
 
     #[cfg(feature = "control")]
@@ -1607,13 +1539,23 @@ impl Default for LazyWaylandInput {
 
 impl TextTyper for LazyWaylandInput {
     fn type_text(&self, text: &str, paste_shortcut: PasteShortcut) -> Result<TypeTextResult> {
-        validate_printable_text(text)?;
+        let chars_typed = validate_printable_text(text)?;
 
         if !is_native_wayland() {
             bail!("Text typing on Linux is only supported on native Wayland (X11 is not supported)");
         }
 
         let session = self.get_or_connect_session()?;
+        if let WaylandSessionBackend::Portal(ref portal) = session {
+            match portal.try_type_text_utf8(text) {
+                Ok(true) => return Ok(TypeTextResult { chars_typed }),
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::debug!(error = %err, "EIS TextUtf8 failed; falling back to clipboard paste");
+                }
+            }
+        }
+
         let typer = ClipboardPasteTyper::with_delay(
             session.as_clipboard(),
             session.as_keyboard(),
@@ -1756,13 +1698,23 @@ impl Default for LazyWaylandControl {
 #[cfg(feature = "control")]
 impl TextTyper for LazyWaylandControl {
     fn type_text(&self, text: &str, paste_shortcut: PasteShortcut) -> Result<TypeTextResult> {
-        validate_printable_text(text)?;
+        let chars_typed = validate_printable_text(text)?;
 
         if !is_native_wayland() {
             bail!("Text typing on Linux is only supported on native Wayland (X11 is not supported)");
         }
 
         let session = self.get_or_connect_session()?;
+        if let WaylandSessionBackend::Portal(ref portal) = session {
+            match portal.try_type_text_utf8(text) {
+                Ok(true) => return Ok(TypeTextResult { chars_typed }),
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::debug!(error = %err, "EIS TextUtf8 failed; falling back to clipboard paste");
+                }
+            }
+        }
+
         let typer = ClipboardPasteTyper::with_delay(
             session.as_clipboard(),
             session.as_keyboard(),
@@ -1945,52 +1897,31 @@ mod tests {
     }
 
     #[test]
-    fn expected_request_path_formats_sender_and_token() {
+    fn encode_clipboard_bytes_handles_utf8_and_latin1_string() {
         assert_eq!(
-            expected_request_path(":1.42", "typing_req_1"),
-            "/org/freedesktop/portal/desktop/request/1_42/typing_req_1"
+            encode_clipboard_bytes("STRING", "café 😊"),
+            vec![b'c', b'a', b'f', 0xE9, b' ', b'?']
         );
+        let vn = "Xin chào Việt Nam! 😊";
         assert_eq!(
-            expected_request_path("1.99", "tok"),
-            "/org/freedesktop/portal/desktop/request/1_99/tok"
+            encode_clipboard_bytes("text/plain;charset=utf-8", vn),
+            vn.as_bytes()
         );
+        assert_eq!(encode_clipboard_bytes("UTF8_STRING", vn), vn.as_bytes());
+        assert_eq!(encode_clipboard_bytes("text/plain", vn), vn.as_bytes());
     }
 
     #[test]
-    fn extract_portal_values_handles_variants_and_tuples() {
-        let bool_true = OwnedValue::from(true);
-        let bool_false = OwnedValue::from(false);
-        assert!(extract_bool_value(&bool_true));
-        assert!(!extract_bool_value(&bool_false));
+    fn is_portal_cancelled_error_detects_ashpd_cancelled() {
+        let cancelled = anyhow::Error::new(ashpd::Error::Response(ResponseError::Cancelled))
+            .context("RemoteDesktop.Start response failed");
+        assert!(is_portal_cancelled_error(&cancelled));
 
-        let str_val = OwnedValue::from(Str::from("/org/freedesktop/portal/session/1"));
-        assert_eq!(
-            extract_string_value(&str_val).as_deref(),
-            Some("/org/freedesktop/portal/session/1")
-        );
+        let other_resp = anyhow::Error::new(ashpd::Error::Response(ResponseError::Other));
+        assert!(!is_portal_cancelled_error(&other_resp));
 
-        let obj_path = OwnedObjectPath::try_from("/org/freedesktop/portal/session/2").unwrap();
-        let path_val = OwnedValue::try_from(Value::from(obj_path)).unwrap();
-        assert_eq!(
-            extract_string_value(&path_val).as_deref(),
-            Some("/org/freedesktop/portal/session/2")
-        );
-
-        // Plain `as` array
-        let plain_arr = Value::from(vec![Str::from("text/plain;charset=utf-8"), Str::from("STRING")]);
-        let plain_owned = OwnedValue::try_from(plain_arr).unwrap();
-        assert_eq!(
-            extract_portal_mime_types(&plain_owned),
-            vec!["text/plain;charset=utf-8", "STRING"]
-        );
-
-        // `(as)` tuple structure
-        let tuple_val = Value::from((vec![Str::from("UTF8_STRING"), Str::from("text/plain")],));
-        let tuple_owned = OwnedValue::try_from(tuple_val).unwrap();
-        assert_eq!(
-            extract_portal_mime_types(&tuple_owned),
-            vec!["UTF8_STRING", "text/plain"]
-        );
+        let generic = anyhow!("some unrelated portal error");
+        assert!(!is_portal_cancelled_error(&generic));
     }
 
     #[test]
@@ -2115,66 +2046,6 @@ mod tests {
         assert!(input.type_text("a\nb", PasteShortcut::CtrlV).is_err());
         assert!(input.type_text("", PasteShortcut::CtrlShiftV).is_err());
         assert!(input.type_text("   ", PasteShortcut::ShiftInsert).is_err());
-    }
-
-    #[cfg(feature = "control")]
-    #[test]
-    fn parse_portal_streams_handles_all_partial_empty_and_malformed() {
-        // Stream with size, position, and mapping_id
-        let mut props_full: HashMap<String, Value<'_>> = HashMap::new();
-        props_full.insert("size".to_string(), Value::from((1920i32, 1080i32)));
-        props_full.insert("position".to_string(), Value::from((-1920i32, 0i32)));
-        props_full.insert("mapping_id".to_string(), Value::from("DP-2"));
-        let streams_full = Value::from(vec![(42u32, props_full)]);
-        let owned_full = OwnedValue::try_from(streams_full).unwrap();
-        assert_eq!(
-            parse_portal_streams(&owned_full),
-            Some(PortalStreamInfo {
-                node_id: 42,
-                logical_size: Some((1920, 1080)),
-                position: Some((-1920, 0)),
-                mapping_id: Some("DP-2".to_string()),
-            })
-        );
-
-        // Stream with partial fields (only u32 size, empty mapping_id ignored)
-        let mut props_partial: HashMap<String, Value<'_>> = HashMap::new();
-        props_partial.insert("size".to_string(), Value::from((2560u32, 1440u32)));
-        props_partial.insert("mapping_id".to_string(), Value::from(""));
-        let streams_partial = Value::from(vec![(55u32, props_partial)]);
-        let owned_partial = OwnedValue::try_from(streams_partial).unwrap();
-        assert_eq!(
-            parse_portal_streams(&owned_partial),
-            Some(PortalStreamInfo {
-                node_id: 55,
-                logical_size: Some((2560, 1440)),
-                position: None,
-                mapping_id: None,
-            })
-        );
-
-        // Stream without dict entries
-        let props_empty: HashMap<String, Value<'_>> = HashMap::new();
-        let streams_no_size = Value::from(vec![(77u32, props_empty)]);
-        let owned_no_size = OwnedValue::try_from(streams_no_size).unwrap();
-        assert_eq!(
-            parse_portal_streams(&owned_no_size),
-            Some(PortalStreamInfo {
-                node_id: 77,
-                logical_size: None,
-                position: None,
-                mapping_id: None,
-            })
-        );
-
-        // Empty array -> None
-        let empty: Vec<(u32, HashMap<String, Value<'_>>)> = Vec::new();
-        let owned_empty = OwnedValue::try_from(Value::from(empty)).unwrap();
-        assert_eq!(parse_portal_streams(&owned_empty), None);
-
-        // Malformed structure -> None
-        let malformed = OwnedValue::from(123u32);
-        assert_eq!(parse_portal_streams(&malformed), None);
     }
 
     #[cfg(feature = "control")]

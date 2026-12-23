@@ -121,6 +121,93 @@ fn is_exact_region_match(region: &EisRegion, stream: &PortalStreamInfo) -> bool 
     false
 }
 
+/// Select the best `(device, region)` pair from a slice of `(resumed, regions, device)`.
+///
+/// Priority order:
+/// 1. First resumed device whose regions contain an exact match for `stream`.
+/// 2. First resumed device with any valid non-zero region.
+#[cfg_attr(not(feature = "control"), allow(dead_code))]
+pub(crate) fn select_best_pointer_region<'a, T>(
+    devices: &'a [(bool, &'a [EisRegion], T)],
+    stream: Option<&PortalStreamInfo>,
+) -> Option<(&'a T, &'a EisRegion)> {
+    #[cfg(feature = "control")]
+    if let Some(stream_info) = stream {
+        for (resumed, regions, dev) in devices {
+            if !*resumed {
+                continue;
+            }
+            if let Some(region) = select_eis_region(regions, stream_info)
+                && is_exact_region_match(region, stream_info)
+            {
+                return Some((dev, region));
+            }
+        }
+    }
+    #[cfg(not(feature = "control"))]
+    let _ = stream;
+
+    for (resumed, regions, dev) in devices {
+        if !*resumed {
+            continue;
+        }
+        if let Some(region) = regions.iter().find(|r| r.width > 0 && r.height > 0) {
+            return Some((dev, region));
+        }
+    }
+
+    None
+}
+
+/// Intersect desired EIS capabilities with those advertised by a server seat.
+///
+/// Note: `reis 0.7.1` does not expose `Seat::has_capability` publicly (`// TODO has_capability`),
+/// and `Seat::bind_capabilities` internally filters via `capability_map.get(cap)` (mapping
+/// unadvertised capabilities to `0`). This helper models the intersection contract for tests.
+#[cfg(test)]
+fn filter_seat_capabilities(
+    desired: BitFlags<DeviceCapability>,
+    advertised: BitFlags<DeviceCapability>,
+) -> BitFlags<DeviceCapability> {
+    desired & advertised
+}
+
+/// Maximum byte length of a single `ei_text.utf8` payload (protocol limit: 255 incl. NUL).
+const EIS_TEXT_UTF8_MAX_BYTES: usize = 254;
+
+/// Split UTF-8 text into non-empty slices of at most `max_bytes` bytes on char boundaries.
+fn chunk_utf8_for_eis(text: &str, max_bytes: usize) -> Vec<&str> {
+    if text.is_empty() || max_bytes == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let remaining = text.len() - start;
+        if remaining <= max_bytes {
+            chunks.push(&text[start..]);
+            break;
+        }
+        let mut end = start + max_bytes;
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            // Single scalar larger than max_bytes; skip safeguard should not happen for 254 bytes.
+            let next = text[start..]
+                .chars()
+                .next()
+                .map_or(text.len(), |c| start + c.len_utf8());
+            chunks.push(&text[start..next]);
+            start = next;
+        } else {
+            chunks.push(&text[start..end]);
+            start = end;
+        }
+    }
+    chunks
+}
+
 /// Map a normalized point `(0..=1, 0..=1)` into absolute EIS region coordinates.
 #[cfg(feature = "control")]
 pub(crate) fn normalized_to_eis_region_coords(
@@ -169,13 +256,14 @@ pub(crate) struct EisClient {
     sequence: u32,
     start: Instant,
     emulating_devices: HashSet<ei::Device>,
-    keyboard: Option<TrackedDevice<ei::Keyboard>>,
+    keyboards: Vec<TrackedDevice<ei::Keyboard>>,
+    texts: Vec<TrackedDevice<ei::Text>>,
     #[cfg(feature = "control")]
-    pointer_abs: Option<TrackedDevice<ei::PointerAbsolute>>,
+    pointer_abs: Vec<TrackedDevice<ei::PointerAbsolute>>,
     #[cfg(feature = "control")]
-    button: Option<TrackedDevice<ei::Button>>,
+    buttons: Vec<TrackedDevice<ei::Button>>,
     #[cfg(feature = "control")]
-    scroll: Option<TrackedDevice<ei::Scroll>>,
+    scrolls: Vec<TrackedDevice<ei::Scroll>>,
 }
 
 impl EisClient {
@@ -206,13 +294,14 @@ impl EisClient {
             sequence: 0,
             start: Instant::now(),
             emulating_devices: HashSet::new(),
-            keyboard: None,
+            keyboards: Vec::new(),
+            texts: Vec::new(),
             #[cfg(feature = "control")]
-            pointer_abs: None,
+            pointer_abs: Vec::new(),
             #[cfg(feature = "control")]
-            button: None,
+            buttons: Vec::new(),
             #[cfg(feature = "control")]
-            scroll: None,
+            scrolls: Vec::new(),
         };
 
         tokio::time::timeout(timeout, async {
@@ -229,9 +318,9 @@ impl EisClient {
 
     fn desired_capabilities(&self) -> BitFlags<DeviceCapability> {
         #[cfg(feature = "control")]
-        let mut caps = BitFlags::from_flag(DeviceCapability::Keyboard);
+        let mut caps = DeviceCapability::Keyboard | DeviceCapability::Text;
         #[cfg(not(feature = "control"))]
-        let caps = BitFlags::from_flag(DeviceCapability::Keyboard);
+        let caps = DeviceCapability::Keyboard | DeviceCapability::Text;
         #[cfg(feature = "control")]
         if self.want_pointer {
             caps |= DeviceCapability::PointerAbsolute;
@@ -244,15 +333,15 @@ impl EisClient {
     }
 
     fn has_required_devices(&self) -> bool {
-        let kb_ready = self.keyboard.as_ref().is_some_and(|d| d.resumed);
+        let kb_ready = self.keyboards.iter().any(|d| d.resumed);
         if !kb_ready {
             return false;
         }
         #[cfg(feature = "control")]
         if self.want_pointer {
-            return self.pointer_abs.as_ref().is_some_and(|d| d.resumed)
-                && self.button.as_ref().is_some_and(|d| d.resumed)
-                && self.scroll.as_ref().is_some_and(|d| d.resumed);
+            return self.pointer_abs.iter().any(|d| d.resumed)
+                && self.buttons.iter().any(|d| d.resumed)
+                && self.scrolls.iter().any(|d| d.resumed);
         }
         true
     }
@@ -288,9 +377,18 @@ impl EisClient {
                     added.device.regions().iter().map(EisRegion::from).collect();
 
                 if let Some(kb) = added.device.interface::<ei::Keyboard>() {
-                    self.keyboard = Some(TrackedDevice {
+                    self.keyboards.push(TrackedDevice {
                         device: proto_dev.clone(),
                         iface: kb,
+                        resumed: false,
+                        regions: regions.clone(),
+                    });
+                }
+
+                if let Some(text) = added.device.interface::<ei::Text>() {
+                    self.texts.push(TrackedDevice {
+                        device: proto_dev.clone(),
+                        iface: text,
                         resumed: false,
                         regions: regions.clone(),
                     });
@@ -299,7 +397,7 @@ impl EisClient {
                 #[cfg(feature = "control")]
                 if self.want_pointer {
                     if let Some(ptr) = added.device.interface::<ei::PointerAbsolute>() {
-                        self.pointer_abs = Some(TrackedDevice {
+                        self.pointer_abs.push(TrackedDevice {
                             device: proto_dev.clone(),
                             iface: ptr,
                             resumed: false,
@@ -307,7 +405,7 @@ impl EisClient {
                         });
                     }
                     if let Some(btn) = added.device.interface::<ei::Button>() {
-                        self.button = Some(TrackedDevice {
+                        self.buttons.push(TrackedDevice {
                             device: proto_dev.clone(),
                             iface: btn,
                             resumed: false,
@@ -315,7 +413,7 @@ impl EisClient {
                         });
                     }
                     if let Some(scroll) = added.device.interface::<ei::Scroll>() {
-                        self.scroll = Some(TrackedDevice {
+                        self.scrolls.push(TrackedDevice {
                             device: proto_dev,
                             iface: scroll,
                             resumed: false,
@@ -326,10 +424,11 @@ impl EisClient {
             }
             EiEvent::DeviceResumed(resumed) => {
                 let proto_dev = resumed.device.device().clone();
-                self.sequence = self.sequence.wrapping_add(1);
-                proto_dev.start_emulating(resumed.serial, self.sequence);
-                self.flush()?;
-                self.emulating_devices.insert(proto_dev.clone());
+                if self.emulating_devices.insert(proto_dev.clone()) {
+                    self.sequence = self.sequence.wrapping_add(1);
+                    proto_dev.start_emulating(resumed.serial, self.sequence);
+                    self.flush()?;
+                }
                 self.set_device_resumed(&proto_dev, true);
             }
             EiEvent::DevicePaused(paused) => {
@@ -370,73 +469,53 @@ impl EisClient {
     }
 
     fn set_device_resumed(&mut self, proto_dev: &ei::Device, resumed: bool) {
-        if let Some(ref mut kb) = self.keyboard
-            && kb.device == *proto_dev
-        {
-            kb.resumed = resumed;
+        for kb in &mut self.keyboards {
+            if kb.device == *proto_dev {
+                kb.resumed = resumed;
+            }
+        }
+        for t in &mut self.texts {
+            if t.device == *proto_dev {
+                t.resumed = resumed;
+            }
         }
         #[cfg(feature = "control")]
         {
-            if let Some(ref mut ptr) = self.pointer_abs
-                && ptr.device == *proto_dev
-            {
-                ptr.resumed = resumed;
+            for ptr in &mut self.pointer_abs {
+                if ptr.device == *proto_dev {
+                    ptr.resumed = resumed;
+                }
             }
-            if let Some(ref mut btn) = self.button
-                && btn.device == *proto_dev
-            {
-                btn.resumed = resumed;
+            for btn in &mut self.buttons {
+                if btn.device == *proto_dev {
+                    btn.resumed = resumed;
+                }
             }
-            if let Some(ref mut scroll) = self.scroll
-                && scroll.device == *proto_dev
-            {
-                scroll.resumed = resumed;
+            for scroll in &mut self.scrolls {
+                if scroll.device == *proto_dev {
+                    scroll.resumed = resumed;
+                }
             }
         }
     }
 
     fn remove_device(&mut self, proto_dev: &ei::Device) {
-        if self
-            .keyboard
-            .as_ref()
-            .is_some_and(|kb| kb.device == *proto_dev)
-        {
-            self.keyboard = None;
-        }
+        self.keyboards.retain(|kb| kb.device != *proto_dev);
+        self.texts.retain(|t| t.device != *proto_dev);
         #[cfg(feature = "control")]
         {
-            if self
-                .pointer_abs
-                .as_ref()
-                .is_some_and(|ptr| ptr.device == *proto_dev)
-            {
-                self.pointer_abs = None;
-            }
-            if self
-                .button
-                .as_ref()
-                .is_some_and(|btn| btn.device == *proto_dev)
-            {
-                self.button = None;
-            }
-            if self
-                .scroll
-                .as_ref()
-                .is_some_and(|s| s.device == *proto_dev)
-            {
-                self.scroll = None;
-            }
+            self.pointer_abs.retain(|ptr| ptr.device != *proto_dev);
+            self.buttons.retain(|btn| btn.device != *proto_dev);
+            self.scrolls.retain(|s| s.device != *proto_dev);
         }
     }
 
     pub(crate) fn send_key(&mut self, evdev_keycode: u32, pressed: bool) -> Result<()> {
         let kb = self
-            .keyboard
-            .as_ref()
-            .context("EIS keyboard device is not available")?;
-        if !kb.resumed {
-            bail!("EIS keyboard device is currently paused");
-        }
+            .keyboards
+            .iter()
+            .find(|d| d.resumed)
+            .context("EIS keyboard device is not available or resumed")?;
         let state = if pressed {
             ei::keyboard::KeyState::Press
         } else {
@@ -448,38 +527,52 @@ impl EisClient {
         self.flush()
     }
 
+    /// Inject UTF-8 text via `ei_text.utf8` if a resumed `ei::Text` device is available.
+    ///
+    /// Returns `Ok(true)` if the text was sent, or `Ok(false)` if no resumed `ei::Text`
+    /// device is advertised by the compositor (caller should fall back to clipboard paste).
+    pub(crate) fn send_text_utf8(&mut self, text: &str) -> Result<bool> {
+        let Some(text_dev) = self.texts.iter().find(|d| d.resumed) else {
+            return Ok(false);
+        };
+        let chunks = chunk_utf8_for_eis(text, EIS_TEXT_UTF8_MAX_BYTES);
+        if chunks.is_empty() {
+            return Ok(true);
+        }
+        let serial = self.connection.serial();
+        for chunk in chunks {
+            let ts = self.timestamp_usec();
+            text_dev.iface.utf8(chunk);
+            text_dev.device.frame(serial, ts);
+        }
+        self.flush()?;
+        Ok(true)
+    }
+
     #[cfg(feature = "control")]
     pub(crate) fn send_pointer_motion_absolute(&mut self, point: NormalizedPoint) -> Result<()> {
-        let ptr = self
+        let candidates: Vec<(bool, &[EisRegion], &TrackedDevice<ei::PointerAbsolute>)> = self
             .pointer_abs
-            .as_ref()
-            .context("EIS pointer_absolute device is not available")?;
-        if !ptr.resumed {
-            bail!("EIS pointer_absolute device is currently paused");
-        }
+            .iter()
+            .map(|d| (d.resumed, d.regions.as_slice(), d))
+            .collect();
 
-        let region = match self.stream_info.as_ref() {
-            Some(stream) => {
-                let selected = select_eis_region(&ptr.regions, stream)
-                    .context("EIS pointer device advertised no valid non-zero regions")?;
-                if ptr.regions.len() > 1 && !is_exact_region_match(selected, stream) {
-                    tracing::warn!(
-                        node_id = stream.node_id,
-                        region_x = selected.x,
-                        region_y = selected.y,
-                        region_w = selected.width,
-                        region_h = selected.height,
-                        "no exact EIS region match for stream; falling back to first valid region"
-                    );
-                }
-                selected
-            }
-            None => ptr
-                .regions
-                .iter()
-                .find(|r| r.width > 0 && r.height > 0)
-                .context("EIS pointer device advertised no valid non-zero regions")?,
-        };
+        let (ptr, region) = select_best_pointer_region(&candidates, self.stream_info.as_ref())
+            .context("EIS pointer_absolute device is not available with any valid non-zero regions")?;
+
+        if let Some(stream) = self.stream_info.as_ref()
+            && !is_exact_region_match(region, stream)
+            && (candidates.len() > 1 || ptr.regions.len() > 1)
+        {
+            tracing::warn!(
+                node_id = stream.node_id,
+                region_x = region.x,
+                region_y = region.y,
+                region_w = region.width,
+                region_h = region.height,
+                "no exact EIS region match for stream; falling back to first valid region"
+            );
+        }
 
         let (x, y) = normalized_to_eis_region_coords(point, region)?;
         let ts = self.timestamp_usec();
@@ -491,12 +584,10 @@ impl EisClient {
     #[cfg(feature = "control")]
     pub(crate) fn send_pointer_button(&mut self, evdev_button: u32, pressed: bool) -> Result<()> {
         let btn = self
-            .button
-            .as_ref()
-            .context("EIS button device is not available")?;
-        if !btn.resumed {
-            bail!("EIS button device is currently paused");
-        }
+            .buttons
+            .iter()
+            .find(|d| d.resumed)
+            .context("EIS button device is not available or resumed")?;
         let state = if pressed {
             ei::button::ButtonState::Press
         } else {
@@ -515,12 +606,10 @@ impl EisClient {
         ticks: u32,
     ) -> Result<()> {
         let scroll = self
-            .scroll
-            .as_ref()
-            .context("EIS scroll device is not available")?;
-        if !scroll.resumed {
-            bail!("EIS scroll device is currently paused");
-        }
+            .scrolls
+            .iter()
+            .find(|d| d.resumed)
+            .context("EIS scroll device is not available or resumed")?;
         let (dx, dy) = scroll_to_eis_discrete(direction, ticks);
         let ts = self.timestamp_usec();
         scroll.iface.scroll_discrete(dx, dy);
@@ -652,6 +741,92 @@ mod tests {
         let zero_h = make_region(0, 0, 1920, 0, None);
         assert!(normalized_to_eis_region_coords(p0, &zero_w).is_err());
         assert!(normalized_to_eis_region_coords(p0, &zero_h).is_err());
+    }
+
+    #[cfg(feature = "control")]
+    #[test]
+    fn select_best_pointer_region_prefers_resumed_exact_match_then_fallback() {
+        let r_other = make_region(0, 0, 1280, 720, Some("DP-9"));
+        let r_target = make_region(1920, 0, 1920, 1080, Some("DP-1"));
+        let r_zero = make_region(0, 0, 0, 0, Some("DP-1"));
+
+        let stream = PortalStreamInfo {
+            node_id: 42,
+            logical_size: Some((1920, 1080)),
+            position: Some((1920, 0)),
+            mapping_id: Some("DP-1".to_string()),
+        };
+
+        let s_other = [r_other.clone()];
+        let s_target = [r_target.clone()];
+        let s_zero = [r_zero];
+
+        // Paused exact match must be skipped in favor of resumed exact match
+        let devices = vec![
+            (false, s_target.as_slice(), "paused-exact"),
+            (true, s_other.as_slice(), "resumed-other"),
+            (true, s_target.as_slice(), "resumed-exact"),
+        ];
+        assert_eq!(
+            select_best_pointer_region(&devices, Some(&stream)),
+            Some((&"resumed-exact", &r_target))
+        );
+
+        // No resumed exact match -> fallback to first resumed device with non-zero region
+        let fallback_devices = vec![
+            (false, s_target.as_slice(), "paused-exact"),
+            (true, s_zero.as_slice(), "resumed-zero"),
+            (true, s_other.as_slice(), "resumed-other"),
+        ];
+        assert_eq!(
+            select_best_pointer_region(&fallback_devices, Some(&stream)),
+            Some((&"resumed-other", &r_other))
+        );
+
+        // All paused or empty -> None
+        let paused_only = vec![(false, s_target.as_slice(), "paused-exact")];
+        assert_eq!(select_best_pointer_region(&paused_only, Some(&stream)), None);
+        assert_eq!(
+            select_best_pointer_region::<&str>(&[], Some(&stream)),
+            None
+        );
+    }
+
+    #[test]
+    fn filter_seat_capabilities_omits_unadvertised_text() {
+        let desired = DeviceCapability::Keyboard
+            | DeviceCapability::Text
+            | DeviceCapability::PointerAbsolute
+            | DeviceCapability::Button
+            | DeviceCapability::Scroll;
+        let advertised_no_text = DeviceCapability::Keyboard
+            | DeviceCapability::PointerAbsolute
+            | DeviceCapability::Button
+            | DeviceCapability::Scroll;
+        let bound = filter_seat_capabilities(desired, advertised_no_text);
+        assert!(bound.contains(DeviceCapability::Keyboard));
+        assert!(bound.contains(DeviceCapability::PointerAbsolute));
+        assert!(bound.contains(DeviceCapability::Button));
+        assert!(bound.contains(DeviceCapability::Scroll));
+        assert!(!bound.contains(DeviceCapability::Text));
+
+        let bound_with_text = filter_seat_capabilities(desired, desired);
+        assert!(bound_with_text.contains(DeviceCapability::Text));
+    }
+
+    #[test]
+    fn chunk_utf8_for_eis_respects_boundaries_and_limit() {
+        assert!(chunk_utf8_for_eis("", 254).is_empty());
+        assert_eq!(chunk_utf8_for_eis("hello", 254), vec!["hello"]);
+
+        let vn = "Xin chào Việt Nam! 😊".repeat(30);
+        let chunks = chunk_utf8_for_eis(&vn, 254);
+        assert!(chunks.len() > 1);
+        for c in &chunks {
+            assert!(!c.is_empty());
+            assert!(c.len() <= 254);
+        }
+        assert_eq!(chunks.concat(), vn);
     }
 
     #[cfg(feature = "control")]
