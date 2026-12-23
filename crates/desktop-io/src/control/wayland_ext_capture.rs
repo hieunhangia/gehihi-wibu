@@ -6,13 +6,13 @@
 
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::fs::{MemfdFlags, memfd_create};
-use tokio::io::unix::AsyncFd;
-use tokio::runtime::Builder;
+use rustix::io::Errno;
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_output::{self, WlOutput};
@@ -325,11 +325,34 @@ fn flush_ignore_wouldblock(conn: &Connection) -> Result<()> {
     }
 }
 
-async fn wait_for_events(
+fn poll_fd_readable(fd: impl AsFd, deadline: Instant) -> Result<bool> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        let ts = Timespec::try_from(remaining).ok();
+        let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+        match poll(&mut fds, ts.as_ref()) {
+            Ok(0) => return Ok(false),
+            Ok(_) => {
+                let revents = fds[0].revents();
+                if revents.intersects(
+                    PollFlags::IN | PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL,
+                ) {
+                    return Ok(true);
+                }
+            }
+            Err(Errno::INTR) => continue,
+            Err(err) => return Err(err).context("poll failed"),
+        }
+    }
+}
+
+fn wait_for_events(
     conn: &Connection,
     event_queue: &mut EventQueue<CaptureState>,
     state: &mut CaptureState,
-    async_fd: &AsyncFd<OwnedFd>,
     deadline: Instant,
     mut done: impl FnMut(&CaptureState) -> bool,
 ) -> Result<()> {
@@ -351,25 +374,23 @@ async fn wait_for_events(
             continue;
         };
 
-        let ready_res = tokio::time::timeout(remaining, async_fd.readable()).await;
-        match ready_res {
-            Err(_) => {
+        let poll_res = poll_fd_readable(guard.connection_fd(), deadline);
+        match poll_res {
+            Err(err) => {
+                drop(guard);
+                return Err(err);
+            }
+            Ok(false) => {
                 drop(guard);
                 bail!("timed out waiting for ext-image-copy-capture-v1 events");
             }
-            Ok(Err(err)) => {
-                drop(guard);
-                return Err(err).context("AsyncFd readability wait failed");
-            }
-            Ok(Ok(mut ready)) => match guard.read() {
+            Ok(true) => match guard.read() {
                 Ok(_) => {
                     event_queue
                         .dispatch_pending(state)
                         .context("Wayland capture dispatch_pending failed after read")?;
                 }
-                Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => {
-                    ready.clear_ready();
-                }
+                Err(WaylandError::Io(err)) if err.kind() == ErrorKind::WouldBlock => {}
                 Err(err) => {
                     return Err(err).context("Wayland capture socket read failed");
                 }
@@ -380,7 +401,6 @@ async fn wait_for_events(
 
 struct CaptureContext<'a> {
     conn: &'a Connection,
-    async_fd: &'a AsyncFd<OwnedFd>,
     qh: &'a QueueHandle<CaptureState>,
     shm: &'a WlShm,
     copy_mgr: &'a ExtImageCopyCaptureManagerV1,
@@ -389,7 +409,7 @@ struct CaptureContext<'a> {
     deadline: Instant,
 }
 
-async fn capture_single_attempt(
+fn capture_single_attempt(
     ctx: &CaptureContext<'_>,
     event_queue: &mut EventQueue<CaptureState>,
     state: &mut CaptureState,
@@ -405,11 +425,9 @@ async fn capture_single_attempt(
         ctx.conn,
         event_queue,
         state,
-        ctx.async_fd,
         ctx.deadline,
         |s| s.constraints_done || s.session_stopped,
-    )
-    .await;
+    );
 
     if let Err(err) = setup_res {
         session.destroy();
@@ -505,11 +523,9 @@ async fn capture_single_attempt(
         ctx.conn,
         event_queue,
         state,
-        ctx.async_fd,
         ctx.deadline,
         |s| !matches!(s.frame_status, FrameStatus::Pending) || s.session_stopped,
-    )
-    .await;
+    );
 
     let read_res = match wait_res {
         Err(err) => Err(err),
@@ -604,46 +620,31 @@ pub(crate) fn capture_output_snapshot(
     let target_output = state.outputs[target_idx].proxy.clone();
     let matched_name = state.outputs[target_idx].name.clone();
 
-    let owned_fd: OwnedFd = conn
-        .as_fd()
-        .try_clone_to_owned()
-        .context("failed to clone Wayland capture connection fd")?;
+    let ctx = CaptureContext {
+        conn: &conn,
+        qh: &qh,
+        shm: &shm,
+        copy_mgr: &copy_mgr,
+        source_mgr: &source_mgr,
+        output: &target_output,
+        deadline,
+    };
 
-    let rt = Builder::new_current_thread()
-        .enable_io()
-        .enable_time()
-        .build()
-        .context("failed to build Tokio runtime for ext-image-copy-capture")?;
-
-    let capture_res = rt.block_on(async {
-        #[allow(deprecated)]
-        let async_fd =
-            AsyncFd::new(owned_fd).context("failed to wrap Wayland capture fd in AsyncFd")?;
-        let ctx = CaptureContext {
-            conn: &conn,
-            async_fd: &async_fd,
-            qh: &qh,
-            shm: &shm,
-            copy_mgr: &copy_mgr,
-            source_mgr: &source_mgr,
-            output: &target_output,
-            deadline,
-        };
-
-        match capture_single_attempt(&ctx, &mut event_queue, &mut state).await? {
-            Ok(frame) => Ok(frame),
-            Err(FailureReason::BufferConstraints) => {
-                // Retry once with a fresh session if buffer constraints changed mid-flight.
-                match capture_single_attempt(&ctx, &mut event_queue, &mut state).await? {
-                    Ok(frame) => Ok(frame),
-                    Err(reason) => {
-                        bail!("ext-image-copy-capture failed on retry: {reason:?}");
-                    }
+    let capture_res = match capture_single_attempt(&ctx, &mut event_queue, &mut state) {
+        Ok(Ok(frame)) => Ok(frame),
+        Ok(Err(FailureReason::BufferConstraints)) => {
+            // Retry once with a fresh session if buffer constraints changed mid-flight.
+            match capture_single_attempt(&ctx, &mut event_queue, &mut state) {
+                Ok(Ok(frame)) => Ok(frame),
+                Ok(Err(reason)) => {
+                    Err(anyhow!("ext-image-copy-capture failed on retry: {reason:?}"))
                 }
+                Err(err) => Err(err),
             }
-            Err(reason) => bail!("ext-image-copy-capture failed: {reason:?}"),
         }
-    });
+        Ok(Err(reason)) => Err(anyhow!("ext-image-copy-capture failed: {reason:?}")),
+        Err(err) => Err(err),
+    };
 
     state.release_outputs();
     copy_mgr.destroy();
@@ -752,5 +753,21 @@ mod tests {
         let fl270 = apply_buffer_transform(src, wl_output::Transform::Flipped270);
         assert_eq!((fl270.width, fl270.height, fl270.stride), (3, 2, 12));
         assert_eq!(reds(&fl270), vec![6, 4, 2, 5, 3, 1]);
+    }
+
+    #[tokio::test]
+    async fn poll_fd_readable_runs_inside_tokio_runtime_without_panicking() {
+        use std::io::Write;
+
+        let (reader, mut writer) = std::io::pipe().expect("pipe creation should succeed");
+
+        let timed_out = poll_fd_readable(&reader, Instant::now() + Duration::from_millis(25))
+            .expect("poll timeout should not error");
+        assert!(!timed_out);
+
+        writer.write_all(b"x").expect("pipe write should succeed");
+        let ready = poll_fd_readable(&reader, Instant::now() + Duration::from_secs(1))
+            .expect("poll ready should not error");
+        assert!(ready);
     }
 }

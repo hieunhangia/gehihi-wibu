@@ -780,54 +780,70 @@ mod windows_impl {
         }
     }
 
+    fn query_wmi_brightness(services: &IWbemServices, wql: &str) -> Result<Option<u8>> {
+        // SAFETY: `services` is a valid, secured `IWbemServices` connected to `ROOT\WMI`.
+        let enumerator = unsafe {
+            services
+                .ExecQuery(
+                    &BSTR::from("WQL"),
+                    &BSTR::from(wql),
+                    WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                    None,
+                )
+                .with_context(|| format!("WMI ExecQuery({wql}) failed"))?
+        };
+
+        let mut objects: [Option<IWbemClassObject>; 1] = [None];
+        let mut returned: u32 = 0;
+        // SAFETY: `enumerator` is valid and `objects` has capacity 1.
+        unsafe {
+            enumerator
+                .Next(WMI_NEXT_TIMEOUT_MS, &mut objects, &mut returned)
+                .ok()
+                .context("WMI enumerator Next(WmiMonitorBrightness) failed")?;
+        }
+        if returned == 0 {
+            return Ok(None);
+        }
+        let obj = objects[0]
+            .take()
+            .context("WMI returned empty WmiMonitorBrightness object")?;
+
+        let mut val = VARIANT::default();
+        // SAFETY: `obj` is a valid `IWbemClassObject` and `val` is a writable `VARIANT`.
+        unsafe {
+            obj.Get(w!("CurrentBrightness"), 0, &mut val, None, None)
+                .context("WMI Get(CurrentBrightness) failed")?;
+        }
+
+        // SAFETY: Reading the `vt` discriminant and `bVal` only when `vt == VT_UI1`.
+        let percent = if unsafe { val.Anonymous.Anonymous.vt == VT_UI1 } {
+            unsafe { val.Anonymous.Anonymous.Anonymous.bVal }.min(100)
+        } else if let Ok(v) = u16::try_from(&val) {
+            v.min(100) as u8
+        } else if let Ok(v) = u32::try_from(&val) {
+            v.min(100) as u8
+        } else if let Ok(v) = i32::try_from(&val) {
+            v.clamp(0, 100) as u8
+        } else {
+            bail!("WMI CurrentBrightness variant could not be converted to a percentage");
+        };
+
+        Ok(Some(percent))
+    }
+
     fn get_brightness_wmi() -> Result<BrightnessInfo> {
         run_wmi_on_mta_thread(|services| {
-            // SAFETY: `services` is a valid, secured `IWbemServices` connected to `ROOT\WMI`.
-            let enumerator = unsafe {
-                services
-                    .ExecQuery(
-                        &BSTR::from("WQL"),
-                        &BSTR::from("SELECT CurrentBrightness FROM WmiMonitorBrightness"),
-                        WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
-                        None,
-                    )
-                    .context("WMI ExecQuery(WmiMonitorBrightness) failed")?
-            };
-
-            let mut objects: [Option<IWbemClassObject>; 1] = [None];
-            let mut returned: u32 = 0;
-            // SAFETY: `enumerator` is valid and `objects` has capacity 1.
-            unsafe {
-                enumerator
-                    .Next(WMI_NEXT_TIMEOUT_MS, &mut objects, &mut returned)
-                    .ok()
-                    .context("WMI enumerator Next(WmiMonitorBrightness) failed")?;
-            }
-            if returned == 0 {
-                bail!("No WMI brightness device found");
-            }
-            let obj = objects[0]
-                .take()
-                .context("WMI returned empty WmiMonitorBrightness object")?;
-
-            let mut val = VARIANT::default();
-            // SAFETY: `obj` is a valid `IWbemClassObject` and `val` is a writable `VARIANT`.
-            unsafe {
-                obj.Get(w!("CurrentBrightness"), 0, &mut val, None, None)
-                    .context("WMI Get(CurrentBrightness) failed")?;
-            }
-
-            // SAFETY: Reading the `vt` discriminant and `bVal` only when `vt == VT_UI1`.
-            let percent = if unsafe { val.Anonymous.Anonymous.vt == VT_UI1 } {
-                unsafe { val.Anonymous.Anonymous.Anonymous.bVal }.min(100)
-            } else if let Ok(v) = u16::try_from(&val) {
-                v.min(100) as u8
-            } else if let Ok(v) = u32::try_from(&val) {
-                v.min(100) as u8
-            } else if let Ok(v) = i32::try_from(&val) {
-                v.clamp(0, 100) as u8
-            } else {
-                bail!("WMI CurrentBrightness variant could not be converted to a percentage");
+            let percent = match query_wmi_brightness(
+                services,
+                "SELECT CurrentBrightness FROM WmiMonitorBrightness WHERE Active = true",
+            )? {
+                Some(p) => p,
+                None => query_wmi_brightness(
+                    services,
+                    "SELECT CurrentBrightness FROM WmiMonitorBrightness",
+                )?
+                .context("No WMI brightness device found")?,
             };
 
             Ok(BrightnessInfo {
@@ -911,7 +927,7 @@ mod windows_impl {
             // SAFETY: `in_params` is a valid spawned instance with Timeout and Brightness fields.
             unsafe {
                 in_params
-                    .Put(w!("Timeout"), 0, &VARIANT::from(0u32), 0)
+                    .Put(w!("Timeout"), 0, &VARIANT::from(0i32), 0)
                     .context("WMI Put(Timeout) failed")?;
                 in_params
                     .Put(w!("Brightness"), 0, &VARIANT::from(pct), 0)

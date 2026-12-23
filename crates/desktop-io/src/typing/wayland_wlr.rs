@@ -872,7 +872,7 @@ wayland_client::delegate_noop!(WlrState: ignore ExtDataControlManagerV1);
 impl Dispatch<ExtDataControlDeviceV1, ()> for WlrState {
     fn event(
         state: &mut Self,
-        _proxy: &ExtDataControlDeviceV1,
+        proxy: &ExtDataControlDeviceV1,
         event: ext_data_control_device_v1::Event,
         _data: &(),
         _conn: &Connection,
@@ -898,6 +898,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for WlrState {
             }
             ext_data_control_device_v1::Event::Finished => {
                 state.invalidate_clipboard();
+                proxy.destroy();
             }
             _ => {}
         }

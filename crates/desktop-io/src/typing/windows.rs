@@ -74,7 +74,9 @@ mod imp {
     use std::time::Duration;
 
     use anyhow::{Context, Result, bail};
-    use windows_sys::Win32::Foundation::{GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND};
+    use windows_sys::Win32::Foundation::{
+        GetLastError, GlobalFree, HANDLE, HGLOBAL, HWND, SetLastError,
+    };
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
         OpenClipboard, SetClipboardData,
@@ -297,6 +299,11 @@ mod imp {
                 return Ok(None);
             }
 
+            // SAFETY: Clears any stale thread-local error (e.g. from `OpenClipboard` retries)
+            // so a NULL return from `GetClipboardData` is accurately classified.
+            unsafe {
+                SetLastError(0);
+            }
             // SAFETY: Clipboard is open and `CF_UNICODETEXT` was checked; `GetClipboardData` returns
             // a handle owned by the clipboard (must not be freed by us).
             let handle = unsafe { GetClipboardData(u32::from(CF_UNICODETEXT)) } as HGLOBAL;
