@@ -4,7 +4,8 @@ use std::mem::size_of;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use windows_sys::Win32::Foundation::{BOOL, GetLastError, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{GetLastError, LPARAM, RECT};
+use windows_sys::core::BOOL;
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };

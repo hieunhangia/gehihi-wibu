@@ -812,8 +812,8 @@ dependencies = [
  "wayland-protocols",
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
- "windows 0.58.0",
- "windows-sys 0.59.0",
+ "windows 0.62.2",
+ "windows-sys 0.61.2",
  "xcap",
  "zbus 5.19.0",
 ]
@@ -1345,7 +1345,7 @@ dependencies = [
  "voice-audio",
  "wayland-client",
  "wgpu",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
  "winit",
  "zip",
 ]

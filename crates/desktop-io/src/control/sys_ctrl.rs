@@ -115,8 +115,8 @@ pub fn parse_brightnessctl_machine(stdout: &str) -> Option<u8> {
     Some(pct.min(100))
 }
 
-/// Parse `ddcutil getvcp 10 --brief` output (`VCP 10 C <current> <max>`).
-pub fn parse_ddcutil_brief(stdout: &str) -> Option<u8> {
+/// Parse `ddcutil getvcp 10 --brief` output (`VCP 10 C <current> <max>`) into raw `(cur, max)`.
+pub fn parse_ddcutil_brief_raw(stdout: &str) -> Option<(u32, u32)> {
     for line in stdout.lines() {
         let mut tokens = line.split_whitespace();
         if tokens.next() == Some("VCP") && tokens.next() == Some("10") && tokens.next() == Some("C")
@@ -126,11 +126,27 @@ pub fn parse_ddcutil_brief(stdout: &str) -> Option<u8> {
             if max == 0 {
                 return None;
             }
-            let pct = ((cur as f64 / max as f64) * 100.0).round().clamp(0.0, 100.0) as u8;
-            return Some(pct);
+            return Some((cur, max));
         }
     }
     None
+}
+
+/// Parse `ddcutil getvcp 10 --brief` output (`VCP 10 C <current> <max>`).
+pub fn parse_ddcutil_brief(stdout: &str) -> Option<u8> {
+    let (cur, max) = parse_ddcutil_brief_raw(stdout)?;
+    raw_range_to_percent(cur, 0, max)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_system_battery_supply(name: &str, supply_type: Option<&str>, scope: Option<&str>) -> bool {
+    if scope.is_some_and(|s| s.trim().eq_ignore_ascii_case("device")) {
+        return false;
+    }
+    match supply_type {
+        Some(t) => t.trim().eq_ignore_ascii_case("battery"),
+        None => name.starts_with("BAT"),
+    }
 }
 
 /// Parse `wpctl get-volume @DEFAULT_AUDIO_SINK@` output (`Volume: 0.45 [MUTED]`).
@@ -201,8 +217,9 @@ mod linux_impl {
 
     use super::{
         BatteryInfo, BrightnessInfo, MediaAction, REDACTED_CHILD_ENV_VARS, SystemControlPort,
-        SystemStatus, VolumeInfo, parse_brightnessctl_machine, parse_ddcutil_brief,
-        parse_pactl_mute, parse_pactl_volume, parse_wpctl_volume,
+        SystemStatus, VolumeInfo, is_system_battery_supply, parse_brightnessctl_machine,
+        parse_ddcutil_brief, parse_ddcutil_brief_raw, parse_pactl_mute, parse_pactl_volume,
+        parse_wpctl_volume, percent_to_raw_range,
     };
 
     fn run_cmd(program: &str, args: &[&str]) -> Result<String> {
@@ -229,16 +246,18 @@ mod linux_impl {
         let entries = fs::read_dir("/sys/class/backlight").ok()?;
         for entry in entries.flatten() {
             let path = entry.path();
-            let cur: u64 = fs::read_to_string(path.join("brightness"))
-                .ok()?
-                .trim()
-                .parse()
-                .ok()?;
-            let max: u64 = fs::read_to_string(path.join("max_brightness"))
-                .ok()?
-                .trim()
-                .parse()
-                .ok()?;
+            let Ok(cur_str) = fs::read_to_string(path.join("brightness")) else {
+                continue;
+            };
+            let Ok(cur) = cur_str.trim().parse::<u64>() else {
+                continue;
+            };
+            let Ok(max_str) = fs::read_to_string(path.join("max_brightness")) else {
+                continue;
+            };
+            let Ok(max) = max_str.trim().parse::<u64>() else {
+                continue;
+            };
             if max == 0 {
                 continue;
             }
@@ -287,15 +306,19 @@ mod linux_impl {
         let entries = fs::read_dir(ps).ok()?;
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if !name.to_string_lossy().starts_with("BAT") {
+            let name_str = name.to_string_lossy();
+            let path = entry.path();
+            let supply_type = fs::read_to_string(path.join("type")).ok();
+            let scope = fs::read_to_string(path.join("scope")).ok();
+            if !is_system_battery_supply(&name_str, supply_type.as_deref(), scope.as_deref()) {
                 continue;
             }
-            let path = entry.path();
-            let percent: u8 = fs::read_to_string(path.join("capacity"))
-                .ok()?
-                .trim()
-                .parse()
-                .ok()?;
+            let Ok(cap_str) = fs::read_to_string(path.join("capacity")) else {
+                continue;
+            };
+            let Ok(percent) = cap_str.trim().parse::<u8>() else {
+                continue;
+            };
             let status = fs::read_to_string(path.join("status"))
                 .map(|s| s.trim().to_string())
                 .unwrap_or_else(|_| "Unknown".to_string());
@@ -347,7 +370,13 @@ mod linux_impl {
             if let Ok(info) = write_sysfs_backlight(pct) {
                 return Ok(info);
             }
-            let num_arg = pct.to_string();
+            let max = run_cmd("ddcutil", &["getvcp", "10", "--brief"])
+                .ok()
+                .and_then(|out| parse_ddcutil_brief_raw(&out))
+                .map(|(_cur, max)| max)
+                .unwrap_or(100);
+            let raw_val = percent_to_raw_range(pct, 0, max).unwrap_or(u32::from(pct));
+            let num_arg = raw_val.to_string();
             if run_cmd("ddcutil", &["setvcp", "10", &num_arg]).is_ok() {
                 return Ok(BrightnessInfo {
                     percent: pct,
@@ -453,39 +482,36 @@ mod linux_impl {
 
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use std::ffi::c_void;
-    use std::ptr::{NonNull, null, null_mut};
+    use std::ptr::{null, null_mut};
 
     use anyhow::{Context, Result, bail};
     use windows::Win32::Foundation::{
         RPC_E_CHANGED_MODE as WIN_RPC_E_CHANGED_MODE, RPC_E_TOO_LATE, S_FALSE as WIN_S_FALSE,
         S_OK as WIN_S_OK,
     };
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance as WinCoCreateInstance,
-        CoInitializeEx as WinCoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket,
-        CoUninitialize as WinCoUninitialize, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL,
-        RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{
+        IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender,
     };
+    use windows::Win32::System::Com::{
+        CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+        CoCreateInstance as WinCoCreateInstance, CoInitializeEx as WinCoInitializeEx,
+        CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize as WinCoUninitialize, EOAC_NONE,
+        RPC_C_AUTHN_LEVEL_CALL, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
+    use windows::Win32::System::Variant::{VARIANT, VT_UI1};
     use windows::Win32::System::Wmi::{
         IWbemClassObject, IWbemLocator, IWbemServices, WBEM_FLAG_FORWARD_ONLY,
         WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_FLAG_RETURN_WBEM_COMPLETE, WbemLocator,
     };
-    use windows::core::{BSTR, VARIANT, w};
+    use windows::core::{BSTR, w};
     use windows_sys::Win32::Devices::Display::{
         DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
         GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
     };
-    use windows_sys::Win32::Foundation::{
-        BOOL, POINT, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
-    };
+    use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
-    use windows_sys::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
-        CoInitializeEx, CoUninitialize,
-    };
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-    use windows_sys::core::{GUID, HRESULT};
 
     use super::{
         BatteryInfo, BrightnessInfo, MediaAction, SystemControlPort, SystemStatus, VolumeInfo,
@@ -497,269 +523,45 @@ mod windows_impl {
     const WMI_NEXT_TIMEOUT_MS: i32 = 3_000;
     const RPC_C_AUTHN_WINNT: u32 = 10;
     const RPC_C_AUTHZ_NONE: u32 = 0;
-    const E_RENDER: i32 = 0;
-    const E_MULTIMEDIA: i32 = 1;
-
-    const GUID_NULL: GUID = GUID {
-        data1: 0,
-        data2: 0,
-        data3: 0,
-        data4: [0; 8],
-    };
-
-    // BCDE0395-E52F-467C-8E3D-C4579291692E
-    const CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID {
-        data1: 0xBCDE_0395,
-        data2: 0xE52F,
-        data3: 0x467C,
-        data4: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
-    };
-
-    // A95664D2-9614-4F35-A746-DE8DB63617E6
-    const IID_IMM_DEVICE_ENUMERATOR: GUID = GUID {
-        data1: 0xA956_64D2,
-        data2: 0x9614,
-        data3: 0x4F35,
-        data4: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
-    };
-
-    // D666063F-1587-4E43-81F1-B948E807363F
-    const IID_IMM_DEVICE: GUID = GUID {
-        data1: 0xD666_063F,
-        data2: 0x1587,
-        data3: 0x4E43,
-        data4: [0x81, 0xF1, 0xB9, 0x48, 0xE8, 0x07, 0x36, 0x3F],
-    };
-
-    // 5CDF2C82-841E-4546-9722-0CF74078229A
-    const IID_IAUDIO_ENDPOINT_VOLUME: GUID = GUID {
-        data1: 0x5CDF_2C82,
-        data2: 0x841E,
-        data3: 0x4546,
-        data4: [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
-    };
-
-    struct ComInitGuard {
-        should_uninit: bool,
-    }
-
-    impl ComInitGuard {
-        fn init_sta() -> Result<Self> {
-            // SAFETY: `CoInitializeEx` with a NULL reserved pointer initializes COM on the
-            // calling thread as single-threaded apartment (STA) with OLE1 DDE disabled.
-            let hr = unsafe {
-                CoInitializeEx(
-                    null(),
-                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-                )
-            };
-            if hr == S_OK || hr == S_FALSE {
-                Ok(Self {
-                    should_uninit: true,
-                })
-            } else if hr == RPC_E_CHANGED_MODE {
-                Ok(Self {
-                    should_uninit: false,
-                })
-            } else {
-                bail!("CoInitializeEx failed with HRESULT {hr:#010X}");
-            }
-        }
-    }
-
-    impl Drop for ComInitGuard {
-        fn drop(&mut self) {
-            if self.should_uninit {
-                // SAFETY: `should_uninit` is only true when `CoInitializeEx` returned
-                // `S_OK` or `S_FALSE` on this thread, so it must be balanced once.
-                unsafe {
-                    CoUninitialize();
-                }
-            }
-        }
-    }
-
-    #[repr(C)]
-    struct IUnknownVtbl {
-        _query_interface: *const c_void,
-        _add_ref: *const c_void,
-        release: unsafe extern "system" fn(this: *mut c_void) -> u32,
-    }
-
-    #[repr(C)]
-    struct IMMDeviceEnumeratorVtbl {
-        _query_interface: *const c_void,
-        _add_ref: *const c_void,
-        _release: *const c_void,
-        _enum_audio_endpoints: *const c_void,
-        get_default_audio_endpoint: unsafe extern "system" fn(
-            this: *mut c_void,
-            data_flow: i32,
-            role: i32,
-            pp_endpoint: *mut *mut c_void,
-        ) -> HRESULT,
-    }
-
-    #[repr(C)]
-    struct IMMDeviceVtbl {
-        _query_interface: *const c_void,
-        _add_ref: *const c_void,
-        _release: *const c_void,
-        activate: unsafe extern "system" fn(
-            this: *mut c_void,
-            iid: *const GUID,
-            cls_ctx: u32,
-            activation_params: *mut c_void,
-            pp_interface: *mut *mut c_void,
-        ) -> HRESULT,
-    }
-
-    #[repr(C)]
-    struct IAudioEndpointVolumeVtbl {
-        _query_interface: *const c_void,
-        _add_ref: *const c_void,
-        _release: *const c_void,
-        _register_control_change_notify: *const c_void,
-        _unregister_control_change_notify: *const c_void,
-        _get_channel_count: *const c_void,
-        _set_master_volume_level: *const c_void,
-        set_master_volume_level_scalar: unsafe extern "system" fn(
-            this: *mut c_void,
-            level: f32,
-            event_ctx: *const GUID,
-        ) -> HRESULT,
-        _get_master_volume_level: *const c_void,
-        get_master_volume_level_scalar:
-            unsafe extern "system" fn(this: *mut c_void, level: *mut f32) -> HRESULT,
-        _set_channel_volume_level: *const c_void,
-        _set_channel_volume_level_scalar: *const c_void,
-        _get_channel_volume_level: *const c_void,
-        _get_channel_volume_level_scalar: *const c_void,
-        set_mute: unsafe extern "system" fn(
-            this: *mut c_void,
-            mute: BOOL,
-            event_ctx: *const GUID,
-        ) -> HRESULT,
-        get_mute: unsafe extern "system" fn(this: *mut c_void, mute: *mut BOOL) -> HRESULT,
-    }
-
-    struct ComPtr<V> {
-        ptr: NonNull<*const V>,
-    }
-
-    impl<V> ComPtr<V> {
-        /// # Safety
-        /// `raw` must be either null or a valid COM interface pointer whose vtable layout starts
-        /// with `IUnknownVtbl` and matches `V`, with an owned reference count of at least 1.
-        unsafe fn from_raw(raw: *mut c_void, label: &str) -> Result<Self> {
-            let ptr = NonNull::new(raw.cast::<*const V>())
-                .with_context(|| format!("{label} returned a null COM pointer"))?;
-            Ok(Self { ptr })
-        }
-
-        fn as_raw(&self) -> *mut c_void {
-            self.ptr.as_ptr().cast()
-        }
-
-        fn vtbl(&self) -> &V {
-            // SAFETY: `self.ptr` is a live COM interface pointer whose first word points to a
-            // valid static vtable of type `V`.
-            unsafe { &**self.ptr.as_ptr() }
-        }
-    }
-
-    impl<V> Drop for ComPtr<V> {
-        fn drop(&mut self) {
-            // SAFETY: Every COM interface pointer wrapped by `ComPtr` inherits `IUnknown` in
-            // slots 0..2 and owns one reference that must be released on drop.
-            unsafe {
-                let vtbl_ptr = *self.ptr.as_ptr().cast::<*const IUnknownVtbl>();
-                ((*vtbl_ptr).release)(self.ptr.as_ptr().cast());
-            }
-        }
-    }
-
-    fn check_hr(hr: HRESULT, context: &str) -> Result<()> {
-        if hr < 0 {
-            bail!("{context} failed with HRESULT {hr:#010X}");
-        }
-        Ok(())
-    }
 
     fn with_default_audio_endpoint<T>(
-        f: impl FnOnce(&ComPtr<IAudioEndpointVolumeVtbl>) -> Result<T>,
+        f: impl FnOnce(&IAudioEndpointVolume) -> Result<T>,
     ) -> Result<T> {
-        let _com = ComInitGuard::init_sta()?;
+        let _com = MtaComGuard::init_mta()?;
 
-        let mut enum_raw: *mut c_void = null_mut();
-        // SAFETY: Output pointer `enum_raw` is valid and receives an owned `IMMDeviceEnumerator`
-        // pointer on success.
-        let hr = unsafe {
-            CoCreateInstance(
-                &CLSID_MM_DEVICE_ENUMERATOR,
-                null_mut(),
-                CLSCTX_ALL,
-                &IID_IMM_DEVICE_ENUMERATOR,
-                &mut enum_raw,
-            )
+        // SAFETY: COM MTA is initialized on this thread; creates the system MMDeviceEnumerator.
+        let enumerator: IMMDeviceEnumerator = unsafe {
+            WinCoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .context("CoCreateInstance(MMDeviceEnumerator) failed")?
         };
-        check_hr(hr, "CoCreateInstance(MMDeviceEnumerator)")?;
-        // SAFETY: `CoCreateInstance` succeeded with `IID_IMM_DEVICE_ENUMERATOR`.
-        let enumerator: ComPtr<IMMDeviceEnumeratorVtbl> =
-            unsafe { ComPtr::from_raw(enum_raw, "CoCreateInstance(MMDeviceEnumerator)")? };
-
-        let mut dev_raw: *mut c_void = null_mut();
-        // SAFETY: `enumerator` is a valid `IMMDeviceEnumerator` and `dev_raw` receives an owned
-        // `IMMDevice` pointer on success.
-        let hr = unsafe {
-            (enumerator.vtbl().get_default_audio_endpoint)(
-                enumerator.as_raw(),
-                E_RENDER,
-                E_MULTIMEDIA,
-                &mut dev_raw,
-            )
+        // SAFETY: `enumerator` is a valid `IMMDeviceEnumerator`.
+        let device = unsafe {
+            enumerator
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                .context("IMMDeviceEnumerator::GetDefaultAudioEndpoint failed")?
         };
-        check_hr(hr, "IMMDeviceEnumerator::GetDefaultAudioEndpoint")?;
-        // SAFETY: `GetDefaultAudioEndpoint` succeeded with `IMMDevice`.
-        let device: ComPtr<IMMDeviceVtbl> = unsafe {
-            ComPtr::from_raw(dev_raw, "IMMDeviceEnumerator::GetDefaultAudioEndpoint")?
-        };
-        let _ = IID_IMM_DEVICE;
-
-        let mut vol_raw: *mut c_void = null_mut();
-        // SAFETY: `device` is a valid `IMMDevice` and `vol_raw` receives an owned
-        // `IAudioEndpointVolume` pointer on success.
-        let hr = unsafe {
-            (device.vtbl().activate)(
-                device.as_raw(),
-                &IID_IAUDIO_ENDPOINT_VOLUME,
-                CLSCTX_ALL,
-                null_mut(),
-                &mut vol_raw,
-            )
-        };
-        check_hr(hr, "IMMDevice::Activate(IAudioEndpointVolume)")?;
-        // SAFETY: `Activate` succeeded with `IID_IAUDIO_ENDPOINT_VOLUME`.
-        let volume: ComPtr<IAudioEndpointVolumeVtbl> = unsafe {
-            ComPtr::from_raw(vol_raw, "IMMDevice::Activate(IAudioEndpointVolume)")?
+        // SAFETY: `device` is a valid `IMMDevice` and `IAudioEndpointVolume` matches its IID.
+        let volume = unsafe {
+            device
+                .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                .context("IMMDevice::Activate(IAudioEndpointVolume) failed")?
         };
 
         f(&volume)
     }
 
-    fn read_endpoint_mute(vol: &ComPtr<IAudioEndpointVolumeVtbl>) -> Result<bool> {
-        let mut muted: BOOL = 0;
-        // SAFETY: `vol` is a valid `IAudioEndpointVolume` and `muted` is a writable `BOOL`.
-        let hr = unsafe { (vol.vtbl().get_mute)(vol.as_raw(), &mut muted) };
-        check_hr(hr, "IAudioEndpointVolume::GetMute")?;
-        Ok(muted != 0)
+    fn read_endpoint_mute(vol: &IAudioEndpointVolume) -> Result<bool> {
+        // SAFETY: `vol` is a valid `IAudioEndpointVolume`.
+        let muted = unsafe { vol.GetMute().context("IAudioEndpointVolume::GetMute failed")? };
+        Ok(muted.as_bool())
     }
 
-    fn read_endpoint_volume_info(vol: &ComPtr<IAudioEndpointVolumeVtbl>) -> Result<VolumeInfo> {
-        let mut scalar: f32 = 0.0;
-        // SAFETY: `vol` is a valid `IAudioEndpointVolume` and `scalar` is a writable `f32`.
-        let hr = unsafe { (vol.vtbl().get_master_volume_level_scalar)(vol.as_raw(), &mut scalar) };
-        check_hr(hr, "IAudioEndpointVolume::GetMasterVolumeLevelScalar")?;
+    fn read_endpoint_volume_info(vol: &IAudioEndpointVolume) -> Result<VolumeInfo> {
+        // SAFETY: `vol` is a valid `IAudioEndpointVolume`.
+        let scalar = unsafe {
+            vol.GetMasterVolumeLevelScalar()
+                .context("IAudioEndpointVolume::GetMasterVolumeLevelScalar failed")?
+        };
         let percent = scalar_to_percent(scalar)
             .with_context(|| format!("Invalid Core Audio scalar volume value: {scalar}"))?;
         let muted = read_endpoint_mute(vol)?;
@@ -1015,7 +817,12 @@ mod windows_impl {
                     .context("WMI Get(CurrentBrightness) failed")?;
             }
 
-            let percent = if let Ok(v) = u32::try_from(&val) {
+            // SAFETY: Reading the `vt` discriminant and `bVal` only when `vt == VT_UI1`.
+            let percent = if unsafe { val.Anonymous.Anonymous.vt == VT_UI1 } {
+                unsafe { val.Anonymous.Anonymous.Anonymous.bVal }.min(100)
+            } else if let Ok(v) = u16::try_from(&val) {
+                v.min(100) as u8
+            } else if let Ok(v) = u32::try_from(&val) {
                 v.min(100) as u8
             } else if let Ok(v) = i32::try_from(&val) {
                 v.clamp(0, 100) as u8
@@ -1104,7 +911,7 @@ mod windows_impl {
             // SAFETY: `in_params` is a valid spawned instance with Timeout and Brightness fields.
             unsafe {
                 in_params
-                    .Put(w!("Timeout"), 0, &VARIANT::from(1i32), 0)
+                    .Put(w!("Timeout"), 0, &VARIANT::from(0u32), 0)
                     .context("WMI Put(Timeout) failed")?;
                 in_params
                     .Put(w!("Brightness"), 0, &VARIANT::from(pct), 0)
@@ -1160,19 +967,21 @@ mod windows_impl {
 
     impl SystemControlPort for WindowsSystemControl {
         fn get_brightness(&self) -> Result<BrightnessInfo> {
-            match get_brightness_dxva2() {
+            match get_brightness_wmi() {
                 Ok(info) => Ok(info),
-                Err(dxva_err) => get_brightness_wmi()
-                    .map_err(|wmi_err| anyhow::anyhow!("dxva2 failed: {dxva_err}; wmi failed: {wmi_err}")),
+                Err(wmi_err) => get_brightness_dxva2().map_err(|dxva_err| {
+                    anyhow::anyhow!("wmi failed: {wmi_err}; dxva2 failed: {dxva_err}")
+                }),
             }
         }
 
         fn set_brightness(&self, percent: u8) -> Result<BrightnessInfo> {
             let pct = percent.min(100);
-            match set_brightness_dxva2(pct) {
+            match set_brightness_wmi(pct) {
                 Ok(info) => Ok(info),
-                Err(dxva_err) => set_brightness_wmi(pct)
-                    .map_err(|wmi_err| anyhow::anyhow!("dxva2 failed: {dxva_err}; wmi failed: {wmi_err}")),
+                Err(wmi_err) => set_brightness_dxva2(pct).map_err(|dxva_err| {
+                    anyhow::anyhow!("wmi failed: {wmi_err}; dxva2 failed: {dxva_err}")
+                }),
             }
         }
 
@@ -1183,11 +992,11 @@ mod windows_impl {
         fn set_volume(&self, percent: u8) -> Result<VolumeInfo> {
             let scalar = percent_to_scalar(percent);
             with_default_audio_endpoint(|vol| {
-                // SAFETY: `vol` is a valid `IAudioEndpointVolume` and `&GUID_NULL` lives for the call.
-                let hr = unsafe {
-                    (vol.vtbl().set_master_volume_level_scalar)(vol.as_raw(), scalar, &GUID_NULL)
-                };
-                check_hr(hr, "IAudioEndpointVolume::SetMasterVolumeLevelScalar")?;
+                // SAFETY: `vol` is a valid `IAudioEndpointVolume`; null event context is allowed.
+                unsafe {
+                    vol.SetMasterVolumeLevelScalar(scalar, null())
+                        .context("IAudioEndpointVolume::SetMasterVolumeLevelScalar failed")?;
+                }
                 read_endpoint_volume_info(vol)
             })
         }
@@ -1198,10 +1007,11 @@ mod windows_impl {
                     Some(m) => m,
                     None => !read_endpoint_mute(vol)?,
                 };
-                let mute_flag: BOOL = if target { 1 } else { 0 };
-                // SAFETY: `vol` is a valid `IAudioEndpointVolume` and `&GUID_NULL` lives for the call.
-                let hr = unsafe { (vol.vtbl().set_mute)(vol.as_raw(), mute_flag, &GUID_NULL) };
-                check_hr(hr, "IAudioEndpointVolume::SetMute")?;
+                // SAFETY: `vol` is a valid `IAudioEndpointVolume`; null event context is allowed.
+                unsafe {
+                    vol.SetMute(target, null())
+                        .context("IAudioEndpointVolume::SetMute failed")?;
+                }
                 read_endpoint_volume_info(vol)
             })
         }
@@ -1315,10 +1125,35 @@ mod tests {
         );
         assert_eq!(parse_brightnessctl_machine("bad"), None);
 
+        assert_eq!(parse_ddcutil_brief_raw("VCP 10 C 30 60\n"), Some((30, 60)));
+        assert_eq!(parse_ddcutil_brief_raw("VCP 10 C 5 0\n"), None);
+        assert_eq!(parse_ddcutil_brief_raw("VCP 12 C 50 100\n"), None);
+
         assert_eq!(parse_ddcutil_brief("VCP 10 C 30 60\n"), Some(50));
         assert_eq!(parse_ddcutil_brief("VCP 10 C 100 100\n"), Some(100));
         assert_eq!(parse_ddcutil_brief("VCP 10 C 5 0\n"), None);
         assert_eq!(parse_ddcutil_brief("VCP 12 C 50 100\n"), None);
+    }
+
+    #[test]
+    fn battery_supply_filtering() {
+        assert!(is_system_battery_supply("BAT0", None, None));
+        assert!(is_system_battery_supply(
+            "macsmc-battery",
+            Some("Battery"),
+            None
+        ));
+        assert!(!is_system_battery_supply(
+            "hidpp_battery_0",
+            Some("Battery"),
+            Some("Device\n")
+        ));
+        assert!(!is_system_battery_supply("AC0", Some("Mains"), None));
+        assert!(is_system_battery_supply(
+            "BAT1",
+            Some("Battery\n"),
+            Some("System\n")
+        ));
     }
 
     #[test]
