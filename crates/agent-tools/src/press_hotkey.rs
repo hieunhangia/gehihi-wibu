@@ -315,9 +315,10 @@ mod tests {
         let mut reg = ToolRegistry::new();
         reg.register(tool).unwrap();
         assert_eq!(
-            reg.resolve_scheduling(PRESS_HOTKEY_TOOL_NAME, None),
-            Some(gemini_live::protocol::FunctionResponseScheduling::WhenIdle)
+            reg.resolve_behavior(PRESS_HOTKEY_TOOL_NAME, None),
+            gemini_live::protocol::FunctionBehavior::Blocking
         );
+        assert_eq!(reg.resolve_scheduling(PRESS_HOTKEY_TOOL_NAME, None), None);
     }
 
     #[tokio::test]

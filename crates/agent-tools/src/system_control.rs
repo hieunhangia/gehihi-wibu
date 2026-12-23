@@ -376,12 +376,33 @@ mod tests {
     }
 
     #[test]
-    fn declaration_serializes_non_blocking() {
+    fn declaration_behavior_matches_thinking_level() {
+        use gemini_live::protocol::{FunctionBehavior, ThinkingLevel};
+        use live_session::ToolRegistry;
+
         let tool = SystemControlTool::new(Arc::new(MockSystemControl::new()));
         let decl = tool.declaration();
         assert_eq!(decl.name, SYSTEM_CONTROL_TOOL_NAME);
-        let wire = serde_json::to_value(&decl).unwrap();
-        assert_eq!(wire["behavior"], "NON_BLOCKING");
+        let pure_wire = serde_json::to_value(&decl).unwrap();
+        assert!(pure_wire.get("behavior").is_none());
+
+        let mut reg = ToolRegistry::new();
+        reg.register(tool).unwrap();
+        assert_eq!(
+            reg.resolve_behavior(SYSTEM_CONTROL_TOOL_NAME, None),
+            FunctionBehavior::Blocking
+        );
+        assert_eq!(reg.resolve_scheduling(SYSTEM_CONTROL_TOOL_NAME, None), None);
+        let fast_decls = reg.declarations_for(None);
+        assert_eq!(
+            serde_json::to_value(&fast_decls[0]).unwrap()["behavior"],
+            "BLOCKING"
+        );
+        let low_decls = reg.declarations_for(Some(ThinkingLevel::Low));
+        assert_eq!(
+            serde_json::to_value(&low_decls[0]).unwrap()["behavior"],
+            "NON_BLOCKING"
+        );
     }
 
     #[tokio::test]

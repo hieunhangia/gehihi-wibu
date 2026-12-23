@@ -12,10 +12,10 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config};
 
 use crate::protocol::{
-    AUDIO_STREAM_END_JSON, FunctionDeclaration, FunctionResponsePayload, GeminiEvent, SetupOptions,
-    ThinkingLevel, build_client_text_message, build_context_update_message,
-    build_setup_message_with_options, build_tool_response_message, encode_realtime_audio_json,
-    encode_realtime_video_json, parse_server_message,
+    AUDIO_STREAM_END_JSON, FunctionResponsePayload, GeminiEvent, MediaResolution,
+    SessionFunctionDeclaration, SetupOptions, ThinkingLevel, build_context_update_message,
+    build_realtime_text_message, build_setup_message_with_options, build_tool_response_message,
+    encode_realtime_audio_json, encode_realtime_video_json, parse_server_message,
 };
 
 pub const DEFAULT_GEMINI_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
@@ -34,8 +34,9 @@ pub struct GeminiSessionConfig {
     pub voice: String,
     pub language_code: Option<String>,
     pub system_instruction: String,
-    pub tool_declarations: Vec<FunctionDeclaration>,
+    pub tool_declarations: Vec<SessionFunctionDeclaration>,
     pub thinking_level: Option<ThinkingLevel>,
+    pub media_resolution: Option<MediaResolution>,
     pub proactive_video: bool,
     pub enable_session_resumption: bool,
     pub session_resumption_handle: Option<String>,
@@ -46,7 +47,7 @@ impl fmt::Debug for GeminiSessionConfig {
         let tool_names: Vec<&str> = self
             .tool_declarations
             .iter()
-            .map(|t| t.name.as_str())
+            .map(|t| t.declaration.name.as_str())
             .collect();
 
         f.debug_struct("GeminiSessionConfig")
@@ -58,6 +59,7 @@ impl fmt::Debug for GeminiSessionConfig {
             .field("system_instruction", &self.system_instruction)
             .field("tool_declarations", &tool_names)
             .field("thinking_level", &self.thinking_level)
+            .field("media_resolution", &self.media_resolution)
             .field("proactive_video", &self.proactive_video)
             .field("enable_session_resumption", &self.enable_session_resumption)
             .field(
@@ -105,8 +107,8 @@ impl GeminiSender {
 
     /// Send a user text turn to Gemini Live.
     pub async fn send_text(&mut self, text: &str) -> Result<()> {
-        let payload = serde_json::to_string(&build_client_text_message(text))
-            .context("failed to serialize client text message")?;
+        let payload = serde_json::to_string(&build_realtime_text_message(text))
+            .context("failed to serialize realtime text message")?;
         self.send_json_text(payload).await
     }
 
@@ -124,7 +126,7 @@ impl GeminiSender {
     pub async fn send_context_update(
         &mut self,
         system_instruction: Option<&str>,
-        tools: Option<&[FunctionDeclaration]>,
+        tools: Option<&[SessionFunctionDeclaration]>,
     ) -> Result<()> {
         let has_instruction = system_instruction
             .map(str::trim)
@@ -217,6 +219,7 @@ pub async fn connect_session(cfg: &GeminiSessionConfig) -> Result<(GeminiSender,
         system_instruction: &cfg.system_instruction,
         tools: &cfg.tool_declarations,
         thinking_level: cfg.thinking_level,
+        media_resolution: cfg.media_resolution,
         proactive_video: cfg.proactive_video,
         enable_session_resumption: cfg.enable_session_resumption,
         session_resumption_handle: cfg.session_resumption_handle.as_deref(),
@@ -290,7 +293,9 @@ mod tests {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
     use super::*;
-    use crate::protocol::{FunctionCall, FunctionResponseScheduling};
+    use crate::protocol::{
+        FunctionBehavior, FunctionCall, FunctionDeclaration, FunctionResponseScheduling,
+    };
 
     fn test_session_config(ws_url: String) -> GeminiSessionConfig {
         GeminiSessionConfig {
@@ -300,12 +305,16 @@ mod tests {
             voice: "Aoede".to_string(),
             language_code: Some("en-US".to_string()),
             system_instruction: "Assist the user".to_string(),
-            tool_declarations: vec![FunctionDeclaration {
-                name: "get_time".to_string(),
-                description: "Get current time".to_string(),
-                parameters: json!({ "type": "object" }),
+            tool_declarations: vec![SessionFunctionDeclaration {
+                declaration: FunctionDeclaration {
+                    name: "get_time".to_string(),
+                    description: "Get current time".to_string(),
+                    parameters: json!({ "type": "object" }),
+                },
+                behavior: FunctionBehavior::NonBlocking,
             }],
             thinking_level: Some(ThinkingLevel::Low),
+            media_resolution: Some(MediaResolution::Medium),
             proactive_video: true,
             enable_session_resumption: true,
             session_resumption_handle: Some("secret-resume-handle".to_string()),
@@ -317,10 +326,13 @@ mod tests {
         let mut session_cfg = test_session_config(DEFAULT_GEMINI_WS_URL.to_string());
         session_cfg.api_key = "my-secret-api-key".to_string();
         session_cfg.session_resumption_handle = Some("secret-handle-value".to_string());
-        session_cfg.tool_declarations.push(FunctionDeclaration {
-            name: "search_web".to_string(),
-            description: "desc".to_string(),
-            parameters: json!({}),
+        session_cfg.tool_declarations.push(SessionFunctionDeclaration {
+            declaration: FunctionDeclaration {
+                name: "search_web".to_string(),
+                description: "desc".to_string(),
+                parameters: json!({}),
+            },
+            behavior: FunctionBehavior::Blocking,
         });
 
         let dbg = format!("{session_cfg:?}");
@@ -361,6 +373,10 @@ mod tests {
                 "LOW"
             );
             assert_eq!(
+                setup_val["setup"]["generationConfig"]["mediaResolution"],
+                "MEDIA_RESOLUTION_MEDIUM"
+            );
+            assert_eq!(
                 setup_val["setup"]["sessionResumption"]["handle"],
                 "secret-resume-handle"
             );
@@ -393,10 +409,7 @@ mod tests {
             let text_msg: Value =
                 serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
                     .unwrap();
-            assert_eq!(
-                text_msg["clientContent"]["turns"][0]["parts"][0]["text"],
-                "hello"
-            );
+            assert_eq!(text_msg["realtimeInput"]["text"], "hello");
 
             let ctx_msg: Value =
                 serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())

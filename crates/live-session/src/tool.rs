@@ -9,7 +9,8 @@ use bytes::Bytes;
 use serde_json::{Value, json};
 
 use gemini_live::protocol::{
-    FunctionCall, FunctionDeclaration, FunctionResponseScheduling, ThinkingLevel,
+    FunctionBehavior, FunctionCall, FunctionDeclaration, FunctionResponseScheduling,
+    SessionFunctionDeclaration, ThinkingLevel,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -93,6 +94,14 @@ pub trait Tool: Send + Sync {
         FunctionResponseScheduling::WhenIdle
     }
 
+    fn preferred_behavior(&self) -> FunctionBehavior {
+        if self.response_scheduling() == FunctionResponseScheduling::Silent {
+            FunctionBehavior::NonBlocking
+        } else {
+            FunctionBehavior::Blocking
+        }
+    }
+
     fn reports_busy_activity(&self) -> bool {
         true
     }
@@ -159,8 +168,23 @@ impl ToolRegistry {
         self.ordered.iter().map(|t| t.name()).collect()
     }
 
-    pub fn declarations(&self) -> Vec<FunctionDeclaration> {
-        self.ordered.iter().map(|t| t.declaration()).collect()
+    pub fn declarations_for(
+        &self,
+        thinking_level: Option<ThinkingLevel>,
+    ) -> Vec<SessionFunctionDeclaration> {
+        let force_non_blocking =
+            thinking_level.is_some_and(ThinkingLevel::is_background_thinking);
+        self.ordered
+            .iter()
+            .map(|t| SessionFunctionDeclaration {
+                declaration: t.declaration(),
+                behavior: if force_non_blocking {
+                    FunctionBehavior::NonBlocking
+                } else {
+                    t.preferred_behavior()
+                },
+            })
+            .collect()
     }
 
     pub fn system_instructions(&self) -> Vec<&str> {
@@ -194,13 +218,30 @@ impl ToolRegistry {
             .is_none_or(|t| t.counts_toward_budget())
     }
 
-    /// Determine response scheduling for a tool call based on thinking level.
+    /// Resolve the execution behavior for a tool given the session's thinking level.
+    pub fn resolve_behavior(
+        &self,
+        name: &str,
+        thinking_level: Option<ThinkingLevel>,
+    ) -> FunctionBehavior {
+        if thinking_level.is_some_and(ThinkingLevel::is_background_thinking) {
+            return FunctionBehavior::NonBlocking;
+        }
+        self.by_name
+            .get(name)
+            .map_or(FunctionBehavior::Blocking, |t| t.preferred_behavior())
+    }
+
+    /// Determine response scheduling for a tool call based on thinking level and resolved behavior.
     pub fn resolve_scheduling(
         &self,
         name: &str,
         thinking_level: Option<ThinkingLevel>,
     ) -> Option<FunctionResponseScheduling> {
         if thinking_level.is_some_and(ThinkingLevel::is_background_thinking) {
+            return None;
+        }
+        if self.resolve_behavior(name, thinking_level) == FunctionBehavior::Blocking {
             return None;
         }
         Some(self.by_name.get(name)?.response_scheduling())
@@ -310,7 +351,13 @@ mod tests {
         );
 
         assert_eq!(reg.names(), vec!["alpha", "beta"]);
-        assert_eq!(reg.declarations().len(), 2);
+        let decls_fast = reg.declarations_for(None);
+        assert_eq!(decls_fast.len(), 2);
+        assert_eq!(decls_fast[0].behavior, FunctionBehavior::NonBlocking);
+        assert_eq!(decls_fast[1].behavior, FunctionBehavior::Blocking);
+        let decls_low = reg.declarations_for(Some(ThinkingLevel::Low));
+        assert_eq!(decls_low[0].behavior, FunctionBehavior::NonBlocking);
+        assert_eq!(decls_low[1].behavior, FunctionBehavior::NonBlocking);
         assert_eq!(reg.system_instructions(), vec!["inst-alpha"]);
     }
 
@@ -348,13 +395,13 @@ mod tests {
     }
 
     #[test]
-    fn status_texts_and_resolve_scheduling() {
+    fn status_texts_and_resolve_behavior_and_scheduling() {
         let mut reg = ToolRegistry::new();
         reg.register(DummyTool {
-            name: "nb",
+            name: "silent",
             busy: "Custom busy",
             err_notice: "Custom err",
-            scheduling: FunctionResponseScheduling::Interrupt,
+            scheduling: FunctionResponseScheduling::Silent,
             instruction: None,
         })
         .unwrap();
@@ -367,8 +414,8 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(reg.busy_status_text("nb"), "Custom busy");
-        assert_eq!(reg.error_notice_text("nb"), "Custom err");
+        assert_eq!(reg.busy_status_text("silent"), "Custom busy");
+        assert_eq!(reg.error_notice_text("silent"), "Custom err");
         assert_eq!(reg.busy_status_text("unknown"), DEFAULT_TOOL_BUSY_STATUS_TEXT);
         assert_eq!(
             reg.error_notice_text("unknown"),
@@ -376,20 +423,54 @@ mod tests {
         );
 
         assert_eq!(
-            reg.resolve_scheduling("nb", None),
-            Some(FunctionResponseScheduling::Interrupt)
+            reg.resolve_behavior("silent", None),
+            FunctionBehavior::NonBlocking
         );
         assert_eq!(
-            reg.resolve_scheduling("nb", Some(ThinkingLevel::Minimal)),
-            Some(FunctionResponseScheduling::Interrupt)
+            reg.resolve_scheduling("silent", None),
+            Some(FunctionResponseScheduling::Silent)
         );
-        assert_eq!(reg.resolve_scheduling("nb", Some(ThinkingLevel::Low)), None);
-        assert_eq!(reg.resolve_scheduling("nb", Some(ThinkingLevel::Medium)), None);
-        assert_eq!(reg.resolve_scheduling("nb", Some(ThinkingLevel::High)), None);
+        assert_eq!(
+            reg.resolve_scheduling("silent", Some(ThinkingLevel::Minimal)),
+            Some(FunctionResponseScheduling::Silent)
+        );
+        assert_eq!(
+            reg.resolve_behavior("silent", Some(ThinkingLevel::Low)),
+            FunctionBehavior::NonBlocking
+        );
+        assert_eq!(
+            reg.resolve_scheduling("silent", Some(ThinkingLevel::Low)),
+            None
+        );
+        assert_eq!(
+            reg.resolve_scheduling("silent", Some(ThinkingLevel::Medium)),
+            None
+        );
+        assert_eq!(
+            reg.resolve_scheduling("silent", Some(ThinkingLevel::High)),
+            None
+        );
 
         assert_eq!(
-            reg.resolve_scheduling("default_sched", None),
-            Some(FunctionResponseScheduling::WhenIdle)
+            reg.resolve_behavior("default_sched", None),
+            FunctionBehavior::Blocking
+        );
+        assert_eq!(reg.resolve_scheduling("default_sched", None), None);
+        assert_eq!(
+            reg.resolve_behavior("default_sched", Some(ThinkingLevel::Minimal)),
+            FunctionBehavior::Blocking
+        );
+        assert_eq!(
+            reg.resolve_scheduling("default_sched", Some(ThinkingLevel::Minimal)),
+            None
+        );
+        assert_eq!(
+            reg.resolve_behavior("default_sched", Some(ThinkingLevel::Low)),
+            FunctionBehavior::NonBlocking
+        );
+        assert_eq!(
+            reg.resolve_scheduling("default_sched", Some(ThinkingLevel::Low)),
+            None
         );
         assert_eq!(reg.resolve_scheduling("unknown", None), None);
     }

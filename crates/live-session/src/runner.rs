@@ -243,7 +243,7 @@ fn spawn_tool_execution(
     tools: &Arc<ToolRegistry>,
     session_state: &mut SessionState,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
     active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
     tool_done_tx: &mpsc::Sender<ToolFinishedMsg>,
 ) {
@@ -298,6 +298,14 @@ fn spawn_tool_execution(
         });
         tool_handles.insert(run_id, handle);
     } else {
+        let normalized_call_id = call.id.as_deref().and_then(|id| {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
         let handle = tokio::spawn(async move {
             let outcome = tools_clone.execute(&call).await;
             if outcome.failed {
@@ -326,7 +334,7 @@ fn spawn_tool_execution(
                 })
                 .await;
         });
-        silent_tool_handles.push(handle);
+        silent_tool_handles.push((normalized_call_id, handle));
     }
 }
 
@@ -361,13 +369,23 @@ async fn flush_activity(
 
 fn abort_all_tools(
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
 ) {
     for (_, handle) in tool_handles.drain() {
         handle.abort();
     }
-    for handle in silent_tool_handles.drain(..) {
+    for (_, handle) in silent_tool_handles.drain(..) {
         handle.abort();
+    }
+}
+
+fn annotate_verification_frame_sent(response: &mut serde_json::Value, sent: bool) {
+    if let Some(verification) = response
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("verification"))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        verification.insert("frame_sent".to_string(), json!(sent));
     }
 }
 
@@ -375,22 +393,25 @@ async fn send_post_action_frame_if_allowed(
     tx: &mut GeminiSender,
     screen_active: bool,
     frame: Option<ToolVisualFrame>,
-) -> Result<()> {
+) -> Result<bool> {
     if !screen_active {
-        return Ok(());
+        return Ok(false);
     }
     let Some(frame) = frame else {
-        return Ok(());
+        return Ok(false);
     };
     match validate_video_frame_bytes(frame.mime_type, &frame.data) {
-        Ok(norm_mime) => send_with_timeout(tx.send_video_frame(norm_mime, &frame.data)).await,
+        Ok(norm_mime) => {
+            send_with_timeout(tx.send_video_frame(norm_mime, &frame.data)).await?;
+            Ok(true)
+        }
         Err(reason) => {
             tracing::debug!(
                 reason,
                 size = frame.data.len(),
                 "Skipping invalid post-action video frame"
             );
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -418,7 +439,7 @@ async fn run_session(
 ) {
     let mut active_tx: Option<GeminiSender> = None;
     let mut tool_handles: HashMap<ToolRunId, JoinHandle<()>> = HashMap::new();
-    let mut silent_tool_handles: Vec<JoinHandle<()>> = Vec::new();
+    let mut silent_tool_handles: Vec<(Option<String>, JoinHandle<()>)> = Vec::new();
 
     run_session_inner(
         session_cfg,
@@ -450,7 +471,7 @@ async fn run_session_inner(
     shutdown_rx: &mut watch::Receiver<bool>,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
 ) {
     if let Some(voice) = opts
         .voice_override
@@ -460,7 +481,7 @@ async fn run_session_inner(
     {
         session_cfg.voice = voice.to_string();
     }
-    session_cfg.tool_declarations = tools.declarations();
+    session_cfg.tool_declarations = tools.declarations_for(session_cfg.thinking_level);
     session_cfg.system_instruction = build_effective_system_instruction(
         tools,
         Local::now(),
@@ -523,19 +544,6 @@ async fn run_session_inner(
 
     *active_tx = Some(tx);
 
-    if !emit_event(
-        event_tx,
-        SessionEvent::Ready {
-            model: session_cfg.model.clone(),
-            voice: session_cfg.voice.clone(),
-            web_search_enabled: tools.contains("web_search"),
-        },
-    )
-    .await
-    {
-        return;
-    }
-
     if opts.greet_on_connect
         && let Some(tx) = active_tx.as_mut()
     {
@@ -558,6 +566,19 @@ async fn run_session_inner(
         }
     }
 
+    if !emit_event(
+        event_tx,
+        SessionEvent::Ready {
+            model: session_cfg.model.clone(),
+            voice: session_cfg.voice.clone(),
+            web_search_enabled: tools.contains("web_search"),
+        },
+    )
+    .await
+    {
+        return;
+    }
+
     let (tool_done_tx, mut tool_done_rx) = mpsc::channel::<ToolFinishedMsg>(CMD_CHANNEL_CAPACITY);
     let mut session_state = SessionState::new(
         session_cfg.enable_session_resumption,
@@ -572,6 +593,38 @@ async fn run_session_inner(
             _ = wait_for_shutdown(shutdown_rx) => {
                 active_tool_meta.clear();
                 LoopStep::Break
+            }
+            events_res = gemini_rx.next_events() => {
+                match events_res {
+                    Ok(Some(events)) => {
+                        handle_gemini_events(
+                            events,
+                            tools,
+                            &session_cfg,
+                            opts.tool_policy.as_ref(),
+                            &mut session_state,
+                            &mut session_guard,
+                            active_tx,
+                            tool_handles,
+                            silent_tool_handles,
+                            &mut active_tool_meta,
+                            &tool_done_tx,
+                            event_tx,
+                        )
+                        .await
+                    }
+                    Ok(None) => LoopStep::Reconnect {
+                        immediate_first_attempt: false,
+                        emit_error_if_unresumable: false,
+                    },
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Gemini WebSocket receive error");
+                        LoopStep::Reconnect {
+                            immediate_first_attempt: false,
+                            emit_error_if_unresumable: true,
+                        }
+                    }
+                }
             }
             tool_msg = tool_done_rx.recv() => {
                 match tool_msg {
@@ -590,6 +643,7 @@ async fn run_session_inner(
                                 }
                                 let tool_name = msg.payload.name.clone();
                                 let followup = expects_model_followup(msg.payload.scheduling);
+                                let had_post_action_frame = msg.post_action_frame.is_some();
                                 let write_res = if let Some(tx) = active_tx.as_mut() {
                                     match send_post_action_frame_if_allowed(
                                         tx,
@@ -598,7 +652,13 @@ async fn run_session_inner(
                                     )
                                     .await
                                     {
-                                        Ok(()) => {
+                                        Ok(sent) => {
+                                            if had_post_action_frame {
+                                                annotate_verification_frame_sent(
+                                                    &mut msg.payload.response,
+                                                    sent,
+                                                );
+                                            }
                                             send_with_timeout(tx.send_tool_response(&[msg.payload]))
                                                 .await
                                         }
@@ -652,6 +712,7 @@ async fn run_session_inner(
                                 inject_guardrail_warning(&mut msg.payload.response, warning);
                             }
                             let followup = expects_model_followup(msg.payload.scheduling);
+                            let had_post_action_frame = msg.post_action_frame.is_some();
                             let write_res = if let Some(tx) = active_tx.as_mut() {
                                 match send_post_action_frame_if_allowed(
                                     tx,
@@ -660,7 +721,13 @@ async fn run_session_inner(
                                 )
                                 .await
                                 {
-                                    Ok(()) => {
+                                    Ok(sent) => {
+                                        if had_post_action_frame {
+                                            annotate_verification_frame_sent(
+                                                &mut msg.payload.response,
+                                                sent,
+                                            );
+                                        }
                                         send_with_timeout(tx.send_tool_response(&[msg.payload]))
                                             .await
                                     }
@@ -709,38 +776,6 @@ async fn run_session_inner(
                     event_tx,
                 )
                 .await
-            }
-            events_res = gemini_rx.next_events() => {
-                match events_res {
-                    Ok(Some(events)) => {
-                        handle_gemini_events(
-                            events,
-                            tools,
-                            &session_cfg,
-                            opts.tool_policy.as_ref(),
-                            &mut session_state,
-                            &mut session_guard,
-                            active_tx,
-                            tool_handles,
-                            silent_tool_handles,
-                            &mut active_tool_meta,
-                            &tool_done_tx,
-                            event_tx,
-                        )
-                        .await
-                    }
-                    Ok(None) => LoopStep::Reconnect {
-                        immediate_first_attempt: false,
-                        emit_error_if_unresumable: false,
-                    },
-                    Err(err) => {
-                        tracing::warn!(error = %err, "Gemini WebSocket receive error");
-                        LoopStep::Reconnect {
-                            immediate_first_attempt: false,
-                            emit_error_if_unresumable: true,
-                        }
-                    }
-                }
             }
         };
 
@@ -799,7 +834,7 @@ async fn handle_command(
     session_guard: &mut SessionGuard,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
     active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
     event_tx: &mpsc::Sender<SessionEvent>,
 ) -> LoopStep {
@@ -910,7 +945,7 @@ async fn handle_gemini_events(
     session_guard: &mut SessionGuard,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
     active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
     tool_done_tx: &mpsc::Sender<ToolFinishedMsg>,
     event_tx: &mpsc::Sender<SessionEvent>,
@@ -977,7 +1012,7 @@ async fn handle_gemini_events(
             }
             GeminiEvent::ToolCall { function_calls } => {
                 tool_handles.retain(|_, handle| !handle.is_finished());
-                silent_tool_handles.retain(|handle| !handle.is_finished());
+                silent_tool_handles.retain(|(_, handle)| !handle.is_finished());
                 let mut blocked_responses: Vec<FunctionResponsePayload> = Vec::new();
 
                 for call in function_calls {
@@ -1069,6 +1104,20 @@ async fn handle_gemini_events(
                         handle.abort();
                     }
                 }
+                for raw_id in &ids {
+                    let trimmed = raw_id.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    silent_tool_handles.retain(|(cid, handle)| {
+                        if cid.as_deref() == Some(trimmed) {
+                            handle.abort();
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
             }
             GeminiEvent::SetupComplete => {}
         }
@@ -1095,7 +1144,7 @@ async fn attempt_upstream_reconnect(
     session_state: &mut SessionState,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<JoinHandle<()>>,
+    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
     cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     event_tx: &mpsc::Sender<SessionEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -1241,6 +1290,7 @@ mod tests {
             system_instruction: String::new(),
             tool_declarations: Vec::new(),
             thinking_level: None,
+            media_resolution: None,
             proactive_video: true,
             enable_session_resumption: true,
             session_resumption_handle: None,
@@ -1381,10 +1431,7 @@ mod tests {
             let text_msg: Value =
                 serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
                     .unwrap();
-            assert_eq!(
-                text_msg["clientContent"]["turns"][0]["parts"][0]["text"],
-                "Xin chào"
-            );
+            assert_eq!(text_msg["realtimeInput"]["text"], "Xin chào");
 
             write
                 .send(Message::text(
@@ -1492,7 +1539,18 @@ mod tests {
                 let ws = accept_async(stream).await.unwrap();
                 let (mut write, mut read) = ws.split();
 
-                let _setup = read.next().await.unwrap().unwrap();
+                let setup: Value =
+                    serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                let decls = setup["setup"]["tools"][0]["functionDeclarations"]
+                    .as_array()
+                    .unwrap();
+                let expected_behavior = if thinking_level.is_some() {
+                    "NON_BLOCKING"
+                } else {
+                    "BLOCKING"
+                };
+                assert!(decls.iter().all(|d| d["behavior"] == expected_behavior));
                 write
                     .send(Message::text(json!({ "setupComplete": {} }).to_string()))
                     .await
@@ -1519,18 +1577,11 @@ mod tests {
                     serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
                         .unwrap();
                 assert_eq!(resp_ok["toolResponse"]["functionResponses"][0]["id"], "c-ok");
-                if thinking_level.is_some() {
-                    assert!(
-                        resp_ok["toolResponse"]["functionResponses"][0]
-                            .get("scheduling")
-                            .is_none()
-                    );
-                } else {
-                    assert_eq!(
-                        resp_ok["toolResponse"]["functionResponses"][0]["scheduling"],
-                        "WHEN_IDLE"
-                    );
-                }
+                assert!(
+                    resp_ok["toolResponse"]["functionResponses"][0]
+                        .get("scheduling")
+                        .is_none()
+                );
 
                 // 2. Failing tool call
                 write
@@ -1726,10 +1777,7 @@ mod tests {
             let text_msg: Value =
                 serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
                     .unwrap();
-            assert_eq!(
-                text_msg["clientContent"]["turns"][0]["parts"][0]["text"],
-                "after-dedup"
-            );
+            assert_eq!(text_msg["realtimeInput"]["text"], "after-dedup");
             done_srv.notify_one();
 
             while let Some(Ok(msg)) = read.next().await {
@@ -1818,10 +1866,7 @@ mod tests {
                 let text_msg: Value =
                     serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap())
                         .unwrap();
-                assert_eq!(
-                    text_msg["clientContent"]["turns"][0]["parts"][0]["text"],
-                    "on-conn-2"
-                );
+                assert_eq!(text_msg["realtimeInput"]["text"], "on-conn-2");
                 done_srv.notify_one();
 
                 while let Some(Ok(msg)) = r2.next().await {
@@ -1902,10 +1947,7 @@ mod tests {
                 let text_msg: Value =
                     serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap())
                         .unwrap();
-                assert_eq!(
-                    text_msg["clientContent"]["turns"][0]["parts"][0]["text"],
-                    "after-drop"
-                );
+                assert_eq!(text_msg["realtimeInput"]["text"], "after-drop");
                 done_srv.notify_one();
 
                 while let Some(Ok(msg)) = r2.next().await {
@@ -2086,10 +2128,7 @@ mod tests {
 
             let greet_msg: Value =
                 serde_json::from_str(r1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-            assert_eq!(
-                greet_msg["clientContent"]["turns"][0]["parts"][0]["text"],
-                INITIAL_GREETING_TRIGGER
-            );
+            assert_eq!(greet_msg["realtimeInput"]["text"], INITIAL_GREETING_TRIGGER);
 
             w1.send(Message::text(
                 json!({
@@ -2133,10 +2172,7 @@ mod tests {
 
             let text_msg: Value =
                 serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-            assert_eq!(
-                text_msg["clientContent"]["turns"][0]["parts"][0]["text"],
-                "Sau khi kết nối lại"
-            );
+            assert_eq!(text_msg["realtimeInput"]["text"], "Sau khi kết nối lại");
             done_srv.notify_one();
 
             while let Some(Ok(msg)) = r2.next().await {
@@ -3110,6 +3146,9 @@ mod tests {
                     parameters: json!({ "type": "object", "properties": {} }),
                 }
             }
+            fn preferred_behavior(&self) -> gemini_live::protocol::FunctionBehavior {
+                gemini_live::protocol::FunctionBehavior::NonBlocking
+            }
             fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
                 Box::pin(async move {
                     self.0.fetch_add(1, Ordering::SeqCst);
@@ -3242,5 +3281,344 @@ mod tests {
         join.await.unwrap();
         server.await.unwrap();
         assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn greeting_sent_before_ready_event() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(Notify::new());
+        let done_srv = Arc::clone(&done);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            let first_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(first_msg["realtimeInput"]["text"], INITIAL_GREETING_TRIGGER);
+
+            let second_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(second_msg["realtimeInput"]["text"], "after-ready");
+            done_srv.notify_one();
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(ToolRegistry::new()),
+            StartSessionOptions {
+                greet_on_connect: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        handle.send_text("after-ready".to_string()).await.unwrap();
+        done.notified().await;
+
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_tool_aborted_by_tool_call_cancellation() {
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        struct SlowSilentTool {
+            started: Arc<Notify>,
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl Tool for SlowSilentTool {
+            fn name(&self) -> &'static str {
+                "slow_silent"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "slow_silent".to_string(),
+                    description: "slow silent".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn response_scheduling(&self) -> FunctionResponseScheduling {
+                FunctionResponseScheduling::Silent
+            }
+            fn reports_busy_activity(&self) -> bool {
+                false
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                let started = Arc::clone(&self.started);
+                let cancelled = Arc::clone(&self.cancelled);
+                Box::pin(async move {
+                    let guard = DropGuard(cancelled);
+                    started.notify_one();
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    std::mem::forget(guard);
+                    ToolOutcome::ok(json!({ "ok": true }))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started_srv = Arc::clone(&started);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{
+                                "id": "  sil-1  ",
+                                "name": "slow_silent",
+                                "args": {}
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            started_srv.notified().await;
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCallCancellation": {
+                            "ids": ["sil-1"]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(SlowSilentTool {
+            started,
+            cancelled: Arc::clone(&cancelled),
+        })
+        .unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(cancelled.load(Ordering::SeqCst));
+
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_action_frame_annotates_verification_frame_sent() {
+        struct VerifyTool {
+            name: &'static str,
+            frame: Option<(&'static str, Bytes)>,
+        }
+
+        impl Tool for VerifyTool {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: self.name.to_string(),
+                    description: "verify tool".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                let frame = self.frame.clone();
+                Box::pin(async move {
+                    let mut outcome = ToolOutcome::ok(json!({
+                        "ok": true,
+                        "verification": { "changed": true }
+                    }));
+                    if let Some((mime, data)) = frame {
+                        outcome = outcome.with_post_action_frame(mime, data);
+                    }
+                    outcome
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            // 1. Valid frame with screen_active = true -> frame_sent = true
+            write
+                .send(Message::text(
+                    json!({ "toolCall": { "functionCalls": [{ "id": "vf-1", "name": "vf_ok", "args": {} }] } }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let video: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(video["realtimeInput"]["video"]["mimeType"], "image/jpeg");
+            let r1: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                r1["toolResponse"]["functionResponses"][0]["response"]["verification"]["frame_sent"],
+                true
+            );
+
+            // 2. Invalid frame -> frame_sent = false
+            write
+                .send(Message::text(
+                    json!({ "toolCall": { "functionCalls": [{ "id": "vf-2", "name": "vf_bad", "args": {} }] } }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let r2: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                r2["toolResponse"]["functionResponses"][0]["response"]["verification"]["frame_sent"],
+                false
+            );
+
+            // 3. No post_action_frame -> frame_sent omitted
+            write
+                .send(Message::text(
+                    json!({ "toolCall": { "functionCalls": [{ "id": "vf-3", "name": "vf_none", "args": {} }] } }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let r3: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert!(
+                r3["toolResponse"]["functionResponses"][0]["response"]["verification"]
+                    .get("frame_sent")
+                    .is_none()
+            );
+
+            // 4. screen_active = false + valid frame -> frame_sent = false
+            let _ctx: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            write
+                .send(Message::text(
+                    json!({ "toolCall": { "functionCalls": [{ "id": "vf-4", "name": "vf_ok", "args": {} }] } }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let r4: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert!(r4.get("realtimeInput").is_none());
+            assert_eq!(
+                r4["toolResponse"]["functionResponses"][0]["response"]["verification"]["frame_sent"],
+                false
+            );
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(VerifyTool {
+            name: "vf_ok",
+            frame: Some(("image/jpeg", Bytes::from_static(b"ok-frame"))),
+        })
+        .unwrap();
+        reg.register(VerifyTool {
+            name: "vf_bad",
+            frame: Some(("image/gif", Bytes::from_static(b"bad-frame"))),
+        })
+        .unwrap();
+        reg.register(VerifyTool {
+            name: "vf_none",
+            frame: None,
+        })
+        .unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                initial_screen_active: true,
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        for _ in 0..3 {
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Activity(_)));
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+        }
+
+        handle.send_screen_state(false).await.unwrap();
+        // Wait for vf-4 cycle
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Activity(_)));
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
     }
 }

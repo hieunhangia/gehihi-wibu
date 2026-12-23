@@ -512,7 +512,9 @@ mod tests {
     }
 
     #[test]
-    fn all_registered_builtin_tools_are_non_blocking_with_expected_scheduling() {
+    fn all_registered_builtin_tools_have_expected_behavior_and_scheduling() {
+        use gemini_live::protocol::ThinkingLevel;
+
         let vlm_cfg = vlm_client::VlmClientConfig {
             profile: vlm_client::GroundingProfile::Holo3_1,
             base_url: "http://127.0.0.1:8000/v1".to_string(),
@@ -527,25 +529,61 @@ mod tests {
         })
         .unwrap();
 
-        let decls = bundle.registry.declarations();
+        let decls = bundle.registry.declarations_for(None);
         assert_eq!(decls.len(), 10);
         for decl in &decls {
+            let pure_wire = serde_json::to_value(&decl.declaration).unwrap();
+            assert!(
+                pure_wire.get("behavior").is_none(),
+                "expected pure declaration '{}' to omit behavior",
+                decl.declaration.name
+            );
+            let wire = serde_json::to_value(decl).unwrap();
+            let (expected_behavior, expected_scheduling) =
+                if decl.declaration.name == SET_AVATAR_STATE_TOOL_NAME {
+                    ("NON_BLOCKING", Some(FunctionResponseScheduling::Silent))
+                } else {
+                    ("BLOCKING", None)
+                };
+            assert_eq!(
+                wire["behavior"], expected_behavior,
+                "unexpected behavior for tool '{}'",
+                decl.declaration.name
+            );
+            assert_eq!(
+                bundle
+                    .registry
+                    .resolve_scheduling(&decl.declaration.name, None),
+                expected_scheduling,
+                "unexpected scheduling for tool '{}' at thinking_level=None",
+                decl.declaration.name
+            );
+            assert_eq!(
+                bundle
+                    .registry
+                    .resolve_scheduling(&decl.declaration.name, Some(ThinkingLevel::Minimal)),
+                expected_scheduling,
+                "unexpected scheduling for tool '{}' at thinking_level=Minimal",
+                decl.declaration.name
+            );
+            assert_eq!(
+                bundle
+                    .registry
+                    .resolve_scheduling(&decl.declaration.name, Some(ThinkingLevel::Low)),
+                None,
+                "unexpected scheduling for tool '{}' at thinking_level=Low",
+                decl.declaration.name
+            );
+        }
+
+        let low_decls = bundle.registry.declarations_for(Some(ThinkingLevel::Low));
+        assert_eq!(low_decls.len(), 10);
+        for decl in &low_decls {
             let wire = serde_json::to_value(decl).unwrap();
             assert_eq!(
                 wire["behavior"], "NON_BLOCKING",
-                "expected tool '{}' to serialize as NON_BLOCKING",
-                decl.name
-            );
-            let expected_scheduling = if decl.name == SET_AVATAR_STATE_TOOL_NAME {
-                Some(FunctionResponseScheduling::Silent)
-            } else {
-                Some(FunctionResponseScheduling::WhenIdle)
-            };
-            assert_eq!(
-                bundle.registry.resolve_scheduling(&decl.name, None),
-                expected_scheduling,
-                "unexpected scheduling for tool '{}'",
-                decl.name
+                "expected tool '{}' to serialize as NON_BLOCKING under Low thinking",
+                decl.declaration.name
             );
         }
     }

@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 
 use agent_tools::ToolEnableConfig;
 use gemini_live::client::GeminiSessionConfig;
-use gemini_live::protocol::ThinkingLevel;
+use gemini_live::protocol::{MediaResolution, ThinkingLevel};
 use live_session::{
     DEFAULT_MAX_TOOL_CALLS_PER_TURN, MAX_MAX_TOOL_CALLS_PER_TURN, MIN_MAX_TOOL_CALLS_PER_TURN,
     SessionGuardConfig,
@@ -25,6 +25,7 @@ pub struct AppConfig {
     pub tavily_api_url: String,
     pub gemini_language_code: Option<String>,
     pub gemini_thinking_level: Option<ThinkingLevel>,
+    pub gemini_media_resolution: Option<MediaResolution>,
     pub gemini_proactive_video: bool,
     pub gemini_session_resumption: bool,
     pub gemini_greet_on_connect: bool,
@@ -47,6 +48,7 @@ impl fmt::Debug for AppConfig {
             .field("tavily_api_url", &self.tavily_api_url)
             .field("gemini_language_code", &self.gemini_language_code)
             .field("gemini_thinking_level", &self.gemini_thinking_level)
+            .field("gemini_media_resolution", &self.gemini_media_resolution)
             .field("gemini_proactive_video", &self.gemini_proactive_video)
             .field("gemini_session_resumption", &self.gemini_session_resumption)
             .field("gemini_greet_on_connect", &self.gemini_greet_on_connect)
@@ -106,8 +108,23 @@ impl AppConfig {
             None => None,
         };
 
-        let gemini_proactive_video =
-            parse_bool_var("GEMINI_PROACTIVE_VIDEO", get_trimmed("GEMINI_PROACTIVE_VIDEO"), true)?;
+        let gemini_media_resolution = match get_trimmed("GEMINI_MEDIA_RESOLUTION") {
+            Some(raw) => {
+                let res = MediaResolution::parse_resolution(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid GEMINI_MEDIA_RESOLUTION value '{raw}': expected low, medium, or high"
+                    )
+                })?;
+                Some(res)
+            }
+            None => Some(MediaResolution::Medium),
+        };
+
+        let gemini_proactive_video = parse_bool_var(
+            "GEMINI_PROACTIVE_VIDEO",
+            get_trimmed("GEMINI_PROACTIVE_VIDEO"),
+            false,
+        )?;
         let gemini_session_resumption = parse_bool_var(
             "GEMINI_SESSION_RESUMPTION",
             get_trimmed("GEMINI_SESSION_RESUMPTION"),
@@ -248,6 +265,7 @@ impl AppConfig {
             tavily_api_url,
             gemini_language_code,
             gemini_thinking_level,
+            gemini_media_resolution,
             gemini_proactive_video,
             gemini_session_resumption,
             gemini_greet_on_connect,
@@ -283,6 +301,7 @@ impl From<&AppConfig> for GeminiSessionConfig {
             system_instruction: String::new(),
             tool_declarations: Vec::new(),
             thinking_level: cfg.gemini_thinking_level,
+            media_resolution: cfg.gemini_media_resolution,
             proactive_video: cfg.gemini_proactive_video,
             enable_session_resumption: cfg.gemini_session_resumption,
             session_resumption_handle: None,
@@ -383,6 +402,7 @@ mod tests {
             ("TAVILY_API_URL", " "),
             ("GEMINI_LANGUAGE_CODE", "  "),
             ("GEMINI_THINKING_LEVEL", "   "),
+            ("GEMINI_MEDIA_RESOLUTION", "  "),
             ("GEMINI_PROACTIVE_VIDEO", " "),
             ("GEMINI_SESSION_RESUMPTION", ""),
             ("GEMINI_GREET_ON_CONNECT", "  "),
@@ -397,7 +417,8 @@ mod tests {
         assert_eq!(cfg.tavily_api_url, DEFAULT_TAVILY_API_URL);
         assert_eq!(cfg.gemini_language_code, None);
         assert_eq!(cfg.gemini_thinking_level, None);
-        assert!(cfg.gemini_proactive_video);
+        assert_eq!(cfg.gemini_media_resolution, Some(MediaResolution::Medium));
+        assert!(!cfg.gemini_proactive_video);
         assert!(cfg.gemini_session_resumption);
         assert!(cfg.gemini_greet_on_connect);
     }
@@ -413,7 +434,8 @@ mod tests {
             ("TAVILY_API_URL", "https://tavily.local/search"),
             ("GEMINI_LANGUAGE_CODE", "vi-VN"),
             ("GEMINI_THINKING_LEVEL", " Medium "),
-            ("GEMINI_PROACTIVE_VIDEO", "OFF"),
+            ("GEMINI_MEDIA_RESOLUTION", " High "),
+            ("GEMINI_PROACTIVE_VIDEO", "on"),
             ("GEMINI_SESSION_RESUMPTION", "No"),
             ("GEMINI_GREET_ON_CONNECT", "false"),
         ]))
@@ -424,7 +446,8 @@ mod tests {
         assert_eq!(cfg.tavily_api_url, "https://tavily.local/search");
         assert_eq!(cfg.gemini_language_code.as_deref(), Some("vi-VN"));
         assert_eq!(cfg.gemini_thinking_level, Some(ThinkingLevel::Medium));
-        assert!(!cfg.gemini_proactive_video);
+        assert_eq!(cfg.gemini_media_resolution, Some(MediaResolution::High));
+        assert!(cfg.gemini_proactive_video);
         assert!(!cfg.gemini_session_resumption);
         assert!(!cfg.gemini_greet_on_connect);
     }
@@ -439,6 +462,15 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.to_string().contains("GEMINI_THINKING_LEVEL"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("GEMINI_MEDIA_RESOLUTION", "4k"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("GEMINI_MEDIA_RESOLUTION"));
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
@@ -496,7 +528,9 @@ mod tests {
 
     #[test]
     fn converts_to_gemini_session_config_and_redacts_secrets() {
-        use gemini_live::protocol::FunctionDeclaration;
+        use gemini_live::protocol::{
+            FunctionBehavior, FunctionDeclaration, SessionFunctionDeclaration,
+        };
         use serde_json::json;
 
         let app_cfg = AppConfig::from_lookup(map_lookup(&[
@@ -505,6 +539,7 @@ mod tests {
             ("GEMINI_VOICE", "Aoede"),
             ("GEMINI_LANGUAGE_CODE", "vi-VN"),
             ("GEMINI_THINKING_LEVEL", "high"),
+            ("GEMINI_MEDIA_RESOLUTION", "low"),
             ("GEMINI_PROACTIVE_VIDEO", "false"),
             ("GEMINI_SESSION_RESUMPTION", "true"),
         ]))
@@ -512,16 +547,22 @@ mod tests {
 
         let mut session_cfg = GeminiSessionConfig::from(&app_cfg);
         session_cfg.session_resumption_handle = Some("secret-handle-value".to_string());
-        session_cfg.tool_declarations.push(FunctionDeclaration {
-            name: "search_web".to_string(),
-            description: "desc".to_string(),
-            parameters: json!({}),
-        });
+        session_cfg
+            .tool_declarations
+            .push(SessionFunctionDeclaration {
+                declaration: FunctionDeclaration {
+                    name: "search_web".to_string(),
+                    description: "desc".to_string(),
+                    parameters: json!({}),
+                },
+                behavior: FunctionBehavior::Blocking,
+            });
 
         assert_eq!(session_cfg.ws_url, app_cfg.gemini_ws_url);
         assert_eq!(session_cfg.api_key, "my-secret-api-key");
         assert_eq!(session_cfg.language_code.as_deref(), Some("vi-VN"));
         assert_eq!(session_cfg.thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(session_cfg.media_resolution, Some(MediaResolution::Low));
         assert!(!session_cfg.proactive_video);
         assert!(session_cfg.enable_session_resumption);
 

@@ -49,21 +49,58 @@ pub enum InteractionStatus {
     Idle,
 }
 
-/// Tool declaration sent to Gemini Live; always serializes `"behavior": "NON_BLOCKING"`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum FunctionBehavior {
+    Blocking,
+    NonBlocking,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaResolution {
+    #[serde(rename = "MEDIA_RESOLUTION_LOW")]
+    Low,
+    #[serde(rename = "MEDIA_RESOLUTION_MEDIUM")]
+    Medium,
+    #[serde(rename = "MEDIA_RESOLUTION_HIGH")]
+    High,
+}
+
+impl MediaResolution {
+    /// Parse a media resolution from a trimmed, case-insensitive string (`low`, `medium`, or `high`).
+    pub fn parse_resolution(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+/// Pure function declaration schema shared across tool crates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionDeclaration {
     pub name: String,
     pub description: String,
     pub parameters: Value,
 }
 
-impl Serialize for FunctionDeclaration {
+/// Session-scoped function declaration paired with its resolved Gemini Live execution behavior.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SessionFunctionDeclaration {
+    #[serde(flatten)]
+    pub declaration: FunctionDeclaration,
+    pub behavior: FunctionBehavior,
+}
+
+impl Serialize for SessionFunctionDeclaration {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut s = serializer.serialize_struct("FunctionDeclaration", 4)?;
-        s.serialize_field("name", &self.name)?;
-        s.serialize_field("description", &self.description)?;
-        s.serialize_field("parameters", &self.parameters)?;
-        s.serialize_field("behavior", "NON_BLOCKING")?;
+        let mut s = serializer.serialize_struct("SessionFunctionDeclaration", 4)?;
+        s.serialize_field("name", &self.declaration.name)?;
+        s.serialize_field("description", &self.declaration.description)?;
+        s.serialize_field("parameters", &self.declaration.parameters)?;
+        s.serialize_field("behavior", &self.behavior)?;
         s.end()
     }
 }
@@ -125,8 +162,9 @@ pub struct SetupOptions<'a> {
     pub voice: &'a str,
     pub language_code: Option<&'a str>,
     pub system_instruction: &'a str,
-    pub tools: &'a [FunctionDeclaration],
+    pub tools: &'a [SessionFunctionDeclaration],
     pub thinking_level: Option<ThinkingLevel>,
+    pub media_resolution: Option<MediaResolution>,
     pub proactive_video: bool,
     pub enable_session_resumption: bool,
     pub session_resumption_handle: Option<&'a str>,
@@ -169,6 +207,9 @@ pub fn build_setup_message_with_options(opts: &SetupOptions<'_>) -> Value {
             "thinkingConfig".to_string(),
             json!({ "thinkingLevel": level }),
         );
+    }
+    if let Some(resolution) = opts.media_resolution {
+        generation_config.insert("mediaResolution".to_string(), json!(resolution));
     }
 
     let mut setup = Map::new();
@@ -229,7 +270,7 @@ pub fn build_setup_message_with_options(opts: &SetupOptions<'_>) -> Value {
 /// Build a `contextUpdate` payload to update system instruction and/or tool declarations mid-session.
 pub fn build_context_update_message(
     system_instruction: Option<&str>,
-    tools: Option<&[FunctionDeclaration]>,
+    tools: Option<&[SessionFunctionDeclaration]>,
 ) -> Value {
     let mut ctx = Map::new();
 
@@ -296,15 +337,11 @@ pub fn encode_realtime_video_json(mime_type: &str, image_bytes: &[u8]) -> Result
     Ok(out)
 }
 
-/// Build a `clientContent` text turn message from the user.
-pub fn build_client_text_message(text: &str) -> Value {
+/// Build a `realtimeInput.text` message from the user.
+pub fn build_realtime_text_message(text: &str) -> Value {
     json!({
-        "clientContent": {
-            "turns": [{
-                "role": "user",
-                "parts": [{ "text": text }]
-            }],
-            "turnComplete": true
+        "realtimeInput": {
+            "text": text
         }
     })
 }
@@ -539,15 +576,18 @@ pub fn parse_server_message(raw_json: &[u8]) -> Result<Vec<GeminiEvent>> {
 mod tests {
     use super::*;
 
-    fn sample_tool() -> FunctionDeclaration {
-        FunctionDeclaration {
-            name: "search_web".to_string(),
-            description: "Search the web".to_string(),
-            parameters: json!({
-                "type": "object",
-                "properties": { "query": { "type": "string" } },
-                "required": ["query"]
-            }),
+    fn sample_tool(behavior: FunctionBehavior) -> SessionFunctionDeclaration {
+        SessionFunctionDeclaration {
+            declaration: FunctionDeclaration {
+                name: "search_web".to_string(),
+                description: "Search the web".to_string(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "query": { "type": "string" } },
+                    "required": ["query"]
+                }),
+            },
+            behavior,
         }
     }
 
@@ -579,8 +619,64 @@ mod tests {
     }
 
     #[test]
+    fn function_behavior_and_media_resolution_serde_and_parse() {
+        assert_eq!(
+            serde_json::to_value(FunctionBehavior::Blocking).unwrap(),
+            json!("BLOCKING")
+        );
+        assert_eq!(
+            serde_json::to_value(FunctionBehavior::NonBlocking).unwrap(),
+            json!("NON_BLOCKING")
+        );
+
+        assert_eq!(
+            MediaResolution::parse_resolution("low"),
+            Some(MediaResolution::Low)
+        );
+        assert_eq!(
+            MediaResolution::parse_resolution(" Medium "),
+            Some(MediaResolution::Medium)
+        );
+        assert_eq!(
+            MediaResolution::parse_resolution("HIGH"),
+            Some(MediaResolution::High)
+        );
+        assert_eq!(MediaResolution::parse_resolution("ultra"), None);
+
+        assert_eq!(
+            serde_json::to_value(MediaResolution::Low).unwrap(),
+            json!("MEDIA_RESOLUTION_LOW")
+        );
+        assert_eq!(
+            serde_json::to_value(MediaResolution::Medium).unwrap(),
+            json!("MEDIA_RESOLUTION_MEDIUM")
+        );
+        assert_eq!(
+            serde_json::to_value(MediaResolution::High).unwrap(),
+            json!("MEDIA_RESOLUTION_HIGH")
+        );
+
+        let pure_decl = sample_tool(FunctionBehavior::Blocking).declaration;
+        let pure_json = serde_json::to_value(&pure_decl).unwrap();
+        assert!(pure_json.get("behavior").is_none());
+
+        let blocking_json =
+            serde_json::to_value(sample_tool(FunctionBehavior::Blocking)).unwrap();
+        assert_eq!(blocking_json["behavior"], "BLOCKING");
+        assert_eq!(blocking_json["name"], "search_web");
+    }
+
+    #[test]
+    fn build_realtime_text_message_format() {
+        assert_eq!(
+            build_realtime_text_message("hello"),
+            json!({ "realtimeInput": { "text": "hello" } })
+        );
+    }
+
+    #[test]
     fn build_setup_message_defaults_and_options() {
-        let tools = [sample_tool()];
+        let tools = [sample_tool(FunctionBehavior::Blocking)];
         let basic = build_setup_message_with_options(&SetupOptions {
             model: "gemini-4-live",
             voice: "Aoede",
@@ -588,6 +684,7 @@ mod tests {
             system_instruction: "Be helpful",
             tools: &tools,
             thinking_level: None,
+            media_resolution: None,
             proactive_video: false,
             enable_session_resumption: false,
             session_resumption_handle: None,
@@ -598,6 +695,7 @@ mod tests {
                 ["voiceName"],
             "Aoede"
         );
+        assert!(basic["setup"]["generationConfig"].get("mediaResolution").is_none());
         assert!(basic["setup"].get("proactivity").is_none());
         assert!(basic["setup"].get("sessionResumption").is_none());
         assert!(basic["setup"]["inputAudioTranscription"].is_object());
@@ -605,7 +703,7 @@ mod tests {
         assert!(basic["setup"]["contextWindowCompression"]["slidingWindow"].is_object());
         assert_eq!(
             basic["setup"]["tools"][0]["functionDeclarations"][0]["behavior"],
-            "NON_BLOCKING"
+            "BLOCKING"
         );
 
         let custom = build_setup_message_with_options(&SetupOptions {
@@ -615,6 +713,7 @@ mod tests {
             system_instruction: "   ",
             tools: &[],
             thinking_level: Some(ThinkingLevel::High),
+            media_resolution: Some(MediaResolution::Medium),
             proactive_video: true,
             enable_session_resumption: true,
             session_resumption_handle: Some("resume-handle-1"),
@@ -631,6 +730,10 @@ mod tests {
         assert_eq!(
             custom["setup"]["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "HIGH"
+        );
+        assert_eq!(
+            custom["setup"]["generationConfig"]["mediaResolution"],
+            "MEDIA_RESOLUTION_MEDIUM"
         );
         assert!(custom["setup"].get("systemInstruction").is_none());
         assert!(custom["setup"].get("tools").is_none());
@@ -651,6 +754,7 @@ mod tests {
             system_instruction: "Sys",
             tools: &[],
             thinking_level: None,
+            media_resolution: Some(MediaResolution::High),
             proactive_video: false,
             enable_session_resumption: true,
             session_resumption_handle: Some("   "),
@@ -659,12 +763,19 @@ mod tests {
             voice_prefix["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["voice"],
             "voice_custom"
         );
+        assert_eq!(
+            voice_prefix["setup"]["generationConfig"]["mediaResolution"],
+            "MEDIA_RESOLUTION_HIGH"
+        );
         assert_eq!(voice_prefix["setup"]["sessionResumption"], json!({}));
     }
 
     #[test]
     fn build_context_update_message_variants() {
-        let msg = build_context_update_message(Some("New prompt"), Some(&[sample_tool()]));
+        let msg = build_context_update_message(
+            Some("New prompt"),
+            Some(&[sample_tool(FunctionBehavior::NonBlocking)]),
+        );
         assert_eq!(
             msg["contextUpdate"]["systemInstruction"]["parts"][0]["text"],
             "New prompt"
