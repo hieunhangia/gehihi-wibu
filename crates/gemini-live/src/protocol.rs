@@ -240,14 +240,15 @@ pub fn build_setup_message_with_options(opts: &SetupOptions<'_>) -> Value {
         json!({ "slidingWindow": {} }),
     );
 
+    setup.insert(
+        "realtimeInputConfig".to_string(),
+        json!({ "turnCoverage": "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO" }),
+    );
+
     if opts.proactive_video {
         setup.insert(
             "proactivity".to_string(),
             json!({ "proactiveVideo": true }),
-        );
-        setup.insert(
-            "realtimeInputConfig".to_string(),
-            json!({ "turnCoverage": "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO" }),
         );
     }
 
@@ -697,6 +698,10 @@ mod tests {
         );
         assert!(basic["setup"]["generationConfig"].get("mediaResolution").is_none());
         assert!(basic["setup"].get("proactivity").is_none());
+        assert_eq!(
+            basic["setup"]["realtimeInputConfig"]["turnCoverage"],
+            "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO"
+        );
         assert!(basic["setup"].get("sessionResumption").is_none());
         assert!(basic["setup"]["inputAudioTranscription"].is_object());
         assert!(basic["setup"]["outputAudioTranscription"].is_object());

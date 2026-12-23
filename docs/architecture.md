@@ -48,6 +48,7 @@ Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "
 
 - **Gemini Live & vòng lặp `live-session`:**
   - Văn bản người dùng được gửi qua `realtimeInput.text` (`build_realtime_text_message`).
+  - `setup.realtimeInputConfig.turnCoverage` luôn được đặt là `"TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO"` bất kể giá trị `GEMINI_PROACTIVE_VIDEO`, nhằm giữ lại các khung hình gửi sau tool ngay cả khi người dùng đang im lặng; chỉ `setup.proactivity.proactiveVideo` bị điều khiển bởi `GEMINI_PROACTIVE_VIDEO`.
   - Vòng lặp chính dùng `tokio::select!` chế độ `biased;` ưu tiên inbound-first: tín hiệu dừng → sự kiện từ Gemini (`gemini_rx.next_events()`) → kết quả tool hoàn tất (`tool_done_rx.recv()`) → lệnh outbound từ ứng dụng/audio/video (`cmd_rx.recv()`).
   - `gemini-live` tách schema thuần `FunctionDeclaration` khỏi `SessionFunctionDeclaration` (kèm `behavior: FunctionBehavior::{Blocking, NonBlocking}`). `ToolRegistry::declarations_for(thinking_level)` và `ToolRegistry::resolve_scheduling(name, thinking_level)` phân giải hành vi theo chế độ:
     - Chế độ nhanh (`GEMINI_THINKING_LEVEL` để trống hoặc `minimal`): các tool mặc định (`preferred_behavior()`) dùng `BLOCKING` và không gửi `scheduling`; riêng tool có `response_scheduling() == Silent` (`set_avatar_state`) dùng `NON_BLOCKING` kèm `scheduling: SILENT`.

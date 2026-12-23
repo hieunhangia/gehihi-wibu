@@ -109,10 +109,11 @@ impl AppConfig {
         };
 
         let gemini_media_resolution = match get_trimmed("GEMINI_MEDIA_RESOLUTION") {
+            Some(raw) if raw.eq_ignore_ascii_case("auto") => None,
             Some(raw) => {
                 let res = MediaResolution::parse_resolution(&raw).ok_or_else(|| {
                     anyhow::anyhow!(
-                        "invalid GEMINI_MEDIA_RESOLUTION value '{raw}': expected low, medium, or high"
+                        "invalid GEMINI_MEDIA_RESOLUTION value '{raw}': expected low, medium, high, or auto"
                     )
                 })?;
                 Some(res)
@@ -471,6 +472,16 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(err.to_string().contains("GEMINI_MEDIA_RESOLUTION"));
+        assert!(err.to_string().contains("expected low, medium, high, or auto"));
+
+        let auto_cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_MODEL", "m"),
+            ("GEMINI_VOICE", "v"),
+            ("GEMINI_MEDIA_RESOLUTION", " Auto "),
+        ]))
+        .unwrap();
+        assert_eq!(auto_cfg.gemini_media_resolution, None);
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),

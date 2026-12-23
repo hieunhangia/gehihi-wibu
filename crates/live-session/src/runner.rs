@@ -216,9 +216,14 @@ pub fn spawn_session(
     (handle, event_rx, join_handle)
 }
 
+enum ToolCompletionId {
+    Busy(ToolRunId),
+    Silent(u64),
+}
+
 struct ToolFinishedMsg {
     session_gen: u64,
-    run_id: Option<ToolRunId>,
+    run_id: ToolCompletionId,
     payload: FunctionResponsePayload,
     error_notice: Option<String>,
     failed: bool,
@@ -245,7 +250,8 @@ fn spawn_tool_execution(
     tools: &Arc<ToolRegistry>,
     session_state: &mut SessionState,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
+    silent_tool_handles: &mut HashMap<u64, (Option<String>, JoinHandle<()>)>,
+    next_silent_run_id: &mut u64,
     active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
     tool_done_tx: &mpsc::Sender<ToolFinishedMsg>,
 ) {
@@ -288,7 +294,7 @@ fn spawn_tool_execution(
             let _ = tool_done_tx
                 .send(ToolFinishedMsg {
                     session_gen,
-                    run_id: Some(run_id),
+                    run_id: ToolCompletionId::Busy(run_id),
                     payload,
                     error_notice,
                     failed: outcome.failed,
@@ -308,6 +314,8 @@ fn spawn_tool_execution(
                 Some(trimmed.to_string())
             }
         });
+        let silent_id = *next_silent_run_id;
+        *next_silent_run_id = next_silent_run_id.wrapping_add(1).max(1);
         let handle = tokio::spawn(async move {
             let outcome = tools_clone.execute(&call).await;
             if outcome.failed {
@@ -326,7 +334,7 @@ fn spawn_tool_execution(
             let _ = tool_done_tx
                 .send(ToolFinishedMsg {
                     session_gen,
-                    run_id: None,
+                    run_id: ToolCompletionId::Silent(silent_id),
                     payload,
                     error_notice: None,
                     failed: outcome.failed,
@@ -336,7 +344,7 @@ fn spawn_tool_execution(
                 })
                 .await;
         });
-        silent_tool_handles.push((normalized_call_id, handle));
+        silent_tool_handles.insert(silent_id, (normalized_call_id, handle));
     }
 }
 
@@ -371,12 +379,12 @@ async fn flush_activity(
 
 fn abort_all_tools(
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
+    silent_tool_handles: &mut HashMap<u64, (Option<String>, JoinHandle<()>)>,
 ) {
     for (_, handle) in tool_handles.drain() {
         handle.abort();
     }
-    for (_, handle) in silent_tool_handles.drain(..) {
+    for (_, (_, handle)) in silent_tool_handles.drain() {
         handle.abort();
     }
 }
@@ -441,7 +449,7 @@ async fn run_session(
 ) {
     let mut active_tx: Option<GeminiSender> = None;
     let mut tool_handles: HashMap<ToolRunId, JoinHandle<()>> = HashMap::new();
-    let mut silent_tool_handles: Vec<(Option<String>, JoinHandle<()>)> = Vec::new();
+    let mut silent_tool_handles: HashMap<u64, (Option<String>, JoinHandle<()>)> = HashMap::new();
 
     run_session_inner(
         session_cfg,
@@ -473,7 +481,7 @@ async fn run_session_inner(
     shutdown_rx: &mut watch::Receiver<bool>,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
+    silent_tool_handles: &mut HashMap<u64, (Option<String>, JoinHandle<()>)>,
 ) {
     if let Some(voice) = opts
         .voice_override
@@ -593,6 +601,7 @@ async fn run_session_inner(
     );
     let mut session_guard = SessionGuard::new(opts.guard_config);
     let mut active_tool_meta: HashMap<ToolRunId, ActiveToolMeta> = HashMap::new();
+    let mut next_silent_run_id: u64 = 1;
     let mut last_periodic_video_at: Option<tokio::time::Instant> = None;
     let mut last_post_action_frame_at: Option<tokio::time::Instant> = None;
 
@@ -616,6 +625,7 @@ async fn run_session_inner(
                             active_tx,
                             tool_handles,
                             silent_tool_handles,
+                            &mut next_silent_run_id,
                             &mut active_tool_meta,
                             &tool_done_tx,
                             event_tx,
@@ -638,12 +648,19 @@ async fn run_session_inner(
             tool_msg = tool_done_rx.recv() => {
                 match tool_msg {
                     Some(mut msg) => {
-                        let is_busy = if let Some(run_id) = msg.run_id {
-                            tool_handles.remove(&run_id);
-                            active_tool_meta.remove(&run_id);
-                            session_state.finish_tool(msg.session_gen, run_id).then_some(true)
-                        } else {
-                            (msg.session_gen == session_state.session_gen()).then_some(false)
+                        let is_busy = match msg.run_id {
+                            ToolCompletionId::Busy(run_id) => {
+                                tool_handles.remove(&run_id);
+                                active_tool_meta.remove(&run_id);
+                                session_state
+                                    .finish_tool(msg.session_gen, run_id)
+                                    .then_some(true)
+                            }
+                            ToolCompletionId::Silent(sid) => (silent_tool_handles
+                                .remove(&sid)
+                                .is_some()
+                                && msg.session_gen == session_state.session_gen())
+                            .then_some(false),
                         };
 
                         if let Some(is_busy) = is_busy {
@@ -813,7 +830,7 @@ async fn handle_command(
     session_guard: &mut SessionGuard,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
+    silent_tool_handles: &mut HashMap<u64, (Option<String>, JoinHandle<()>)>,
     active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
     last_periodic_video_at: &mut Option<tokio::time::Instant>,
     last_post_action_frame_at: Option<tokio::time::Instant>,
@@ -960,7 +977,8 @@ async fn handle_gemini_events(
     session_guard: &mut SessionGuard,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
+    silent_tool_handles: &mut HashMap<u64, (Option<String>, JoinHandle<()>)>,
+    next_silent_run_id: &mut u64,
     active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
     tool_done_tx: &mpsc::Sender<ToolFinishedMsg>,
     event_tx: &mpsc::Sender<SessionEvent>,
@@ -1027,7 +1045,6 @@ async fn handle_gemini_events(
             }
             GeminiEvent::ToolCall { function_calls } => {
                 tool_handles.retain(|_, handle| !handle.is_finished());
-                silent_tool_handles.retain(|(_, handle)| !handle.is_finished());
                 let mut blocked_responses: Vec<FunctionResponsePayload> = Vec::new();
 
                 for call in function_calls {
@@ -1089,6 +1106,7 @@ async fn handle_gemini_events(
                         session_state,
                         tool_handles,
                         silent_tool_handles,
+                        next_silent_run_id,
                         active_tool_meta,
                         tool_done_tx,
                     );
@@ -1124,7 +1142,7 @@ async fn handle_gemini_events(
                     if trimmed.is_empty() {
                         continue;
                     }
-                    silent_tool_handles.retain(|(cid, handle)| {
+                    silent_tool_handles.retain(|_, (cid, handle)| {
                         if cid.as_deref() == Some(trimmed) {
                             handle.abort();
                             false
@@ -1159,7 +1177,7 @@ async fn attempt_upstream_reconnect(
     session_state: &mut SessionState,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
-    silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
+    silent_tool_handles: &mut HashMap<u64, (Option<String>, JoinHandle<()>)>,
     cmd_rx: &mut mpsc::Receiver<SessionCommand>,
     event_tx: &mpsc::Sender<SessionEvent>,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -3833,5 +3851,359 @@ mod tests {
         assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
         join.await.unwrap();
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_silent_tool_drops_queued_tool_response() {
+        struct InstantSilentTool;
+        impl Tool for InstantSilentTool {
+            fn name(&self) -> &'static str {
+                "instant_silent"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "instant_silent".to_string(),
+                    description: "instant silent".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn response_scheduling(&self) -> FunctionResponseScheduling {
+                FunctionResponseScheduling::Silent
+            }
+            fn reports_busy_activity(&self) -> bool {
+                false
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async { ToolOutcome::ok(json!({ "ok": true })) })
+            }
+        }
+
+        let mut reg = ToolRegistry::new();
+        reg.register(InstantSilentTool).unwrap();
+        let tools = Arc::new(reg);
+        let mut session_state = SessionState::new(true, true);
+        let mut session_guard = SessionGuard::new(SessionGuardConfig::default());
+        let mut active_tx: Option<GeminiSender> = None;
+        let mut tool_handles: HashMap<ToolRunId, JoinHandle<()>> = HashMap::new();
+        let mut silent_tool_handles: HashMap<u64, (Option<String>, JoinHandle<()>)> =
+            HashMap::new();
+        let mut next_silent_run_id: u64 = 1;
+        let mut active_tool_meta: HashMap<ToolRunId, ActiveToolMeta> = HashMap::new();
+        let (tool_done_tx, mut tool_done_rx) = mpsc::channel::<ToolFinishedMsg>(8);
+        let (event_tx, _event_rx) = mpsc::channel::<SessionEvent>(8);
+        let cfg = test_session_config("ws://127.0.0.1:0".to_string());
+
+        spawn_tool_execution(
+            FunctionCall {
+                id: Some("sil-race".to_string()),
+                name: "instant_silent".to_string(),
+                args: json!({}),
+            },
+            Some(FunctionResponseScheduling::Silent),
+            None,
+            &tools,
+            &mut session_state,
+            &mut tool_handles,
+            &mut silent_tool_handles,
+            &mut next_silent_run_id,
+            &mut active_tool_meta,
+            &tool_done_tx,
+        );
+
+        // Wait until the task has queued its ToolFinishedMsg BEFORE cancellation is processed.
+        let msg = tokio::time::timeout(Duration::from_secs(2), tool_done_rx.recv())
+            .await
+            .expect("timed out waiting for silent tool completion")
+            .expect("tool_done_rx closed");
+
+        // Now process ToolCallCancellation for the same call_id.
+        let _ = handle_gemini_events(
+            vec![GeminiEvent::ToolCallCancellation {
+                ids: vec!["sil-race".to_string()],
+            }],
+            &tools,
+            &cfg,
+            None,
+            &mut session_state,
+            &mut session_guard,
+            &mut active_tx,
+            &mut tool_handles,
+            &mut silent_tool_handles,
+            &mut next_silent_run_id,
+            &mut active_tool_meta,
+            &tool_done_tx,
+            &event_tx,
+        )
+        .await;
+
+        let ToolCompletionId::Silent(sid) = msg.run_id else {
+            panic!("expected ToolCompletionId::Silent");
+        };
+        assert!(
+            silent_tool_handles.remove(&sid).is_none(),
+            "cancelled silent tool handle must be removed so queued toolResponse is dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_tool_call_preserves_finished_silent_tool_handle_until_drained() {
+        struct InstantSilentTool;
+        impl Tool for InstantSilentTool {
+            fn name(&self) -> &'static str {
+                "instant_silent"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "instant_silent".to_string(),
+                    description: "instant silent".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn response_scheduling(&self) -> FunctionResponseScheduling {
+                FunctionResponseScheduling::Silent
+            }
+            fn reports_busy_activity(&self) -> bool {
+                false
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async { ToolOutcome::ok(json!({ "ok": true })) })
+            }
+        }
+
+        let mut reg = ToolRegistry::new();
+        reg.register(InstantSilentTool).unwrap();
+        let tools = Arc::new(reg);
+        let mut session_state = SessionState::new(true, true);
+        let mut session_guard = SessionGuard::new(SessionGuardConfig::default());
+        let mut active_tx: Option<GeminiSender> = None;
+        let mut tool_handles: HashMap<ToolRunId, JoinHandle<()>> = HashMap::new();
+        let mut silent_tool_handles: HashMap<u64, (Option<String>, JoinHandle<()>)> =
+            HashMap::new();
+        let mut next_silent_run_id: u64 = 1;
+        let mut active_tool_meta: HashMap<ToolRunId, ActiveToolMeta> = HashMap::new();
+        let (tool_done_tx, mut tool_done_rx) = mpsc::channel::<ToolFinishedMsg>(8);
+        let (event_tx, _event_rx) = mpsc::channel::<SessionEvent>(8);
+        let cfg = test_session_config("ws://127.0.0.1:0".to_string());
+
+        spawn_tool_execution(
+            FunctionCall {
+                id: Some("sil-1".to_string()),
+                name: "instant_silent".to_string(),
+                args: json!({}),
+            },
+            Some(FunctionResponseScheduling::Silent),
+            None,
+            &tools,
+            &mut session_state,
+            &mut tool_handles,
+            &mut silent_tool_handles,
+            &mut next_silent_run_id,
+            &mut active_tool_meta,
+            &tool_done_tx,
+        );
+
+        let msg = tokio::time::timeout(Duration::from_secs(2), tool_done_rx.recv())
+            .await
+            .expect("timed out waiting for silent tool completion")
+            .expect("tool_done_rx closed");
+        let ToolCompletionId::Silent(sid) = msg.run_id else {
+            panic!("expected ToolCompletionId::Silent");
+        };
+
+        // Ensure the spawned JoinHandle reports finished before the next ToolCall arrives.
+        while !silent_tool_handles[&sid].1.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        // Handling a new ToolCall must NOT evict the finished-but-undrained silent handle.
+        let _ = handle_gemini_events(
+            vec![GeminiEvent::ToolCall {
+                function_calls: vec![FunctionCall {
+                    id: Some("sil-2".to_string()),
+                    name: "instant_silent".to_string(),
+                    args: json!({}),
+                }],
+            }],
+            &tools,
+            &cfg,
+            None,
+            &mut session_state,
+            &mut session_guard,
+            &mut active_tx,
+            &mut tool_handles,
+            &mut silent_tool_handles,
+            &mut next_silent_run_id,
+            &mut active_tool_meta,
+            &tool_done_tx,
+            &event_tx,
+        )
+        .await;
+
+        assert!(
+            silent_tool_handles.remove(&sid).is_some(),
+            "finished silent tool handle must remain until tool_done_rx drains it"
+        );
+        abort_all_tools(&mut tool_handles, &mut silent_tool_handles);
+    }
+
+    #[tokio::test]
+    async fn go_away_during_blocking_tool_waits_for_followup_turn_complete() {
+        struct QuickBlockingTool;
+        impl Tool for QuickBlockingTool {
+            fn name(&self) -> &'static str {
+                "quick_blocking"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "quick_blocking".to_string(),
+                    description: "quick blocking".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    ToolOutcome::ok(json!({ "ok": true }))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reconnected = Arc::new(AtomicBool::new(false));
+        let reconnected_srv = Arc::clone(&reconnected);
+
+        let server = tokio::spawn(async move {
+            // Connection 1
+            let (stream1, _) = listener.accept().await.unwrap();
+            let ws1 = accept_async(stream1).await.unwrap();
+            let (mut write1, mut read1) = ws1.split();
+            let _setup1 = read1.next().await.unwrap().unwrap();
+            write1
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            write1
+                .send(Message::text(
+                    json!({
+                        "sessionResumptionUpdate": {
+                            "newHandle": "resume-blocking-1",
+                            "resumable": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            write1
+                .send(Message::text(
+                    json!({
+                        "goAway": { "timeLeft": "5s" },
+                        "toolCall": {
+                            "functionCalls": [{
+                                "id": "blk-1",
+                                "name": "quick_blocking",
+                                "args": {}
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            let resp: Value =
+                serde_json::from_str(read1.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(resp["toolResponse"]["functionResponses"][0]["id"], "blk-1");
+
+            // Give the runner time: it MUST NOT reconnect before follow-up turn arrives and completes.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(
+                !reconnected_srv.load(Ordering::SeqCst),
+                "runner reconnected prematurely before BLOCKING tool follow-up"
+            );
+
+            // Now send follow-up model output and turnComplete.
+            write1
+                .send(Message::text(
+                    json!({
+                        "serverContent": {
+                            "modelTurn": {
+                                "parts": [{ "text": "Xong rồi nè!" }]
+                            },
+                            "turnComplete": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            // Connection 2: reconnect MUST happen now with the resumption handle.
+            let (stream2, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("expected reconnect after follow-up turnComplete")
+                .unwrap();
+            reconnected_srv.store(true, Ordering::SeqCst);
+            let ws2 = accept_async(stream2).await.unwrap();
+            let (mut write2, mut read2) = ws2.split();
+            let setup2: Value =
+                serde_json::from_str(read2.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(
+                setup2["setup"]["sessionResumption"]["handle"],
+                "resume-blocking-1"
+            );
+            write2
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            while let Some(Ok(msg)) = read2.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(QuickBlockingTool).unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(a) if a.state == crate::state::ServerActivityState::ToolRunning
+        ));
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::TurnComplete);
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::reconnecting())
+        );
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+        assert!(reconnected.load(Ordering::SeqCst));
     }
 }

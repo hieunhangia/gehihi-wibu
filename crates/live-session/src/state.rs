@@ -185,7 +185,7 @@ impl SessionState {
     }
 
     pub fn on_tool_response_sent(&mut self, expects_model_followup: bool) {
-        if expects_model_followup && self.turn_in_progress {
+        if expects_model_followup {
             self.pending_tool_followup = true;
         }
     }
@@ -636,6 +636,29 @@ mod tests {
         state.on_model_output();
         state.on_tool_response_sent(false);
         assert!(!state.has_pending_tool_followup());
+        state.on_turn_complete();
+        assert!(state.should_reconnect_for_go_away());
+    }
+
+    #[test]
+    fn blocking_tool_response_without_turn_in_progress_defers_go_away() {
+        let mut state = SessionState::new(true, true);
+        state.on_resumption_update(Some("handle-blocking".to_string()), true);
+        assert_eq!(state.on_go_away(), GoAwayDecision::DeferReconnect);
+
+        // turn_in_progress is false while a BLOCKING tool executes
+        let sgen = state.session_gen();
+        let t = state.start_tool(Some("b1".to_string()), "click_screen", "Clicking");
+        assert!(state.finish_tool(sgen, t.run_id));
+        state.on_tool_response_sent(true);
+        assert!(state.has_pending_tool_followup());
+        assert!(!state.should_reconnect_for_go_away());
+
+        // Reconnect waits until model emits its follow-up output and completes the turn
+        state.on_model_output();
+        assert!(!state.has_pending_tool_followup());
+        assert!(!state.should_reconnect_for_go_away());
+
         state.on_turn_complete();
         assert!(state.should_reconnect_for_go_away());
     }
