@@ -7,7 +7,7 @@ use bytes::Bytes;
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use voice_audio::engine::{AudioEngineConfig, AudioEvent, VoiceAudioEngine};
+use voice_audio::engine::{AudioEngineConfig, AudioEvent, CaptureEvent, VoiceAudioEngine};
 use voice_audio::voice_fx::VoiceFxConfig;
 use crate::avatar::{
     AvatarConfig, AvatarStateCommand, LipSyncAnalyzer, LipSyncSample, VrmaLibrary,
@@ -239,9 +239,6 @@ pub async fn run_controller_loop(
                 }
                 Some(ControllerCommand::SetMicMuted(muted)) => {
                     rt.audio.set_mic_muted(muted);
-                    if muted && rt.ready && !rt.is_reconnecting {
-                        let _ = rt.session.send_audio_stream_end().await;
-                    }
                     RuntimeStep::Continue
                 }
                 Some(ControllerCommand::SendText { run_id, text }) => {
@@ -297,13 +294,25 @@ pub async fn run_controller_loop(
                     RuntimeStep::Continue
                 }
             },
-            audio_ev = recv_opt(&mut rt.audio_rx) => match audio_ev {
-                Some(AudioEvent::CaptureChunk(pcm)) => {
+            capture_ev = recv_opt(&mut rt.capture_rx) => match capture_ev {
+                Some(CaptureEvent::Chunk(pcm)) => {
                     if rt.ready && !rt.is_reconnecting {
                         rt.session.try_send_audio_pcm(pcm);
                     }
                     RuntimeStep::Continue
                 }
+                Some(CaptureEvent::StreamEnded) => {
+                    if rt.ready && !rt.is_reconnecting {
+                        let _ = rt.session.send_audio_stream_end().await;
+                    }
+                    RuntimeStep::Continue
+                }
+                None => {
+                    rt.capture_rx = None;
+                    RuntimeStep::Continue
+                }
+            },
+            audio_ev = recv_opt(&mut rt.audio_rx) => match audio_ev {
                 Some(AudioEvent::InputLevel(_)) => RuntimeStep::Continue,
                 Some(AudioEvent::PlaybackReferenceChunk {
                     sample_rate,
@@ -717,6 +726,7 @@ struct ActiveRuntime {
     session_rx: mpsc::Receiver<SessionEvent>,
     session_join: JoinHandle<()>,
     audio: VoiceAudioEngine,
+    capture_rx: Option<mpsc::Receiver<CaptureEvent>>,
     audio_rx: Option<mpsc::Receiver<AudioEvent>>,
     lip_sync: LipSyncBridge,
     screen: Option<ScreenCaptureEngine>,
@@ -782,6 +792,7 @@ async fn start_runtime(
         return emit_startup_error_and_stopped(event_tx, wake, run_id, message);
     };
 
+    let (capture_tx, capture_rx) = mpsc::channel::<CaptureEvent>(MEDIA_CHANNEL_CAPACITY);
     let (audio_tx, audio_rx) = mpsc::channel::<AudioEvent>(MEDIA_CHANNEL_CAPACITY);
     let voice_fx = runtime_cfg.voice_fx_config.clone();
     let mut audio_join = tokio::task::spawn_blocking(move || {
@@ -790,6 +801,7 @@ async fn start_runtime(
                 voice_fx,
                 ..Default::default()
             },
+            capture_tx,
             audio_tx,
         )
     });
@@ -1008,6 +1020,7 @@ async fn start_runtime(
         session_rx,
         session_join,
         audio,
+        capture_rx: Some(capture_rx),
         audio_rx: Some(audio_rx),
         lip_sync: LipSyncBridge::new(voice_audio::CAPTURE_SAMPLE_RATE),
         screen,

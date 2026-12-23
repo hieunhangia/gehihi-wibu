@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -25,9 +26,14 @@ const RENDER_REF_RB_CAPACITY: usize = CAPTURE_SAMPLE_RATE as usize / 2;
 const PLAYBACK_MONITOR_WINDOW_SAMPLES: usize = CAPTURE_APM_FRAME_SAMPLES * 2;
 const DSP_IDLE_SLEEP: Duration = Duration::from_millis(5);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureEvent {
+    Chunk(Bytes),
+    StreamEnded,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioEvent {
-    CaptureChunk(Bytes),
     InputLevel(f32),
     PlaybackReferenceChunk {
         sample_rate: u32,
@@ -192,7 +198,11 @@ pub struct VoiceAudioEngine {
 
 impl VoiceAudioEngine {
     /// Starts the native `cpal` input/output streams and the dedicated DSP processing thread.
-    pub fn start(config: AudioEngineConfig, event_tx: mpsc::Sender<AudioEvent>) -> Result<Self> {
+    pub fn start(
+        config: AudioEngineConfig,
+        capture_tx: mpsc::Sender<CaptureEvent>,
+        event_tx: mpsc::Sender<AudioEvent>,
+    ) -> Result<Self> {
         let controls = Arc::new(SharedControls::new());
 
         let playback_rb = HeapRb::<f32>::new(PLAYBACK_RB_CAPACITY);
@@ -252,6 +262,7 @@ impl VoiceAudioEngine {
                     capture_cons,
                     render_ref_cons,
                     config.echo_guard,
+                    capture_tx,
                     event_tx,
                 );
             }) {
@@ -809,11 +820,16 @@ fn run_audio_dsp_thread(
     mut capture_cons: HeapCons<f32>,
     mut render_ref_cons: HeapCons<f32>,
     echo_guard_cfg: EchoGuardConfig,
+    capture_tx: mpsc::Sender<CaptureEvent>,
     event_tx: mpsc::Sender<AudioEvent>,
 ) {
     let mut processor = VoiceProcessor::new();
     let mut echo_guard = EchoGuard::new(echo_guard_cfg);
     let mut capture_resampler = LinearResampler::new(device_in_rate, CAPTURE_SAMPLE_RATE);
+
+    let pre_roll_cap = echo_guard_cfg.barge_in_trigger_chunks.max(1) as usize;
+    let mut pre_roll: VecDeque<Bytes> = VecDeque::with_capacity(pre_roll_cap);
+    let mut was_sending_to_gemini = false;
 
     let mut render_accum: Vec<f32> = Vec::with_capacity(1024);
     let mut playback_monitor_accum: Vec<f32> = Vec::with_capacity(PLAYBACK_MONITOR_WINDOW_SAMPLES);
@@ -837,6 +853,7 @@ fn run_audio_dsp_thread(
             last_epoch = epoch;
             let was_barge_in = echo_guard.is_barge_in_active();
             echo_guard.on_server_interrupted();
+            pre_roll.clear();
             if was_barge_in {
                 let _ = event_tx.try_send(AudioEvent::BargeInStateChanged(false));
             }
@@ -890,6 +907,11 @@ fn run_audio_dsp_thread(
                 controls
                     .playback_gain_bits
                     .store(decision.playback_gain.to_bits(), Ordering::Release);
+                if was_sending_to_gemini {
+                    let _ = capture_tx.try_send(CaptureEvent::StreamEnded);
+                    was_sending_to_gemini = false;
+                }
+                pre_roll.clear();
                 if decision.barge_in_changed {
                     let _ = event_tx.try_send(AudioEvent::BargeInStateChanged(false));
                 }
@@ -925,6 +947,7 @@ fn run_audio_dsp_thread(
                     let chunk = &processed_chunk[..CAPTURE_CHUNK_SAMPLES];
                     let rms = compute_rms(chunk);
                     let level = format_audio_level(rms);
+                    let in_gate_window = is_playing || echo_guard.is_in_hangover();
                     let decision = echo_guard.evaluate_chunk(rms, is_playing, false);
 
                     controls
@@ -938,11 +961,30 @@ fn run_audio_dsp_thread(
 
                     let _ = event_tx.try_send(AudioEvent::InputLevel(level));
 
-                    if decision.send_to_gemini {
+                    if decision.send_to_gemini || in_gate_window {
                         pcm_bytes.clear();
                         f32_to_pcm16_le(chunk, &mut pcm_bytes);
-                        let _ = event_tx
-                            .try_send(AudioEvent::CaptureChunk(Bytes::copy_from_slice(&pcm_bytes)));
+                        let encoded = Bytes::copy_from_slice(&pcm_bytes);
+                        if decision.send_to_gemini {
+                            if decision.trigger_local_interrupt {
+                                while let Some(prev) = pre_roll.pop_front() {
+                                    let _ = capture_tx.try_send(CaptureEvent::Chunk(prev));
+                                }
+                            } else {
+                                pre_roll.clear();
+                            }
+                            let _ = capture_tx.try_send(CaptureEvent::Chunk(encoded));
+                            was_sending_to_gemini = true;
+                        } else {
+                            if was_sending_to_gemini {
+                                let _ = capture_tx.try_send(CaptureEvent::StreamEnded);
+                                was_sending_to_gemini = false;
+                            }
+                            if pre_roll.len() >= pre_roll_cap {
+                                pre_roll.pop_front();
+                            }
+                            pre_roll.push_back(encoded);
+                        }
                     }
 
                     processed_chunk.drain(..CAPTURE_CHUNK_SAMPLES);
