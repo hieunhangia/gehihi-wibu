@@ -124,7 +124,7 @@ impl AppConfig {
         let gemini_proactive_video = parse_bool_var(
             "GEMINI_PROACTIVE_VIDEO",
             get_trimmed("GEMINI_PROACTIVE_VIDEO"),
-            false,
+            true,
         )?;
         let gemini_session_resumption = parse_bool_var(
             "GEMINI_SESSION_RESUMPTION",
@@ -419,7 +419,7 @@ mod tests {
         assert_eq!(cfg.gemini_language_code, None);
         assert_eq!(cfg.gemini_thinking_level, None);
         assert_eq!(cfg.gemini_media_resolution, Some(MediaResolution::Medium));
-        assert!(!cfg.gemini_proactive_video);
+        assert!(cfg.gemini_proactive_video);
         assert!(cfg.gemini_session_resumption);
         assert!(cfg.gemini_greet_on_connect);
     }
@@ -436,7 +436,7 @@ mod tests {
             ("GEMINI_LANGUAGE_CODE", "vi-VN"),
             ("GEMINI_THINKING_LEVEL", " Medium "),
             ("GEMINI_MEDIA_RESOLUTION", " High "),
-            ("GEMINI_PROACTIVE_VIDEO", "on"),
+            ("GEMINI_PROACTIVE_VIDEO", "off"),
             ("GEMINI_SESSION_RESUMPTION", "No"),
             ("GEMINI_GREET_ON_CONNECT", "false"),
         ]))
@@ -448,7 +448,7 @@ mod tests {
         assert_eq!(cfg.gemini_language_code.as_deref(), Some("vi-VN"));
         assert_eq!(cfg.gemini_thinking_level, Some(ThinkingLevel::Medium));
         assert_eq!(cfg.gemini_media_resolution, Some(MediaResolution::High));
-        assert!(cfg.gemini_proactive_video);
+        assert!(!cfg.gemini_proactive_video);
         assert!(!cfg.gemini_session_resumption);
         assert!(!cfg.gemini_greet_on_connect);
     }

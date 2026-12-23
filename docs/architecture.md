@@ -57,7 +57,7 @@ Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "
   - Tách riêng kênh thu âm `CaptureEvent::{Chunk, StreamEnded}` khỏi kênh sự kiện âm thanh `AudioEvent` (`PlaybackReferenceChunk`, `PlaybackStateChanged`, `BargeInStateChanged`, `Error`).
   - `EchoGuard` duy trì echo hangover sau khi loa ngừng phát (`playback_hangover_chunks = 6` chunk 40 ms = `240 ms`). Khi phát hiện người dùng ngắt lời trong cửa sổ gate, `engine.rs` phát lại bộ đệm `pre_roll` (tối đa `barge_in_trigger_chunks = 3` chunk 40 ms) để không mất âm tiết đầu tiên.
 - **Điều tiết video & xác minh sau thao tác:**
-  - `live-session` giới hạn khung hình video định kỳ tối thiểu `1000 ms` (`PERIODIC_VIDEO_MIN_INTERVAL`, ~1 FPS) và áp dụng cooldown `1100 ms` sau khi gửi khung hình post-action (`POST_ACTION_VIDEO_COOLDOWN`).
+  - `live-session` giới hạn khung hình video định kỳ tối thiểu `1000 ms` (`PERIODIC_VIDEO_MIN_INTERVAL`, ~1 FPS), tạm chặn khi phiên bận theo `is_busy_for_periodic_video` (chờ lời chào, đang nói/lượt trả lời, đang suy nghĩ, tool đang chạy hoặc đang chờ phản hồi sau tool), và áp dụng cooldown `1500 ms` sau hoạt động của tool bận hoặc khung hình post-action (`POST_TOOL_VIDEO_COOLDOWN`).
   - `agent-tools::verification` đợi `450 ms` (`DEFAULT_INPUT_SETTLE_DELAY`), so sánh ảnh trước/sau bằng `desktop_io::control::compare_snapshots` (ngưỡng toàn cục `0.5%` / vùng ROI cục bộ `1.5%`, bán kính ROI `0.08`, chênh lệch kênh pixel `20`), gắn `verified` (`true` / `false` / `null`) và đặt `ok: false` kèm `action_dispatched: true` khi `status == "unchanged"`. Khi `live-session` gửi phản hồi, `verification.frame_sent` (`true`/`false`) được ghi vào payload.
 
 ## Chính sách an toàn & lớp phủ không chiếm focus
