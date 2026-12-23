@@ -185,7 +185,7 @@ impl AppConfig {
                 vlm_profile_raw.context("missing or empty required env var VLM_PROFILE")?;
             let profile = GroundingProfile::parse(&profile_str).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "invalid VLM_PROFILE value '{profile_str}': expected lfm3-vl, holo3.1, or manina-hd-1.1"
+                    "invalid VLM_PROFILE value '{profile_str}': expected lfm3-vl or holo3.1"
                 )
             })?;
 
@@ -678,7 +678,6 @@ mod tests {
         assert!(err.to_string().contains("VLM_PROFILE"));
         assert!(err.to_string().contains("lfm3-vl"));
         assert!(err.to_string().contains("holo3.1"));
-        assert!(err.to_string().contains("manina-hd-1.1"));
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
