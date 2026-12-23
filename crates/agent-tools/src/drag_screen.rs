@@ -555,6 +555,8 @@ mod tests {
             .execute(&json!({ "from_target": "A", "to_target": "B" }))
             .await;
         assert!(!changed.failed);
+        assert_eq!(changed.response["ok"], true);
+        assert_eq!(changed.response["verified"], true);
         assert_eq!(changed.response["verification"]["status"], "changed");
         assert!(changed.post_action_frame.is_some());
         assert_eq!(changed.observation.unwrap().screen_changed, Some(true));
@@ -571,6 +573,9 @@ mod tests {
             .execute(&json!({ "from_target": "A", "to_target": "B" }))
             .await;
         assert!(!unchanged.failed);
+        assert_eq!(unchanged.response["ok"], false);
+        assert_eq!(unchanged.response["verified"], false);
+        assert_eq!(unchanged.response["action_dispatched"], true);
         assert_eq!(unchanged.response["verification"]["status"], "unchanged");
         assert!(unchanged.post_action_frame.is_some());
         assert_eq!(unchanged.observation.unwrap().screen_changed, Some(false));

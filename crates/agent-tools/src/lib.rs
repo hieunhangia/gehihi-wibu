@@ -296,14 +296,14 @@ mod tests {
         let now = Local.with_ymd_and_hms(2026, 12, 14, 11, 15, 0).unwrap();
 
         let empty_tools = ToolRegistry::new();
-        let without_tool = build_effective_system_instruction(&empty_tools, now, true, true);
+        let without_tool = build_effective_system_instruction(&empty_tools, now, true, true, false);
         assert!(!without_tool.contains("web_search"));
 
         let mut with_tools = ToolRegistry::new();
         let client = TavilyClient::new("tvly-key", "https://api.tavily.com/search").unwrap();
         with_tools.register(WebSearchTool::new(client)).unwrap();
 
-        let with_tool = build_effective_system_instruction(&with_tools, now, true, true);
+        let with_tool = build_effective_system_instruction(&with_tools, now, true, true, false);
         assert!(with_tool.contains("web_search"));
     }
 
@@ -312,13 +312,15 @@ mod tests {
         let now = Local.with_ymd_and_hms(2026, 12, 14, 11, 15, 0).unwrap();
 
         let empty_tools = ToolRegistry::new();
-        let without_type_text = build_effective_system_instruction(&empty_tools, now, true, true);
+        let without_type_text =
+            build_effective_system_instruction(&empty_tools, now, true, true, false);
         assert!(!without_type_text.contains(TYPE_TEXT_TOOL_NAME));
 
         let mut with_tools = ToolRegistry::new();
         with_tools.register(TypeTextTool::platform_default()).unwrap();
 
-        let with_type_text = build_effective_system_instruction(&with_tools, now, true, true);
+        let with_type_text =
+            build_effective_system_instruction(&with_tools, now, true, true, false);
         assert!(with_type_text.contains(TYPE_TEXT_TOOL_NAME));
         assert!(with_type_text.contains("only when it helps fulfill the user's request"));
         assert!(with_type_text.contains("without asking for confirmation again"));

@@ -504,6 +504,8 @@ mod tests {
         let r1 = tool.execute(&json!({ "target": "  Submit button  " })).await;
         assert!(!r1.failed);
         assert_eq!(r1.response["ok"], true);
+        assert!(r1.response["verified"].is_null());
+        assert_eq!(r1.response["action_dispatched"], true);
         assert_eq!(r1.response["target"], "Submit button");
         assert_eq!(r1.response["button"], "left");
         assert_eq!(r1.response["double_click"], false);
@@ -524,6 +526,8 @@ mod tests {
             .await;
         assert!(!r2.failed);
         assert_eq!(r2.response["ok"], true);
+        assert!(r2.response["verified"].is_null());
+        assert_eq!(r2.response["action_dispatched"], true);
         assert_eq!(r2.response["target"], "File icon");
         assert_eq!(r2.response["button"], "right");
         assert_eq!(r2.response["double_click"], true);
@@ -779,6 +783,8 @@ mod tests {
         .with_settle_delay(Duration::ZERO);
         let changed = changed_tool.execute(&json!({ "target": "Toggle" })).await;
         assert!(!changed.failed);
+        assert_eq!(changed.response["ok"], true);
+        assert_eq!(changed.response["verified"], true);
         assert_eq!(changed.response["verification"]["status"], "changed");
         assert_eq!(changed.response["verification"]["screen_changed"], true);
         assert!(
@@ -798,6 +804,9 @@ mod tests {
         .with_settle_delay(Duration::ZERO);
         let unchanged = unchanged_tool.execute(&json!({ "target": "Toggle" })).await;
         assert!(!unchanged.failed);
+        assert_eq!(unchanged.response["ok"], false);
+        assert_eq!(unchanged.response["verified"], false);
+        assert_eq!(unchanged.response["action_dispatched"], true);
         assert_eq!(unchanged.response["verification"]["status"], "unchanged");
         assert_eq!(unchanged.response["verification"]["screen_changed"], false);
         assert!(

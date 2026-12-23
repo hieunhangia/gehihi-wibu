@@ -9,7 +9,7 @@ use desktop_io::control::{
 };
 use live_session::tool::{ToolObservation, ToolOutcome, ToolVisualFrame};
 
-pub const DEFAULT_INPUT_SETTLE_DELAY: Duration = Duration::from_millis(250);
+pub const DEFAULT_INPUT_SETTLE_DELAY: Duration = Duration::from_millis(450);
 pub const POST_ACTION_FRAME_MAX_DIMENSION: u32 = desktop_io::screen::frame::DEFAULT_MAX_DIMENSION;
 pub const POST_ACTION_FRAME_JPEG_QUALITY: u8 = desktop_io::screen::frame::DEFAULT_JPEG_QUALITY;
 
@@ -186,6 +186,20 @@ pub fn apply_verification(
 ) -> ToolOutcome {
     if let Value::Object(map) = &mut outcome.response {
         map.insert("verification".to_string(), verification.json);
+        match verification.observation.screen_changed {
+            Some(true) => {
+                map.insert("verified".to_string(), Value::Bool(true));
+            }
+            Some(false) => {
+                map.insert("verified".to_string(), Value::Bool(false));
+                map.insert("action_dispatched".to_string(), Value::Bool(true));
+                map.insert("ok".to_string(), Value::Bool(false));
+            }
+            None => {
+                map.insert("verified".to_string(), Value::Null);
+                map.insert("action_dispatched".to_string(), Value::Bool(true));
+            }
+        }
     }
     outcome = outcome.with_observation(verification.observation);
     if let Some(frame) = verification.post_action_frame {
@@ -407,24 +421,70 @@ mod tests {
 
     #[test]
     fn apply_verification_attaches_json_observation_and_frame() {
-        let outcome = ToolOutcome::ok(json!({ "ok": true }));
-        let verification = PostActionVerification {
-            json: json!({ "status": "changed", "screen_changed": true }),
-            observation: ToolObservation {
-                mutates_desktop: true,
-                screen_changed: Some(true),
-                screen_fingerprint: Some(42),
+        let changed = apply_verification(
+            ToolOutcome::ok(json!({ "ok": true })),
+            PostActionVerification {
+                json: json!({ "status": "changed", "screen_changed": true }),
+                observation: ToolObservation {
+                    mutates_desktop: true,
+                    screen_changed: Some(true),
+                    screen_fingerprint: Some(42),
+                },
+                post_action_frame: Some(ToolVisualFrame {
+                    mime_type: "image/jpeg",
+                    data: b"abc".as_slice().into(),
+                }),
             },
-            post_action_frame: Some(ToolVisualFrame {
-                mime_type: "image/jpeg",
-                data: b"abc".as_slice().into(),
-            }),
-        };
+        );
+        assert!(!changed.failed);
+        assert_eq!(changed.response["ok"], true);
+        assert_eq!(changed.response["verified"], true);
+        assert_eq!(changed.response["verification"]["status"], "changed");
+        assert!(changed.response.get("action_dispatched").is_none());
+        assert_eq!(changed.observation.unwrap().screen_fingerprint, Some(42));
+        assert_eq!(changed.post_action_frame.unwrap().data.as_ref(), b"abc");
 
-        let applied = apply_verification(outcome, verification);
-        assert_eq!(applied.response["ok"], true);
-        assert_eq!(applied.response["verification"]["status"], "changed");
-        assert_eq!(applied.observation.unwrap().screen_fingerprint, Some(42));
-        assert_eq!(applied.post_action_frame.unwrap().data.as_ref(), b"abc");
+        let unchanged = apply_verification(
+            ToolOutcome::ok(json!({ "ok": true })),
+            PostActionVerification {
+                json: json!({ "status": "unchanged", "screen_changed": false }),
+                observation: ToolObservation {
+                    mutates_desktop: true,
+                    screen_changed: Some(false),
+                    screen_fingerprint: Some(7),
+                },
+                post_action_frame: Some(ToolVisualFrame {
+                    mime_type: "image/jpeg",
+                    data: b"xyz".as_slice().into(),
+                }),
+            },
+        );
+        assert!(!unchanged.failed);
+        assert_eq!(unchanged.response["ok"], false);
+        assert_eq!(unchanged.response["verified"], false);
+        assert_eq!(unchanged.response["action_dispatched"], true);
+        assert_eq!(unchanged.response["verification"]["status"], "unchanged");
+        assert_eq!(unchanged.observation.unwrap().screen_changed, Some(false));
+        assert_eq!(unchanged.post_action_frame.unwrap().data.as_ref(), b"xyz");
+
+        let unavailable = apply_verification(
+            ToolOutcome::ok(json!({ "ok": true })),
+            PostActionVerification {
+                json: json!({ "status": "unavailable", "screen_changed": null }),
+                observation: ToolObservation {
+                    mutates_desktop: true,
+                    screen_changed: None,
+                    screen_fingerprint: None,
+                },
+                post_action_frame: None,
+            },
+        );
+        assert!(!unavailable.failed);
+        assert_eq!(unavailable.response["ok"], true);
+        assert!(unavailable.response["verified"].is_null());
+        assert_eq!(unavailable.response["action_dispatched"], true);
+        assert_eq!(unavailable.response["verification"]["status"], "unavailable");
+        assert_eq!(unavailable.observation.unwrap().screen_changed, None);
+        assert!(unavailable.post_action_frame.is_none());
     }
 }

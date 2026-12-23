@@ -584,6 +584,7 @@ mod tests {
             .await;
         assert!(!res.failed);
         assert_eq!(res.response["ok"], true);
+        assert_eq!(res.response["verified"], true);
         assert_eq!(res.response["direction"], "up");
         assert_eq!(res.response["amount"], 5);
         assert_eq!(res.response["target"], "chat list");
@@ -618,6 +619,9 @@ mod tests {
             .execute(&json!({ "direction": "down", "target": "chat list" }))
             .await;
         assert!(!unchanged.failed);
+        assert_eq!(unchanged.response["ok"], false);
+        assert_eq!(unchanged.response["verified"], false);
+        assert_eq!(unchanged.response["action_dispatched"], true);
         assert_eq!(unchanged.response["verification"]["status"], "unchanged");
         assert!(unchanged.response["verification"]["local_diff_pct"].as_f64().is_some());
         assert_eq!(unchanged.observation.unwrap().screen_changed, Some(false));

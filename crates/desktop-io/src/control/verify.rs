@@ -8,8 +8,8 @@ use crate::screen::frame::compute_scaled_dimensions;
 
 use super::{NormalizedPoint, ScreenSnapshot};
 
-pub const DEFAULT_PIXEL_CHANNEL_DELTA: u8 = 16;
-pub const DEFAULT_GLOBAL_CHANGE_THRESHOLD: f64 = 0.002;
+pub const DEFAULT_PIXEL_CHANNEL_DELTA: u8 = 20;
+pub const DEFAULT_GLOBAL_CHANGE_THRESHOLD: f64 = 0.005;
 pub const DEFAULT_LOCAL_CHANGE_THRESHOLD: f64 = 0.015;
 pub const DEFAULT_ROI_HALF_EXTENT: f64 = 0.08;
 
@@ -246,7 +246,7 @@ mod tests {
     fn localized_small_change_detected_only_with_matching_focus_point() {
         let before_img = RgbImage::from_pixel(320, 180, Rgb([30, 40, 50]));
         let mut after_img = before_img.clone();
-        // 6x6 = 36 pixels -> 36 / 57600 = 0.000625 (~0.06%), below global threshold (0.002).
+        // 6x6 = 36 pixels -> 36 / 57600 = 0.000625 (~0.06%), below global threshold (0.005).
         for y in 87..93 {
             for x in 157..163 {
                 after_img.put_pixel(x, y, Rgb([240, 240, 240]));

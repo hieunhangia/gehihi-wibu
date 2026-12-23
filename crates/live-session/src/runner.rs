@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 
 use gemini_live::client::{self, GeminiReceiver, GeminiSender, GeminiSessionConfig};
 use gemini_live::protocol::{
-    FunctionCall, FunctionResponsePayload, FunctionResponseScheduling, GeminiEvent,
+    FunctionCall, FunctionResponsePayload, FunctionResponseScheduling, GeminiEvent, ThinkingLevel,
 };
 use serde_json::json;
 use crate::guard::{
@@ -27,6 +27,8 @@ const RECONNECT_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 const CMD_CHANNEL_CAPACITY: usize = 64;
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 pub const MAX_VIDEO_FRAME_BYTES: usize = 1024 * 1024;
+const PERIODIC_VIDEO_MIN_INTERVAL: Duration = Duration::from_millis(1000);
+const POST_ACTION_VIDEO_COOLDOWN: Duration = Duration::from_millis(1100);
 const RECONNECT_BACKOFFS: [Duration; 3] = [
     Duration::from_millis(200),
     Duration::from_millis(600),
@@ -481,12 +483,16 @@ async fn run_session_inner(
     {
         session_cfg.voice = voice.to_string();
     }
+    let non_blocking_tools = session_cfg
+        .thinking_level
+        .is_some_and(ThinkingLevel::is_background_thinking);
     session_cfg.tool_declarations = tools.declarations_for(session_cfg.thinking_level);
     session_cfg.system_instruction = build_effective_system_instruction(
         tools,
         Local::now(),
         session_cfg.proactive_video,
         opts.initial_screen_active,
+        non_blocking_tools,
     );
 
     let mut latest_screen_active = opts.initial_screen_active;
@@ -535,6 +541,7 @@ async fn run_session_inner(
             Local::now(),
             session_cfg.proactive_video,
             latest_screen_active,
+            non_blocking_tools,
         );
         session_cfg.system_instruction = updated.clone();
         if let Err(err) = send_with_timeout(tx.send_context_update(Some(&updated), None)).await {
@@ -586,6 +593,8 @@ async fn run_session_inner(
     );
     let mut session_guard = SessionGuard::new(opts.guard_config);
     let mut active_tool_meta: HashMap<ToolRunId, ActiveToolMeta> = HashMap::new();
+    let mut last_periodic_video_at: Option<tokio::time::Instant> = None;
+    let mut last_post_action_frame_at: Option<tokio::time::Instant> = None;
 
     loop {
         let step = tokio::select! {
@@ -653,6 +662,11 @@ async fn run_session_inner(
                                     .await
                                     {
                                         Ok(sent) => {
+                                            if sent {
+                                                let now = tokio::time::Instant::now();
+                                                last_post_action_frame_at = Some(now);
+                                                last_periodic_video_at = Some(now);
+                                            }
                                             if had_post_action_frame {
                                                 annotate_verification_frame_sent(
                                                     &mut msg.payload.response,
@@ -722,6 +736,11 @@ async fn run_session_inner(
                                 .await
                                 {
                                     Ok(sent) => {
+                                        if sent {
+                                            let now = tokio::time::Instant::now();
+                                            last_post_action_frame_at = Some(now);
+                                            last_periodic_video_at = Some(now);
+                                        }
                                         if had_post_action_frame {
                                             annotate_verification_frame_sent(
                                                 &mut msg.payload.response,
@@ -773,6 +792,8 @@ async fn run_session_inner(
                     tool_handles,
                     silent_tool_handles,
                     &mut active_tool_meta,
+                    &mut last_periodic_video_at,
+                    last_post_action_frame_at,
                     event_tx,
                 )
                 .await
@@ -817,6 +838,8 @@ async fn run_session_inner(
                     ReconnectOutcome::Reconnected((new_tx, new_rx)) => {
                         *active_tx = Some(new_tx);
                         gemini_rx = new_rx;
+                        last_periodic_video_at = None;
+                        last_post_action_frame_at = None;
                     }
                     ReconnectOutcome::Aborted => break,
                 }
@@ -836,6 +859,8 @@ async fn handle_command(
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
     silent_tool_handles: &mut Vec<(Option<String>, JoinHandle<()>)>,
     active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
+    last_periodic_video_at: &mut Option<tokio::time::Instant>,
+    last_post_action_frame_at: Option<tokio::time::Instant>,
     event_tx: &mpsc::Sender<SessionEvent>,
 ) -> LoopStep {
     let Some(cmd) = cmd else {
@@ -859,11 +884,48 @@ async fn handle_command(
             }
         }
         SessionCommand::VideoFrame { mime_type, data } => {
-            match validate_video_frame_bytes(mime_type, &data) {
-                Ok(norm_mime) => send_with_timeout(tx.send_video_frame(norm_mime, &data)).await,
-                Err(reason) => {
-                    tracing::debug!(reason, size = data.len(), "Ignoring invalid video frame");
+            if session_state.screen_active() {
+                if session_state.active_tool_count() > 0 {
+                    tracing::debug!("Suppressing periodic video frame while desktop tool is active");
                     Ok(())
+                } else if last_post_action_frame_at
+                    .is_some_and(|t| t.elapsed() < POST_ACTION_VIDEO_COOLDOWN)
+                {
+                    tracing::debug!(
+                        "Suppressing periodic video frame during post-action cooldown"
+                    );
+                    Ok(())
+                } else if last_periodic_video_at
+                    .is_some_and(|t| t.elapsed() < PERIODIC_VIDEO_MIN_INTERVAL)
+                {
+                    tracing::debug!("Suppressing periodic video frame below min interval");
+                    Ok(())
+                } else {
+                    match validate_video_frame_bytes(mime_type, &data) {
+                        Ok(norm_mime) => {
+                            let res = send_with_timeout(tx.send_video_frame(norm_mime, &data)).await;
+                            if res.is_ok() {
+                                *last_periodic_video_at = Some(tokio::time::Instant::now());
+                            }
+                            res
+                        }
+                        Err(reason) => {
+                            tracing::debug!(
+                                reason,
+                                size = data.len(),
+                                "Ignoring invalid video frame"
+                            );
+                            Ok(())
+                        }
+                    }
+                }
+            } else {
+                match validate_video_frame_bytes(mime_type, &data) {
+                    Ok(norm_mime) => send_with_timeout(tx.send_video_frame(norm_mime, &data)).await,
+                    Err(reason) => {
+                        tracing::debug!(reason, size = data.len(), "Ignoring invalid video frame");
+                        Ok(())
+                    }
                 }
             }
         }
@@ -880,11 +942,15 @@ async fn handle_command(
         }
         SessionCommand::ScreenState { active } => {
             if session_state.set_screen_active(active) {
+                let non_blocking_tools = session_cfg
+                    .thinking_level
+                    .is_some_and(ThinkingLevel::is_background_thinking);
                 let new_instruction = build_effective_system_instruction(
                     tools,
                     Local::now(),
                     session_cfg.proactive_video,
                     active,
+                    non_blocking_tools,
                 );
                 session_cfg.system_instruction = new_instruction.clone();
                 send_with_timeout(tx.send_context_update(Some(&new_instruction), None)).await
@@ -1186,6 +1252,9 @@ async fn attempt_upstream_reconnect(
         }
 
         let screen_at_connect = session_state.screen_active();
+        let non_blocking_tools = session_cfg
+            .thinking_level
+            .is_some_and(ThinkingLevel::is_background_thinking);
         let mut reconnect_cfg = session_cfg.clone();
         reconnect_cfg.session_resumption_handle = Some(handle.clone());
         reconnect_cfg.system_instruction = build_effective_system_instruction(
@@ -1193,6 +1262,7 @@ async fn attempt_upstream_reconnect(
             Local::now(),
             reconnect_cfg.proactive_video,
             screen_at_connect,
+            non_blocking_tools,
         );
 
         let connect_fut = client::connect_session(&reconnect_cfg);
@@ -1225,6 +1295,7 @@ async fn attempt_upstream_reconnect(
                         Local::now(),
                         session_cfg.proactive_video,
                         latest_screen,
+                        non_blocking_tools,
                     );
                     session_cfg.system_instruction = updated.clone();
                     if let Err(err) =
@@ -3616,6 +3687,169 @@ mod tests {
             SessionEvent::Activity(ServerActivity::idle())
         );
 
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn video_frame_pacing_suppresses_collisions_and_allows_screen_off_sentinel() {
+        struct GatedVisualTool {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl Tool for GatedVisualTool {
+            fn name(&self) -> &'static str {
+                "gated_visual"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "gated_visual".to_string(),
+                    description: "gated visual tool".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    ToolOutcome::ok(json!({
+                        "ok": true,
+                        "verification": { "status": "changed", "screen_changed": true }
+                    }))
+                    .with_post_action_frame("image/jpeg", Bytes::from_static(b"post-action-img"))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let started_srv = Arc::clone(&started);
+        let release_srv = Arc::clone(&release);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            // 1. First periodic frame arrives cleanly; back-to-back second is suppressed.
+            let first_periodic: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                first_periodic["realtimeInput"]["video"]["data"],
+                STANDARD.encode(b"periodic-1")
+            );
+
+            // 2. Start gated tool; wait until active.
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{ "id": "gv-1", "name": "gated_visual", "args": {} }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            started_srv.notified().await;
+            release_srv.notify_one();
+
+            // Post-action frame MUST arrive next (periodic-2 and periodic-during-tool were suppressed).
+            let post_frame: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                post_frame["realtimeInput"]["video"]["data"],
+                STANDARD.encode(b"post-action-img")
+            );
+
+            let tool_resp: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(tool_resp["toolResponse"]["functionResponses"][0]["id"], "gv-1");
+            assert_eq!(
+                tool_resp["toolResponse"]["functionResponses"][0]["response"]["verification"]["frame_sent"],
+                true
+            );
+
+            // 3. After screen turns off, sentinel frame bypasses cooldown/throttle.
+            let ctx_off: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert!(ctx_off.get("contextUpdate").is_some());
+
+            let sentinel: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                sentinel["realtimeInput"]["video"]["data"],
+                STANDARD.encode(b"sentinel-off")
+            );
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(GatedVisualTool {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        })
+        .unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                initial_screen_active: true,
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+        // Periodic-1 passes; periodic-2 immediately after is dropped.
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"periodic-1")));
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"periodic-2")));
+
+        // Wait for tool to start running, send periodic frame while tool is active (must drop).
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(a) if a.state == crate::state::ServerActivityState::ToolRunning
+        ));
+        assert!(
+            handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"periodic-during-tool"))
+        );
+
+        // Wait for tool to finish (post_action_frame sent).
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        // Periodic frame immediately during post-action cooldown MUST be dropped.
+        assert!(
+            handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"periodic-cooldown"))
+        );
+
+        // Turn screen off: sentinel frame MUST bypass throttling/cooldown.
+        handle.send_screen_state(false).await.unwrap();
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"sentinel-off")));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
         handle.request_stop();
         assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
         join.await.unwrap();

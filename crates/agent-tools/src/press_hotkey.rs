@@ -501,6 +501,8 @@ mod tests {
             .with_settle_delay(Duration::ZERO);
         let r_changed = tool_changed.execute(&json!({ "keys": "Ctrl+C" })).await;
         assert!(!r_changed.failed);
+        assert_eq!(r_changed.response["ok"], true);
+        assert_eq!(r_changed.response["verified"], true);
         assert_eq!(r_changed.response["verification"]["status"], "changed");
         assert_eq!(r_changed.response["verification"]["screen_changed"], true);
         assert!(r_changed.post_action_frame.is_some());
@@ -516,6 +518,9 @@ mod tests {
             .with_settle_delay(Duration::ZERO);
         let r_same = tool_same.execute(&json!({ "keys": "Tab" })).await;
         assert!(!r_same.failed);
+        assert_eq!(r_same.response["ok"], false);
+        assert_eq!(r_same.response["verified"], false);
+        assert_eq!(r_same.response["action_dispatched"], true);
         assert_eq!(r_same.response["verification"]["status"], "unchanged");
         assert_eq!(r_same.response["verification"]["screen_changed"], false);
         assert!(r_same.post_action_frame.is_some());
