@@ -1,0 +1,35 @@
+<resources>
+    <string name="app_name">gehihi-wibu</string>
+    <string name="app_subtitle">Trợ lý giọng nói và điều khiển màn hình AI</string>
+
+    <string name="section_permissions">Quyền hệ thống</string>
+    <string name="perm_microphone">Micro</string>
+    <string name="perm_notifications">Thông báo</string>
+    <string name="perm_overlay">Hiển thị trên ứng dụng khác</string>
+    <string name="perm_write_settings">Thay đổi cài đặt hệ thống</string>
+    <string name="perm_accessibility">Dịch vụ trợ năng</string>
+    <string name="perm_status_granted">Đã cấp</string>
+    <string name="perm_status_missing">Chưa cấp</string>
+    <string name="btn_grant">Cấp quyền</string>
+
+    <string name="section_config">Cấu hình</string>
+    <string name="hint_gemini_api_key">Gemini API Key</string>
+    <string name="hint_gemini_model">Model (mặc định: gemini-4-live)</string>
+    <string name="hint_voice">Giọng nói (mặc định: Aoede)</string>
+    <string name="hint_thinking_level">Mức suy luận (minimal / low / medium / high / trống)</string>
+    <string name="hint_tavily_api_key">Tavily API Key (tuỳ chọn)</string>
+    <string name="label_vlm_grounding">Bật VLM Grounding</string>
+    <string name="hint_vlm_profile">VLM Profile (holo3.1 / lfm3-vl)</string>
+    <string name="hint_vlm_base_url">VLM Base URL</string>
+    <string name="hint_vlm_model">VLM Model (tuỳ chọn)</string>
+    <string name="hint_vlm_api_key">VLM API Key (tuỳ chọn)</string>
+    <string name="btn_save_config">Lưu cấu hình</string>
+    <string name="msg_config_saved">Đã lưu cấu hình thành công.</string>
+
+    <string name="section_session">Điều khiển phiên trợ lý</string>
+    <string name="status_ready">Sẵn sàng khởi động trợ lý.</string>
+    <string name="status_missing_config">Cần lưu cấu hình hợp lệ trước khi bắt đầu.</string>
+    <string name="status_missing_permissions">Cần cấp đầy đủ 5 quyền hệ thống trước khi bắt đầu.</string>
+    <string name="status_service_placeholder">Dịch vụ trợ lý sẽ được kết nối ở Bước 5.</string>
+    <string name="btn_start_assistant">Bắt đầu trợ lý</string>
+</resources>
