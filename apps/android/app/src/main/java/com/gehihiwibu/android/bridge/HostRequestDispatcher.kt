@@ -1,6 +1,7 @@
 package com.gehihiwibu.android.bridge
 
 import com.gehihiwibu.android.accessibility.AccessibilityActions
+import com.gehihiwibu.android.accessibility.RawSnapshot
 import com.gehihiwibu.android.accessibility.UiNodeData
 import com.gehihiwibu.android.accessibility.UiTreeExtractor
 import com.gehihiwibu.android.system.BatteryData
@@ -11,6 +12,8 @@ import com.gehihiwibu.android.system.SystemStatusData
 import com.gehihiwibu.android.system.VolumeData
 import com.gehihiwibu.android.vlm.LocalVlmGrounder
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -21,6 +24,11 @@ class HostRequestDispatcher(
     private val localVlmGrounder: LocalVlmGrounder? = null,
     private val onEvent: (String) -> Unit
 ) : HostBridgeCallback {
+
+    private data class CachedSnapshot(val id: Long, val raw: RawSnapshot)
+
+    private val nextSnapshotId = AtomicLong(0L)
+    private val cachedSnapshot = AtomicReference<CachedSnapshot?>(null)
 
     companion object {
         private const val ERR_ACCESSIBILITY_UNAVAILABLE =
@@ -72,21 +80,25 @@ class HostRequestDispatcher(
                 "capture_snapshot" -> {
                     val acc = requireAccessibility()
                     onSnapshotOverlayVisibility?.invoke(true)
-                    val snapshot = try {
-                        acc.captureSnapshot(
+                    val raw = try {
+                        acc.captureRawSnapshot(
                             maxDimension = req.getInt("max_dimension"),
                             jpegQuality = req.getInt("jpeg_quality")
                         )
                     } finally {
                         onSnapshotOverlayVisibility?.invoke(false)
                     }
+                    val sid = nextSnapshotId.incrementAndGet()
+                    cachedSnapshot.set(CachedSnapshot(sid, raw))
+                    val dataBase64 = Base64.getEncoder().encodeToString(raw.jpegBytes)
                     JSONObject()
-                        .put("mime_type", snapshot.mimeType)
-                        .put("data_base64", snapshot.dataBase64)
-                        .put("width", snapshot.width)
-                        .put("height", snapshot.height)
-                        .put("source_width", snapshot.sourceWidth)
-                        .put("source_height", snapshot.sourceHeight)
+                        .put("snapshot_id", sid)
+                        .put("mime_type", raw.mimeType)
+                        .put("data_base64", dataBase64)
+                        .put("width", raw.width)
+                        .put("height", raw.height)
+                        .put("source_width", raw.sourceWidth)
+                        .put("source_height", raw.sourceHeight)
                 }
 
                 "ground_screen" -> {
@@ -94,11 +106,28 @@ class HostRequestDispatcher(
                         ?: return errorJson("VLM on-device chưa được kích hoạt.")
                     val target = req.getString("target")
                     val context = req.optNullableString("context")
-                    val mimeType = req.optString("mime_type", "image/jpeg")
-                    val imageBase64 = req.getString("image_base64")
-                    val width = req.optInt("width", 0)
-                    val height = req.optInt("height", 0)
-                    val imageBytes = Base64.getDecoder().decode(imageBase64)
+                    val snapshotId = req.optNullableLong("snapshot_id")
+                    val imageBase64 = req.optNullableString("image_base64")
+                    val cached = cachedSnapshot.get()
+                    val imageBytes: ByteArray
+                    val mimeType: String
+                    val width: Int
+                    val height: Int
+                    if (snapshotId != null && cached != null && cached.id == snapshotId) {
+                        imageBytes = cached.raw.jpegBytes
+                        mimeType = cached.raw.mimeType
+                        width = cached.raw.width
+                        height = cached.raw.height
+                    } else if (imageBase64 != null) {
+                        mimeType = req.optString("mime_type", "image/jpeg")
+                        width = req.optInt("width", 0)
+                        height = req.optInt("height", 0)
+                        imageBytes = Base64.getDecoder().decode(imageBase64)
+                    } else {
+                        return errorJson(
+                            "Thiếu dữ liệu ảnh để định vị màn hình (snapshot_id không còn trong cache và không có image_base64)."
+                        )
+                    }
                     val pt = grounder.groundScreen(target, context, imageBytes, mimeType, width, height)
                     JSONObject()
                         .put("x", pt.x)

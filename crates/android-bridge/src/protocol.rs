@@ -329,7 +329,10 @@ pub enum HostRequest {
         target: String,
         context: Option<String>,
         mime_type: String,
-        image_base64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_id: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image_base64: Option<String>,
         width: u32,
         height: u32,
     },
@@ -406,6 +409,8 @@ impl HostResponse {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotResponseData {
+    #[serde(default)]
+    pub snapshot_id: Option<u64>,
     pub mime_type: String,
     pub data_base64: String,
     pub width: u32,
@@ -727,7 +732,17 @@ mod tests {
                 target: "Save".to_string(),
                 context: Some("toolbar".to_string()),
                 mime_type: "image/jpeg".to_string(),
-                image_base64: "AQID".to_string(),
+                snapshot_id: None,
+                image_base64: Some("AQID".to_string()),
+                width: 1080,
+                height: 2400,
+            },
+            HostRequest::GroundScreen {
+                target: "Save".to_string(),
+                context: None,
+                mime_type: "image/jpeg".to_string(),
+                snapshot_id: Some(42),
+                image_base64: None,
                 width: 1080,
                 height: 2400,
             },

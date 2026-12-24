@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use agent_tools::{CommonToolPorts, GroundingPoint, GroundingResult, ScreenGrounder};
 use anyhow::{Context, Result, bail};
@@ -42,11 +42,15 @@ fn invoke_host<T: DeserializeOwned>(host: &dyn HostBridge, req: &HostRequest) ->
 
 pub struct AndroidPlatformAdapter {
     host: Arc<dyn HostBridge>,
+    last_snapshot: Mutex<Option<(u64, Bytes)>>,
 }
 
 impl AndroidPlatformAdapter {
     pub fn new(host: Arc<dyn HostBridge>) -> Self {
-        Self { host }
+        Self {
+            host,
+            last_snapshot: Mutex::new(None),
+        }
     }
 
     fn call_raw(&self, req: &HostRequest) -> Result<serde_json::Value> {
@@ -122,9 +126,21 @@ impl ScreenSnapshotPort for AndroidPlatformAdapter {
                 resp.height
             );
         }
+        let bytes = Bytes::from(data);
+        {
+            let mut guard = self
+                .last_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(id) = resp.snapshot_id {
+                *guard = Some((id, bytes.clone()));
+            } else {
+                *guard = None;
+            }
+        }
         Ok(ScreenSnapshot {
             mime_type,
-            data: Bytes::from(data),
+            data: bytes,
             width: resp.width,
             height: resp.height,
             source_width: resp.source_width,
@@ -256,7 +272,25 @@ impl ScreenGrounder for AndroidPlatformAdapter {
                 bail!("grounding snapshot image data must not be empty");
             }
 
-            let image_base64 = BASE64_STANDARD.encode(snapshot.data.as_ref());
+            let cached_id = {
+                let guard = self
+                    .last_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.as_ref().and_then(|(id, cached)| {
+                    if cached.as_ptr() == snapshot.data.as_ptr()
+                        && cached.len() == snapshot.data.len()
+                    {
+                        Some(*id)
+                    } else {
+                        None
+                    }
+                })
+            };
+            let (snapshot_id, image_base64) = match cached_id {
+                Some(id) => (Some(id), None),
+                None => (None, Some(BASE64_STANDARD.encode(snapshot.data.as_ref()))),
+            };
             let req = HostRequest::GroundScreen {
                 target: trimmed_target.to_string(),
                 context: context
@@ -264,6 +298,7 @@ impl ScreenGrounder for AndroidPlatformAdapter {
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
                 mime_type: snapshot.mime_type.to_string(),
+                snapshot_id,
                 image_base64,
                 width: snapshot.width,
                 height: snapshot.height,
@@ -718,7 +753,8 @@ mod tests {
                 target: "Submit".to_string(),
                 context: Some("footer".to_string()),
                 mime_type: "image/jpeg".to_string(),
-                image_base64: BASE64_STANDARD.encode(b"jpg-data"),
+                snapshot_id: None,
+                image_base64: Some(BASE64_STANDARD.encode(b"jpg-data")),
                 width: 1080,
                 height: 2400,
             }]
@@ -734,6 +770,112 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("model not downloaded"));
+    }
+
+    #[tokio::test]
+    async fn screen_grounder_uses_snapshot_id_cache_and_falls_back_to_base64() {
+        let img_b64 = BASE64_STANDARD.encode(b"cached-jpeg");
+        let host = Arc::new(MockHost::new(vec![
+            Ok(json!({
+                "ok": true,
+                "data": {
+                    "snapshot_id": 77,
+                    "mime_type": "image/jpeg",
+                    "data_base64": img_b64,
+                    "width": 540,
+                    "height": 1200,
+                    "source_width": 1080,
+                    "source_height": 2400
+                }
+            })
+            .to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": { "x": 0.5, "y": 0.5, "raw_response": "[]" }
+            })
+            .to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": { "x": 0.3, "y": 0.4, "raw_response": "[]" }
+            })
+            .to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": {
+                    "mime_type": "image/jpeg",
+                    "data_base64": img_b64,
+                    "width": 540,
+                    "height": 1200,
+                    "source_width": 1080,
+                    "source_height": 2400
+                }
+            })
+            .to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": { "x": 0.2, "y": 0.8, "raw_response": "[]" }
+            })
+            .to_string()),
+        ]));
+
+        let adapter = AndroidPlatformAdapter::new(Arc::clone(&host) as Arc<dyn HostBridge>);
+
+        // Cache hit: snapshot_id returned by capture_snapshot, locate sends snapshot_id only
+        let snap = adapter.capture_snapshot(1280, 80).unwrap();
+        let _ = adapter.locate("OK", None, &snap).await.unwrap();
+
+        // Uncached snapshot: falls back to image_base64
+        let other = ScreenSnapshot {
+            mime_type: "image/jpeg",
+            data: Bytes::from_static(b"other-jpeg"),
+            width: 540,
+            height: 1200,
+            source_width: 1080,
+            source_height: 2400,
+        };
+        let _ = adapter.locate("Cancel", None, &other).await.unwrap();
+
+        // Snapshot without snapshot_id clears cache
+        let snap_no_id = adapter.capture_snapshot(1280, 80).unwrap();
+        let _ = adapter.locate("Retry", None, &snap_no_id).await.unwrap();
+
+        let reqs = host.take_requests();
+        assert_eq!(
+            reqs[1],
+            HostRequest::GroundScreen {
+                target: "OK".to_string(),
+                context: None,
+                mime_type: "image/jpeg".to_string(),
+                snapshot_id: Some(77),
+                image_base64: None,
+                width: 540,
+                height: 1200,
+            }
+        );
+        assert_eq!(
+            reqs[2],
+            HostRequest::GroundScreen {
+                target: "Cancel".to_string(),
+                context: None,
+                mime_type: "image/jpeg".to_string(),
+                snapshot_id: None,
+                image_base64: Some(BASE64_STANDARD.encode(b"other-jpeg")),
+                width: 540,
+                height: 1200,
+            }
+        );
+        assert_eq!(
+            reqs[4],
+            HostRequest::GroundScreen {
+                target: "Retry".to_string(),
+                context: None,
+                mime_type: "image/jpeg".to_string(),
+                snapshot_id: None,
+                image_base64: Some(img_b64),
+                width: 540,
+                height: 1200,
+            }
+        );
     }
 
     #[test]

@@ -8,6 +8,7 @@ import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.SamplerConfig
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
@@ -30,6 +31,7 @@ class LiteRtVlmGrounder(
     private var engine: Engine? = null
     private var loadedModelPath: String? = null
     private var loadedRequestedBackend: LocalVlmBackend? = null
+    private var loadedActualBackend: LocalVlmBackend? = null
     private var idleUnloadFuture: ScheduledFuture<*>? = null
 
     override fun groundScreen(
@@ -46,12 +48,22 @@ class LiteRtVlmGrounder(
             )
         val preferredBackend = modelManager.getPreferredBackend()
         val prompt = GemmaGroundingParser.buildGroundingPrompt(target, context)
+        val startMs = System.currentTimeMillis()
 
-        val rawResponse = synchronized(engineLock) {
+        val (rawResponse, activeBackend) = synchronized(engineLock) {
             cancelIdleTimerLocked()
             try {
                 val activeEngine = ensureEngineLocked(modelFile, preferredBackend)
-                val message = activeEngine.createConversation(ConversationConfig()).use { conversation ->
+                val backendLabel = loadedActualBackend ?: preferredBackend
+                val conversationConfig = ConversationConfig(
+                    samplerConfig = SamplerConfig(
+                        topK = 1,
+                        topP = 1.0,
+                        temperature = 0.0
+                    ),
+                    extraContext = mapOf("enable_thinking" to false)
+                )
+                val message = activeEngine.createConversation(conversationConfig).use { conversation ->
                     conversation.sendMessage(
                         Contents.of(
                             Content.ImageBytes(imageBytes),
@@ -59,14 +71,35 @@ class LiteRtVlmGrounder(
                         )
                     )
                 }
-                extractText(message)
+                extractText(message) to backendLabel
             } finally {
                 scheduleIdleUnloadLocked()
             }
         }
 
-        return GemmaGroundingParser.parseGroundingResponse(rawResponse)
-            ?: throw IllegalStateException("VLM không tìm thấy '$target' trên màn hình.")
+        val elapsedMs = System.currentTimeMillis() - startMs
+        val logPreview = formatPreview(rawResponse, LOG_PREVIEW_MAX_CHARS)
+        Log.d(
+            TAG,
+            "groundScreen backend=$activeBackend bytes=${imageBytes.size} size=${width}x${height} " +
+                "elapsedMs=$elapsedMs target='$target' raw='$logPreview'"
+        )
+
+        val parsed = GemmaGroundingParser.parseGroundingResponse(rawResponse, target)
+        if (parsed != null) {
+            return parsed
+        }
+
+        Log.w(
+            TAG,
+            "groundScreen parse failed backend=$activeBackend target='$target' " +
+                "elapsedMs=$elapsedMs raw='$logPreview'"
+        )
+        if (rawResponse.isBlank()) {
+            throw IllegalStateException("VLM trả về phản hồi rỗng khi tìm '$target'.")
+        }
+        val preview = formatPreview(rawResponse, ERROR_PREVIEW_MAX_CHARS)
+        throw IllegalStateException("VLM không tìm thấy '$target' trên màn hình (raw: $preview).")
     }
 
     override fun unload() {
@@ -86,6 +119,7 @@ class LiteRtVlmGrounder(
         closeEngineLocked()
 
         val cacheDir = appContext.cacheDir.absolutePath
+        var actualBackend = preferredBackend
         val created = try {
             createAndInitEngine(path, cacheDir, preferredBackend)
         } catch (t: Throwable) {
@@ -95,6 +129,7 @@ class LiteRtVlmGrounder(
                     "GPU backend initialization failed for LiteRT-LM; falling back to CPU.",
                     t
                 )
+                actualBackend = LocalVlmBackend.CPU
                 createAndInitEngine(path, cacheDir, LocalVlmBackend.CPU)
             } else {
                 throw t
@@ -104,6 +139,7 @@ class LiteRtVlmGrounder(
         engine = created
         loadedModelPath = path
         loadedRequestedBackend = preferredBackend
+        loadedActualBackend = actualBackend
         return created
     }
 
@@ -120,7 +156,9 @@ class LiteRtVlmGrounder(
             modelPath = modelPath,
             backend = backend,
             visionBackend = backend,
-            cacheDir = cacheDir
+            cacheDir = cacheDir,
+            maxNumTokens = DEFAULT_MAX_NUM_TOKENS,
+            maxNumImages = 1
         )
         val instance = Engine(config)
         try {
@@ -137,6 +175,7 @@ class LiteRtVlmGrounder(
         engine = null
         loadedModelPath = null
         loadedRequestedBackend = null
+        loadedActualBackend = null
         if (current != null) {
             runCatching { current.close() }.onFailure { t ->
                 Log.w(TAG, "Error closing LiteRT-LM engine.", t)
@@ -172,8 +211,20 @@ class LiteRtVlmGrounder(
         return textParts.ifEmpty { message.toString() }
     }
 
+    private fun formatPreview(text: String, maxChars: Int): String {
+        val collapsed = text.replace(Regex("\\s+"), " ").trim()
+        return if (collapsed.length <= maxChars) {
+            collapsed
+        } else {
+            collapsed.take(maxChars) + "..."
+        }
+    }
+
     companion object {
         private const val TAG = "LiteRtVlmGrounder"
+        const val DEFAULT_MAX_NUM_TOKENS = 4096
         const val IDLE_UNLOAD_MS = 90_000L
+        private const val LOG_PREVIEW_MAX_CHARS = 240
+        private const val ERROR_PREVIEW_MAX_CHARS = 120
     }
 }

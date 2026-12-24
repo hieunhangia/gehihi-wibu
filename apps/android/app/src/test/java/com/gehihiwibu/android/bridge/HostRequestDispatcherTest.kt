@@ -220,8 +220,12 @@ class HostRequestDispatcherTest {
         ))
         assertTrue(snap.getBoolean("ok"))
         val snapData = snap.getJSONObject("data")
+        assertTrue(snapData.getLong("snapshot_id") > 0L)
         assertEquals("image/jpeg", snapData.getString("mime_type"))
-        assertEquals("abc123", snapData.getString("data_base64"))
+        assertEquals(
+            Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3)),
+            snapData.getString("data_base64")
+        )
         assertEquals(540, snapData.getInt("width"))
         assertEquals(1200, snapData.getInt("height"))
         assertEquals(1080, snapData.getInt("source_width"))
@@ -546,5 +550,86 @@ class HostRequestDispatcherTest {
         )
         assertFalse(failResp.getBoolean("ok"))
         assertTrue(failResp.getString("error").contains("Nút ẩn"))
+    }
+
+    @Test
+    fun groundScreen_usesCachedSnapshotIdAndRejectsStaleIdWithoutBase64() {
+        val acc = FakeAccessibility()
+        var capturedBytes: ByteArray? = null
+        var capturedMime: String? = null
+        var capturedSize: Pair<Int, Int>? = null
+
+        val fakeGrounder = object : LocalVlmGrounder {
+            override fun groundScreen(
+                target: String,
+                context: String?,
+                imageBytes: ByteArray,
+                mimeType: String,
+                width: Int,
+                height: Int
+            ): GroundedPoint {
+                capturedBytes = imageBytes
+                capturedMime = mimeType
+                capturedSize = Pair(width, height)
+                return GroundedPoint(x = 0.5, y = 0.25, rawResponse = "[]")
+            }
+
+            override fun unload() {}
+        }
+
+        val dispatcher = HostRequestDispatcher(
+            accessibilityProvider = { acc },
+            systemActions = FakeSystem(),
+            localVlmGrounder = fakeGrounder,
+            onEvent = {}
+        )
+
+        val firstSnap = JSONObject(
+            dispatcher.dispatchHostRequest(
+                """{"op":"capture_snapshot","max_dimension":1280,"jpeg_quality":85}"""
+            )
+        ).getJSONObject("data")
+        val firstId = firstSnap.getLong("snapshot_id")
+
+        // Cache hit using snapshot_id only (no image_base64)
+        val cachedResp = JSONObject(
+            dispatcher.dispatchHostRequest(
+                """{"op":"ground_screen","target":"OK","snapshot_id":$firstId,"mime_type":"image/jpeg","width":540,"height":1200}"""
+            )
+        )
+        assertTrue(cachedResp.getBoolean("ok"))
+        assertEquals(byteArrayOf(1, 2, 3).toList(), capturedBytes?.toList())
+        assertEquals("image/jpeg", capturedMime)
+        assertEquals(Pair(540, 1200), capturedSize)
+
+        // Second capture overwrites cache; stale snapshot_id without image_base64 fails
+        val secondSnap = JSONObject(
+            dispatcher.dispatchHostRequest(
+                """{"op":"capture_snapshot","max_dimension":1280,"jpeg_quality":85}"""
+            )
+        ).getJSONObject("data")
+        val secondId = secondSnap.getLong("snapshot_id")
+        assertTrue(secondId != firstId)
+
+        val staleResp = JSONObject(
+            dispatcher.dispatchHostRequest(
+                """{"op":"ground_screen","target":"OK","snapshot_id":$firstId}"""
+            )
+        )
+        assertFalse(staleResp.getBoolean("ok"))
+        assertTrue(staleResp.getString("error").contains("snapshot_id"))
+
+        // Fallback to image_base64 still works even with stale snapshot_id
+        val fallbackBytes = byteArrayOf(9, 8, 7)
+        val fallbackB64 = Base64.getEncoder().encodeToString(fallbackBytes)
+        val fallbackResp = JSONObject(
+            dispatcher.dispatchHostRequest(
+                """{"op":"ground_screen","target":"OK","snapshot_id":$firstId,"mime_type":"image/png","image_base64":"$fallbackB64","width":100,"height":200}"""
+            )
+        )
+        assertTrue(fallbackResp.getBoolean("ok"))
+        assertEquals(fallbackBytes.toList(), capturedBytes?.toList())
+        assertEquals("image/png", capturedMime)
+        assertEquals(Pair(100, 200), capturedSize)
     }
 }
