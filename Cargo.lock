@@ -127,7 +127,6 @@ dependencies = [
  "tracing",
  "tracing-android",
  "tracing-subscriber",
- "vlm-client",
  "voice-audio",
 ]
 

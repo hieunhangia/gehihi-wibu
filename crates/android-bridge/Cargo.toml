@@ -19,7 +19,6 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 tracing.workspace = true
-vlm-client.workspace = true
 voice-audio.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]

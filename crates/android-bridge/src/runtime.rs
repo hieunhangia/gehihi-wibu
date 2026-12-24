@@ -92,7 +92,7 @@ impl AndroidRuntime {
             bail!("Session is already running");
         }
 
-        let ports = build_platform_ports(Arc::clone(&self.host));
+        let ports = build_platform_ports(Arc::clone(&self.host), config.enable_local_vlm);
         let tool_bundle = build_builtin_tools_with_ports(&tools_cfg, ports)?;
         let tools = Arc::new(tool_bundle.registry);
 

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use agent_tools::PlatformToolPorts;
+use agent_tools::{GroundingPoint, GroundingResult, PlatformToolPorts, ScreenGrounder};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -16,10 +16,12 @@ use desktop_io::typing::{
     validate_printable_text,
 };
 use live_session::normalize_video_mime_type;
+use live_session::tool::BoxFuture;
 use serde::de::DeserializeOwned;
 
 use crate::protocol::{
-    ClipboardGetData, HostRequest, HostResponse, ListAppsData, SnapshotResponseData,
+    ClipboardGetData, GroundScreenResponseData, HostRequest, HostResponse, ListAppsData,
+    SnapshotResponseData,
 };
 
 pub trait HostBridge: Send + Sync {
@@ -242,7 +244,56 @@ impl DeviceControlPort for AndroidPlatformAdapter {
     }
 }
 
-pub fn build_platform_ports(host: Arc<dyn HostBridge>) -> PlatformToolPorts {
+impl ScreenGrounder for AndroidPlatformAdapter {
+    fn locate<'a>(
+        &'a self,
+        target: &'a str,
+        context: Option<&'a str>,
+        snapshot: &'a ScreenSnapshot,
+    ) -> BoxFuture<'a, Result<GroundingResult>> {
+        Box::pin(async move {
+            let trimmed_target = target.trim();
+            if trimmed_target.is_empty() {
+                bail!("grounding target must not be empty");
+            }
+            if snapshot.data.is_empty() {
+                bail!("grounding snapshot image data must not be empty");
+            }
+
+            let image_base64 = BASE64_STANDARD.encode(snapshot.data.as_ref());
+            let req = HostRequest::GroundScreen {
+                target: trimmed_target.to_string(),
+                context: context
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                mime_type: snapshot.mime_type.to_string(),
+                image_base64,
+                width: snapshot.width,
+                height: snapshot.height,
+            };
+
+            let host = Arc::clone(&self.host);
+            let resp: GroundScreenResponseData = tokio::task::spawn_blocking(move || {
+                AndroidPlatformAdapter::new(host).call(&req)
+            })
+            .await
+            .context("grounding task panicked or was cancelled")??;
+
+            let point = NormalizedPoint::new(resp.x, resp.y)?;
+            Ok(GroundingResult {
+                found: true,
+                point: Some(GroundingPoint {
+                    x: point.x,
+                    y: point.y,
+                }),
+                reason: resp.raw_response,
+            })
+        })
+    }
+}
+
+pub fn build_platform_ports(host: Arc<dyn HostBridge>, enable_local_vlm: bool) -> PlatformToolPorts {
     let adapter = Arc::new(AndroidPlatformAdapter::new(host));
     PlatformToolPorts {
         control: Some(DesktopControlPorts {
@@ -253,7 +304,12 @@ pub fn build_platform_ports(host: Arc<dyn HostBridge>) -> PlatformToolPorts {
             snapshot: Arc::clone(&adapter) as Arc<dyn ScreenSnapshotPort>,
         }),
         system_control: Some(Arc::clone(&adapter) as Arc<dyn SystemControlPort>),
-        device_control: Some(adapter as Arc<dyn DeviceControlPort>),
+        device_control: Some(Arc::clone(&adapter) as Arc<dyn DeviceControlPort>),
+        grounder: if enable_local_vlm {
+            Some(adapter as Arc<dyn ScreenGrounder>)
+        } else {
+            None
+        },
     }
 }
 
@@ -615,5 +671,90 @@ mod tests {
         assert!(adapter.capture_snapshot(1280, 80).is_err());
         assert!(adapter.capture_snapshot(1280, 80).is_err());
         assert!(adapter.capture_snapshot(1280, 80).is_err());
+    }
+
+    #[tokio::test]
+    async fn screen_grounder_validates_coords_inputs_and_propagates_host_error() {
+        let valid_snap = ScreenSnapshot {
+            mime_type: "image/jpeg",
+            data: Bytes::from_static(b"jpg-data"),
+            width: 1080,
+            height: 2400,
+            source_width: 1080,
+            source_height: 2400,
+        };
+        let empty_snap = ScreenSnapshot {
+            mime_type: "image/jpeg",
+            data: Bytes::new(),
+            width: 1080,
+            height: 2400,
+            source_width: 1080,
+            source_height: 2400,
+        };
+
+        let host = Arc::new(MockHost::new(vec![
+            Ok(json!({
+                "ok": true,
+                "data": { "x": 0.25, "y": 0.75, "raw_response": "<point>250 750</point>" }
+            })
+            .to_string()),
+            Ok(json!({ "ok": true, "data": { "x": 1.2, "y": 0.5 } }).to_string()),
+            Ok(json!({ "ok": true, "data": { "x": 0.5, "y": -0.1 } }).to_string()),
+            Ok(json!({ "ok": false, "error": "model not downloaded" }).to_string()),
+        ]));
+        let adapter = AndroidPlatformAdapter::new(Arc::clone(&host) as Arc<dyn HostBridge>);
+
+        // Local validation errors must NOT invoke host
+        assert!(adapter.locate("   ", None, &valid_snap).await.is_err());
+        assert!(adapter.locate("Submit", None, &empty_snap).await.is_err());
+        assert!(host.take_requests().is_empty());
+
+        // Valid grounding response
+        let ok_res = adapter
+            .locate("Submit", Some("footer"), &valid_snap)
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_res,
+            GroundingResult {
+                found: true,
+                point: Some(GroundingPoint { x: 0.25, y: 0.75 }),
+                reason: Some("<point>250 750</point>".to_string()),
+            }
+        );
+
+        let sent = host.take_requests();
+        assert_eq!(
+            sent,
+            vec![HostRequest::GroundScreen {
+                target: "Submit".to_string(),
+                context: Some("footer".to_string()),
+                mime_type: "image/jpeg".to_string(),
+                image_base64: BASE64_STANDARD.encode(b"jpg-data"),
+                width: 1080,
+                height: 2400,
+            }]
+        );
+
+        // Out-of-range coordinates rejected
+        assert!(adapter.locate("btn", None, &valid_snap).await.is_err());
+        assert!(adapter.locate("btn", None, &valid_snap).await.is_err());
+
+        // Host error propagated cleanly
+        let err = adapter
+            .locate("btn", None, &valid_snap)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("model not downloaded"));
+    }
+
+    #[test]
+    fn build_platform_ports_toggles_grounder_presence() {
+        let host = Arc::new(MockHost::new(vec![])) as Arc<dyn HostBridge>;
+        let without_vlm = build_platform_ports(Arc::clone(&host), false);
+        assert!(without_vlm.grounder.is_none());
+
+        let with_vlm = build_platform_ports(host, true);
+        assert!(with_vlm.grounder.is_some());
     }
 }

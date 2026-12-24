@@ -26,7 +26,7 @@ pub use click_screen::{CLICK_SCREEN_TOOL_NAME, ClickScreenTool};
 pub use clipboard::{CLIPBOARD_TOOL_NAME, ClipboardTool};
 pub use device_control::{DEVICE_CONTROL_TOOL_NAME, DeviceControlTool};
 pub use drag_screen::{DRAG_SCREEN_TOOL_NAME, DragScreenTool};
-pub use grounding::{ScreenGrounder, VlmScreenGrounder};
+pub use grounding::{GroundingPoint, GroundingResult, ScreenGrounder, VlmScreenGrounder};
 pub use policy::DesktopToolPolicy;
 pub use press_hotkey::{PRESS_HOTKEY_TOOL_NAME, PressHotkeyTool};
 pub use scroll_screen::{SCROLL_SCREEN_TOOL_NAME, ScrollScreenTool};
@@ -73,6 +73,7 @@ pub struct PlatformToolPorts {
     pub control: Option<desktop_io::control::DesktopControlPorts>,
     pub system_control: Option<Arc<dyn desktop_io::control::SystemControlPort>>,
     pub device_control: Option<Arc<dyn desktop_io::control::DeviceControlPort>>,
+    pub grounder: Option<Arc<dyn ScreenGrounder>>,
 }
 
 #[derive(Debug, Clone)]
@@ -118,12 +119,15 @@ pub fn build_builtin_tools_with_ports(
     config: &BuiltinToolsConfig,
     ports: PlatformToolPorts,
 ) -> Result<BuiltinToolBundle> {
-    let vlm_grounder: Option<Arc<dyn ScreenGrounder>> = match &config.vlm {
-        Some(vlm_cfg) => {
-            let client = vlm_client::VlmClient::new(vlm_cfg.clone())?;
-            Some(Arc::new(VlmScreenGrounder::new(client)))
-        }
-        None => None,
+    let vlm_grounder: Option<Arc<dyn ScreenGrounder>> = match ports.grounder {
+        Some(grounder) => Some(grounder),
+        None => match &config.vlm {
+            Some(vlm_cfg) => {
+                let client = vlm_client::VlmClient::new(vlm_cfg.clone())?;
+                Some(Arc::new(VlmScreenGrounder::new(client)))
+            }
+            None => None,
+        },
     };
 
     let has_click = config.enabled_tools.click_screen && vlm_grounder.is_some();
@@ -768,6 +772,7 @@ mod tests {
                 control: None,
                 system_control: Some(Arc::new(StubSystem)),
                 device_control: Some(Arc::new(StubDevice)),
+                grounder: None,
             },
         )
         .unwrap();
@@ -802,5 +807,156 @@ mod tests {
             sys_out.response["status"]["connectivity"]["wifi_ssid"],
             "StubWifi"
         );
+    }
+
+    #[tokio::test]
+    async fn build_builtin_tools_with_ports_uses_injected_grounder_without_http_vlm() {
+        use std::sync::Mutex;
+
+        use desktop_io::control::{
+            DesktopControlPorts, MouseButton, NormalizedPoint, PointerPort, ScreenSnapshot,
+            ScreenSnapshotPort, ScrollDirection,
+        };
+        use desktop_io::typing::{ClipboardPort, KeyCombo, KeyboardPort, PasteShortcut, TextTyper, TypeTextResult};
+        use live_session::tool::BoxFuture;
+        use serde_json::json;
+
+        struct StubGrounder {
+            seen_targets: Mutex<Vec<String>>,
+        }
+        impl ScreenGrounder for StubGrounder {
+            fn locate<'a>(
+                &'a self,
+                target: &'a str,
+                _context: Option<&'a str>,
+                _snapshot: &'a ScreenSnapshot,
+            ) -> BoxFuture<'a, anyhow::Result<GroundingResult>> {
+                self.seen_targets.lock().unwrap().push(target.to_string());
+                Box::pin(async move {
+                    Ok(GroundingResult {
+                        found: true,
+                        point: Some(GroundingPoint { x: 0.4, y: 0.6 }),
+                        reason: Some("stub grounder".to_string()),
+                    })
+                })
+            }
+        }
+
+        struct NoopPointer {
+            clicks: Mutex<Vec<(f64, f64)>>,
+        }
+        impl PointerPort for NoopPointer {
+            fn click(&self, point: NormalizedPoint, _button: MouseButton, _double_click: bool) -> anyhow::Result<()> {
+                self.clicks.lock().unwrap().push((point.x, point.y));
+                Ok(())
+            }
+            fn scroll(&self, _point: Option<NormalizedPoint>, _direction: ScrollDirection, _ticks: u32) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn drag(&self, _from: NormalizedPoint, _to: NormalizedPoint, _button: MouseButton) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct StubSnapshot;
+        impl ScreenSnapshotPort for StubSnapshot {
+            fn capture_snapshot(&self, _max_dimension: u32, _jpeg_quality: u8) -> anyhow::Result<ScreenSnapshot> {
+                Ok(ScreenSnapshot {
+                    mime_type: "image/jpeg",
+                    data: b"fake-jpg".as_slice().into(),
+                    width: 100,
+                    height: 200,
+                    source_width: 100,
+                    source_height: 200,
+                })
+            }
+        }
+
+        struct NoopIo;
+        impl TextTyper for NoopIo {
+            fn type_text(&self, text: &str, _paste_shortcut: PasteShortcut) -> anyhow::Result<TypeTextResult> {
+                Ok(TypeTextResult { chars_typed: text.chars().count() })
+            }
+        }
+        impl KeyboardPort for NoopIo {
+            fn press_combo(&self, _combo: &KeyCombo) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+        impl ClipboardPort for NoopIo {
+            fn get_text(&self) -> anyhow::Result<Option<String>> {
+                Ok(None)
+            }
+            fn set_text(&self, _text: &str) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn clear(&self) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let grounder = Arc::new(StubGrounder {
+            seen_targets: Mutex::new(Vec::new()),
+        });
+        let pointer = Arc::new(NoopPointer {
+            clicks: Mutex::new(Vec::new()),
+        });
+        let io = Arc::new(NoopIo);
+
+        let cfg = BuiltinToolsConfig {
+            vlm: None,
+            enabled_tools: ToolEnableConfig {
+                web_search: false,
+                type_text: false,
+                set_avatar_state: false,
+                press_hotkey: false,
+                clipboard: false,
+                wait: false,
+                click_screen: true,
+                scroll_screen: true,
+                drag_screen: true,
+                system_control: false,
+                device_control: false,
+            },
+            ..Default::default()
+        };
+
+        let bundle = build_builtin_tools_with_ports(
+            &cfg,
+            PlatformToolPorts {
+                control: Some(DesktopControlPorts {
+                    typer: Arc::clone(&io) as Arc<dyn TextTyper>,
+                    keyboard: Arc::clone(&io) as Arc<dyn KeyboardPort>,
+                    clipboard: io as Arc<dyn ClipboardPort>,
+                    pointer: Arc::clone(&pointer) as Arc<dyn PointerPort>,
+                    snapshot: Arc::new(StubSnapshot),
+                }),
+                system_control: None,
+                device_control: None,
+                grounder: Some(Arc::clone(&grounder) as Arc<dyn ScreenGrounder>),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            bundle.registry.names(),
+            vec![
+                CLICK_SCREEN_TOOL_NAME,
+                SCROLL_SCREEN_TOOL_NAME,
+                DRAG_SCREEN_TOOL_NAME,
+            ]
+        );
+
+        let out = bundle
+            .registry
+            .execute(&gemini_live::protocol::FunctionCall {
+                id: Some("call-click".to_string()),
+                name: CLICK_SCREEN_TOOL_NAME.to_string(),
+                args: json!({ "target": "Save button" }),
+            })
+            .await;
+        assert!(!out.failed);
+        assert_eq!(grounder.seen_targets.lock().unwrap().as_slice(), ["Save button"]);
+        assert_eq!(pointer.clicks.lock().unwrap().as_slice(), [(0.4, 0.6)]);
     }
 }

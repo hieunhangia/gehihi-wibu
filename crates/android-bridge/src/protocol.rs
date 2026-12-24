@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use agent_tools::{BuiltinToolsConfig, ToolEnableConfig};
 use anyhow::{Result, bail};
 use desktop_io::control::InstalledAppInfo;
@@ -7,69 +5,12 @@ use gemini_live::client::{DEFAULT_GEMINI_WS_URL, GeminiSessionConfig};
 use gemini_live::protocol::{MediaResolution, ThinkingLevel};
 use live_session::{ServerActivity, ServerActivityState, SessionEvent};
 use serde::{Deserialize, Serialize};
-use vlm_client::{DEFAULT_VLM_TIMEOUT, GroundingProfile, VlmClientConfig};
 
 pub const DEFAULT_ANDROID_GEMINI_MODEL: &str = "gemini-4-live";
 pub const DEFAULT_ANDROID_VOICE: &str = "Aoede";
 
 fn default_true() -> bool {
     true
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AndroidVlmConfig {
-    pub profile: String,
-    pub base_url: String,
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default)]
-    pub api_key: Option<String>,
-    #[serde(default)]
-    pub timeout_secs: Option<u64>,
-}
-
-impl AndroidVlmConfig {
-    pub fn to_vlm_client_config(&self) -> Result<VlmClientConfig> {
-        let profile = GroundingProfile::parse(&self.profile).ok_or_else(|| {
-            anyhow::anyhow!(
-                "invalid VLM profile '{}': expected 'lfm3-vl' or 'holo3.1'",
-                self.profile
-            )
-        })?;
-
-        let base_url = self.base_url.trim();
-        if base_url.is_empty() {
-            bail!("VLM base_url must not be empty");
-        }
-
-        let model = self
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        let api_key = self
-            .api_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-
-        let timeout = match self.timeout_secs {
-            Some(0) => bail!("VLM timeout_secs must be greater than zero"),
-            Some(secs) => Duration::from_secs(secs),
-            None => DEFAULT_VLM_TIMEOUT,
-        };
-
-        Ok(VlmClientConfig {
-            profile,
-            base_url: base_url.to_string(),
-            model,
-            api_key,
-            timeout,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,7 +43,7 @@ pub struct AndroidSessionConfig {
     #[serde(default)]
     pub tavily_api_url: Option<String>,
     #[serde(default)]
-    pub vlm: Option<AndroidVlmConfig>,
+    pub enable_local_vlm: bool,
 }
 
 impl AndroidSessionConfig {
@@ -206,15 +147,10 @@ impl AndroidSessionConfig {
             .map(str::to_string)
             .unwrap_or(defaults.tavily_api_url);
 
-        let vlm = match &self.vlm {
-            Some(vlm) => Some(vlm.to_vlm_client_config()?),
-            None => None,
-        };
-
         Ok(BuiltinToolsConfig {
             tavily_api_key,
             tavily_api_url,
-            vlm,
+            vlm: None,
             enabled_tools: ToolEnableConfig {
                 web_search: true,
                 type_text: true,
@@ -258,6 +194,14 @@ pub enum HostRequest {
     CaptureSnapshot {
         max_dimension: u32,
         jpeg_quality: u8,
+    },
+    GroundScreen {
+        target: String,
+        context: Option<String>,
+        mime_type: String,
+        image_base64: String,
+        width: u32,
+        height: u32,
     },
     TypeText {
         text: String,
@@ -341,6 +285,14 @@ pub struct SnapshotResponseData {
     pub height: u32,
     pub source_width: u32,
     pub source_height: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroundScreenResponseData {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub raw_response: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -442,6 +394,7 @@ mod tests {
         assert!(minimal.initial_screen_active);
         assert!(minimal.greet_on_connect);
         assert!(minimal.enable_audio);
+        assert!(!minimal.enable_local_vlm);
 
         let gemini = minimal.to_gemini_config().unwrap();
         assert_eq!(gemini.api_key, "secret-key");
@@ -483,13 +436,7 @@ mod tests {
             "enable_audio": false,
             "tavily_api_key": "tvly-123",
             "tavily_api_url": "https://tavily.example/search",
-            "vlm": {
-                "profile": "holo3.1",
-                "base_url": "http://127.0.0.1:8000/v1",
-                "model": "custom-vlm",
-                "api_key": "vlm-key",
-                "timeout_secs": 20
-            }
+            "enable_local_vlm": true
         }))
         .unwrap();
 
@@ -506,12 +453,8 @@ mod tests {
         let tools_full = full.to_builtin_tools_config().unwrap();
         assert_eq!(tools_full.tavily_api_key.as_deref(), Some("tvly-123"));
         assert_eq!(tools_full.tavily_api_url, "https://tavily.example/search");
-        let vlm = tools_full.vlm.unwrap();
-        assert_eq!(vlm.profile, GroundingProfile::Holo3_1);
-        assert_eq!(vlm.base_url, "http://127.0.0.1:8000/v1");
-        assert_eq!(vlm.model.as_deref(), Some("custom-vlm"));
-        assert_eq!(vlm.api_key.as_deref(), Some("vlm-key"));
-        assert_eq!(vlm.timeout, Duration::from_secs(20));
+        assert!(full.enable_local_vlm);
+        assert!(tools_full.vlm.is_none());
     }
 
     #[test]
@@ -533,33 +476,6 @@ mod tests {
         }))
         .unwrap();
         assert!(bad_res.to_gemini_config().is_err());
-
-        let bad_profile = AndroidVlmConfig {
-            profile: "unknown".to_string(),
-            base_url: "http://127.0.0.1:8000/v1".to_string(),
-            model: None,
-            api_key: None,
-            timeout_secs: None,
-        };
-        assert!(bad_profile.to_vlm_client_config().is_err());
-
-        let empty_url = AndroidVlmConfig {
-            profile: "lfm3-vl".to_string(),
-            base_url: "   ".to_string(),
-            model: None,
-            api_key: None,
-            timeout_secs: None,
-        };
-        assert!(empty_url.to_vlm_client_config().is_err());
-
-        let zero_timeout = AndroidVlmConfig {
-            profile: "lfm3-vl".to_string(),
-            base_url: "http://127.0.0.1:8000/v1".to_string(),
-            model: None,
-            api_key: None,
-            timeout_secs: Some(0),
-        };
-        assert!(zero_timeout.to_vlm_client_config().is_err());
     }
 
     #[test]
@@ -587,6 +503,14 @@ mod tests {
             HostRequest::CaptureSnapshot {
                 max_dimension: 1280,
                 jpeg_quality: 85,
+            },
+            HostRequest::GroundScreen {
+                target: "Save".to_string(),
+                context: Some("toolbar".to_string()),
+                mime_type: "image/jpeg".to_string(),
+                image_base64: "AQID".to_string(),
+                width: 1080,
+                height: 2400,
             },
             HostRequest::TypeText {
                 text: "hello".to_string(),

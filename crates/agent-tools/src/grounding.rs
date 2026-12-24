@@ -4,7 +4,8 @@ use serde_json::Value;
 
 use desktop_io::control::{MouseButton, ScreenSnapshot};
 use live_session::tool::BoxFuture;
-use vlm_client::{GroundingRequest, GroundingResult, VlmClient};
+use vlm_client::{GroundingRequest, VlmClient};
+pub use vlm_client::{GroundingPoint, GroundingResult};
 
 pub const MAX_GROUNDING_TARGET_CHARS: usize = 500;
 pub const MAX_GROUNDING_CONTEXT_CHARS: usize = 500;
