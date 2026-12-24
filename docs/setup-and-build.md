@@ -40,7 +40,7 @@ cargo run
 
 Nhờ cấu hình `default-members = ["apps/gehihi-wibu"]`, lệnh `cargo run` tại thư mục gốc sẽ khởi chạy trực tiếp ứng dụng `gehihi-wibu`.
 
-Chạy kiểm tra mã nguồn và unit/integration test trên toàn bộ 10 crates của Cargo workspace (`gehihi-wibu`, `agent-tools`, `avatar-core`, `avatar-wgpu`, `desktop-io`, `gemini-live`, `live-session`, `tavily-client`, `vlm-client`, `voice-audio`):
+Chạy kiểm tra mã nguồn và unit/integration test trên toàn bộ 12 crates của Cargo workspace (`gehihi-wibu`, `agent-tools`, `android-bridge`, `avatar-core`, `avatar-wgpu`, `desktop-io`, `gemini-live`, `live-session`, `platform-ports`, `tavily-client`, `vlm-client`, `voice-audio`):
 
 ```bash
 cargo check --workspace --all-targets

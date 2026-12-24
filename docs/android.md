@@ -32,6 +32,8 @@ bash scripts/build-android-apk.sh --skip-rust
 
 Script tự động nhận diện `ANDROID_HOME` (`${ANDROID_HOME:-$HOME/Android/Sdk}`), gọi `scripts/build-android-rust.sh` (trừ khi truyền `--skip-rust`), chạy Gradle `assembleDebug`/`assembleRelease`, và in ra đường dẫn APK.
 
+> **Tuân thủ trang nhớ 16KB (Android 15+ / Google Play):** `scripts/build-android-rust.sh` luôn bảo toàn mọi cờ `CARGO_TARGET_*_RUSTFLAGS` do người dùng đặt sẵn và tự nối thêm `-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384` nếu chưa có. Sau khi build, script dùng `llvm-readelf` (nếu có trong NDK) để kiểm tra mọi segment `LOAD` của `libandroid_bridge.so` đều đạt alignment `>= 0x4000`.
+
 ## Cài đặt sideload qua `adb`
 
 ```bash
@@ -68,11 +70,11 @@ Sau khi mở ứng dụng, cấp đủ 5 quyền để trợ lý hoạt động 
 - **Điều khiển màn hình (qua AccessibilityService — ưu tiên cây UI, fallback VLM)**:
   - `inspect_ui` (`device_inspect_ui`): Đọc cây Accessibility UI đa cửa sổ theo thứ tự Z-order (`layer` giảm dần), tự gộp nhãn Jetpack Compose/Material 3, lọc bỏ nút ẩn (`visibleToUser = false`) để chống prompt injection, làm sạch nhãn điều khiển và trả về `snapshot_id`/`node_id` tạm thời.
   - `click_node` (`device_click_node`): Nhấn phần tử theo `node_id` (từ `snapshot_id` hiện tại) hoặc `query` với cơ chế 2 lớp: thử `performAction(ACTION_CLICK/ACTION_LONG_CLICK)` trước, tự fallback sang `dispatchGesture` tap tại tâm nút nếu wrapper Compose/WebView từ chối action.
-  - `tap` / `click_screen` (fallback VLM on-device qua `LiteRT-LM`): Khi phần tử là hình ảnh, Canvas hoặc WebView không xuất hiện trong cây UI, chuyển sang nhấn theo tọa độ từ `capture_snapshot` + `ground_screen` chạy trực tiếp trên thiết bị bằng model Gemma 4 (`.litertlm`). Các ứng dụng Android chuẩn và bảng Cài đặt (`Settings`) hoạt động nhanh và chính xác mà **không cần bật VLM**.
+  - `tap` / `click_screen` (fallback VLM on-device qua `LiteRT-LM`): Khi phần tử là hình ảnh, Canvas hoặc WebView không xuất hiện trong cây UI, chuyển sang nhấn theo tọa độ từ `capture_snapshot` + `ground_screen` chạy trực tiếp trên thiết bị bằng model Gemma 4 (`.litertlm`). `AndroidPlatformAdapter` giữ cache `snapshot_id` 1 phần tử giúp tránh roundtrip Base64 kép giữa `capture_snapshot` và `ground_screen` local (vẫn fallback `image_base64` nếu cache hết hạn). Grounding sử dụng định dạng gốc `box_2d` của Gemma 4 (`maxNumTokens = 4096`, `maxNumImages = 1`, greedy sampling, tắt chế độ thinking). Các ứng dụng Android chuẩn và bảng Cài đặt (`Settings`) hoạt động nhanh và chính xác mà **không cần bật VLM**.
   - **Quản lý model VLM on-device (`VlmModelsActivity`)**:
     - Vào **Cài đặt (⚙) → Quản lý model VLM** để tải preset **Gemma 4 E2B** (~2.4 GB, khuyên dùng RAM >= 6 GB) hoặc **Gemma 4 E4B** (~3.4 GB, RAM >= 8 GB), có hỗ trợ tùy chọn Hugging Face token nếu cần.
     - Hoặc chọn **Nhập file `.litertlm` từ máy** qua Android SAF (`OpenDocument`) để dùng file model đã tải sẵn.
-    - Hỗ trợ chọn backend **CPU (mặc định, ổn định)** hoặc **GPU (thử nghiệm)**; nếu GPU khởi tạo lỗi trên thiết bị, app tự ghi log cảnh báo và fallback về CPU.
+    - Hỗ trợ chọn backend **CPU (mặc định, ổn định)** hoặc **GPU (thử nghiệm)** (manifest khai báo tùy chọn `libOpenCL.so` và `libvndksupport.so` cho tăng tốc GPU); nếu GPU khởi tạo lỗi trên thiết bị, app tự ghi log cảnh báo và fallback về CPU. Theo dõi chẩn đoán qua logcat tag `LiteRtVlmGrounder`.
     - **Quản lý RAM**: Engine `LiteRT-LM` chỉ **lazy load** khi thực sự cần gọi `ground_screen`, tự động **unload sau 90 giây nhàn rỗi**, và được giải phóng ngay khi dừng phiên trợ lý.
   - `scroll` (cuộn theo hướng)
   - `drag` (kéo thả)
@@ -88,7 +90,7 @@ Sau khi mở ứng dụng, cấp đủ 5 quyền để trợ lý hoạt động 
   - Xem trạng thái thiết bị (`get_system_status`: pin, âm lượng, độ sáng, kết nối)
   - Liệt kê & mở ứng dụng (`device_list_apps`, `device_open_app`)
   - **Kết nối Wi-Fi / Bluetooth / Cài đặt (`device_open_settings`)**: Mở trực tiếp Settings Panel của Android (không cần Shizuku hay root) để người dùng bật/tắt nhanh.
-- **Không hỗ trợ trên Android**: `press_combo` (tổ hợp phím desktop).
+- **Tool riêng Android**: Các thao tác trên được đóng gói qua tool `device_control` trong `crates/android-bridge` (`AndroidPlatformAdapter`).
 
 ## Xử lý sự cố thường gặp
 

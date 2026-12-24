@@ -50,9 +50,85 @@ if [[ -z "${ANDROID_NDK_HOME:-}" || ! -d "${ANDROID_NDK_HOME}" ]]; then
     exit 1
 fi
 
+ensure_page_size_rustflags() {
+    local var_name="$1"
+    local current="${!var_name:-}"
+    local flag
+
+    for flag in \
+        "-C link-arg=-Wl,-z,max-page-size=16384" \
+        "-C link-arg=-Wl,-z,common-page-size=16384"; do
+        local needle="${flag#-C link-arg=-Wl,-z,}"
+        if [[ "${current}" != *"${needle}"* ]]; then
+            if [[ -n "${current}" ]]; then
+                current="${current} ${flag}"
+            else
+                current="${flag}"
+            fi
+        fi
+    done
+
+    export "${var_name}=${current}"
+}
+
+find_llvm_readelf() {
+    local candidate
+    for candidate in "${ANDROID_NDK_HOME}"/toolchains/llvm/prebuilt/*/bin/llvm-readelf; do
+        if [[ -x "${candidate}" ]]; then
+            echo "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+verify_16kb_alignment() {
+    local readelf_bin="$1"
+    local so_path="$2"
+
+    if [[ ! -f "${so_path}" ]]; then
+        echo "Error: expected built library not found: ${so_path}" >&2
+        return 1
+    fi
+
+    local load_lines
+    load_lines="$("${readelf_bin}" -lW "${so_path}" | awk '$1 == "LOAD"')"
+    if [[ -z "${load_lines}" ]]; then
+        echo "Error: no LOAD segments found in ${so_path}" >&2
+        return 1
+    fi
+
+    local line align_hex align_dec min_align=$((0x4000)) failed=0
+    while IFS= read -r line; do
+        align_hex="$(awk '{print $NF}' <<< "${line}")"
+        if [[ ! "${align_hex}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+            echo "Error: unable to parse LOAD alignment from '${line}' in ${so_path}" >&2
+            failed=1
+            continue
+        fi
+        align_dec=$((align_hex))
+        if (( align_dec < min_align )); then
+            echo "Error: ${so_path} has LOAD segment with alignment ${align_hex} (< 0x4000):" >&2
+            echo "  ${line}" >&2
+            failed=1
+        fi
+    done <<< "${load_lines}"
+
+    if (( failed != 0 )); then
+        echo "Hint: rebuild with -C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384" >&2
+        return 1
+    fi
+
+    echo "Verified 16KB page-size LOAD alignment (0x4000+): ${so_path}"
+}
+
 TARGET_ARGS=(-t arm64-v8a)
+BUILT_ABIS=(arm64-v8a)
+ensure_page_size_rustflags CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS
+ensure_page_size_rustflags CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS
 if [[ "${ALL_ABIS}" -eq 1 ]]; then
     TARGET_ARGS+=(-t x86_64)
+    BUILT_ABIS+=(x86_64)
 fi
 
 BUILD_ARGS=(build -p android-bridge)
@@ -67,3 +143,12 @@ cd "${REPO_ROOT}"
 echo "Using ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
 echo "Building android-bridge into ${OUT_DIR}..."
 cargo ndk -P 30 -o "${OUT_DIR}" "${TARGET_ARGS[@]}" "${BUILD_ARGS[@]}"
+
+if READELF_BIN="$(find_llvm_readelf)"; then
+    echo "Checking 16KB ELF LOAD alignment with ${READELF_BIN}..."
+    for abi in "${BUILT_ABIS[@]}"; do
+        verify_16kb_alignment "${READELF_BIN}" "${OUT_DIR}/${abi}/libandroid_bridge.so"
+    done
+else
+    echo "Warning: llvm-readelf not found under ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/*/bin; skipping 16KB alignment check." >&2
+fi
