@@ -298,6 +298,16 @@ pub enum HostRequest {
     DeviceOpenSettings {
         target: String,
     },
+    DeviceInspectUi {
+        query: Option<String>,
+        max_nodes: usize,
+    },
+    DeviceClickNode {
+        snapshot_id: Option<u64>,
+        node_id: Option<u32>,
+        query: Option<String>,
+        long_click: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -610,6 +620,16 @@ mod tests {
             },
             HostRequest::DeviceOpenSettings {
                 target: "wifi".to_string(),
+            },
+            HostRequest::DeviceInspectUi {
+                query: Some("Wi-Fi".to_string()),
+                max_nodes: 80,
+            },
+            HostRequest::DeviceClickNode {
+                snapshot_id: Some(7),
+                node_id: Some(3),
+                query: None,
+                long_click: true,
             },
         ];
 

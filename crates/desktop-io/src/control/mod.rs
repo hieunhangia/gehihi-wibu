@@ -11,7 +11,8 @@ pub mod wayland_pw;
 pub mod windows;
 
 pub use device::{
-    DeviceControlPort, DeviceNavAction, InstalledAppInfo, LaunchedAppInfo, SettingsTarget,
+    ClickNodeResult, ClickNodeTarget, DeviceControlPort, DeviceNavAction, InstalledAppInfo,
+    LaunchedAppInfo, SettingsTarget, UiBounds, UiNodeInfo, UiTreeSnapshot,
     create_platform_device_control,
 };
 pub use sys_ctrl::{

@@ -658,6 +658,32 @@ mod tests {
             fn open_settings(&self, _target: SettingsTarget) -> anyhow::Result<()> {
                 Ok(())
             }
+            fn inspect_ui(
+                &self,
+                _query: Option<&str>,
+                _max_nodes: usize,
+            ) -> anyhow::Result<desktop_io::control::UiTreeSnapshot> {
+                Ok(desktop_io::control::UiTreeSnapshot {
+                    snapshot_id: 1,
+                    package_name: Some("com.example.stub".to_string()),
+                    window_count: 1,
+                    total_nodes: 0,
+                    truncated: false,
+                    nodes: vec![],
+                })
+            }
+            fn click_node(
+                &self,
+                target: &desktop_io::control::ClickNodeTarget,
+            ) -> anyhow::Result<desktop_io::control::ClickNodeResult> {
+                Ok(desktop_io::control::ClickNodeResult {
+                    method: "accessibility_action".to_string(),
+                    node_id: target.node_id,
+                    label: target.query.clone(),
+                    center_x: 0.5,
+                    center_y: 0.5,
+                })
+            }
         }
 
         struct StubSystem;

@@ -6,10 +6,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use desktop_io::control::{
-    BrightnessInfo, DesktopControlPorts, DeviceControlPort, DeviceNavAction, InstalledAppInfo,
-    LaunchedAppInfo, MediaAction, MouseButton, NormalizedPoint, PointerPort, ScreenSnapshot,
-    ScreenSnapshotPort, ScrollDirection, SettingsTarget, SystemControlPort, SystemStatus,
-    VolumeInfo, validate_scroll_ticks,
+    BrightnessInfo, ClickNodeResult, ClickNodeTarget, DesktopControlPorts, DeviceControlPort,
+    DeviceNavAction, InstalledAppInfo, LaunchedAppInfo, MediaAction, MouseButton, NormalizedPoint,
+    PointerPort, ScreenSnapshot, ScreenSnapshotPort, ScrollDirection, SettingsTarget,
+    SystemControlPort, SystemStatus, UiTreeSnapshot, VolumeInfo, validate_scroll_ticks,
 };
 use desktop_io::typing::{
     ClipboardPort, KeyCombo, KeyboardPort, PasteShortcut, TextTyper, TypeTextResult,
@@ -224,6 +224,22 @@ impl DeviceControlPort for AndroidPlatformAdapter {
             target: target.canonical_name().to_string(),
         })
     }
+
+    fn inspect_ui(&self, query: Option<&str>, max_nodes: usize) -> Result<UiTreeSnapshot> {
+        self.call(&HostRequest::DeviceInspectUi {
+            query: query.map(str::to_string),
+            max_nodes,
+        })
+    }
+
+    fn click_node(&self, target: &ClickNodeTarget) -> Result<ClickNodeResult> {
+        self.call(&HostRequest::DeviceClickNode {
+            snapshot_id: target.snapshot_id,
+            node_id: target.node_id,
+            query: target.query.clone(),
+            long_click: target.long_click,
+        })
+    }
 }
 
 pub fn build_platform_ports(host: Arc<dyn HostBridge>) -> PlatformToolPorts {
@@ -422,6 +438,41 @@ mod tests {
             Ok(json!({ "ok": true, "data": { "package_name": "com.android.settings", "label": "Settings" } }).to_string()),
             Ok(json!({ "ok": true, "data": { "apps": [{ "package_name": "com.android.settings", "label": "Settings" }] } }).to_string()),
             Ok(r#"{"ok":true}"#.to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": {
+                    "snapshot_id": 12,
+                    "package_name": "com.android.settings",
+                    "window_count": 1,
+                    "total_nodes": 5,
+                    "truncated": false,
+                    "nodes": [{
+                        "id": 2,
+                        "role": "switch",
+                        "text": "Wi-Fi",
+                        "clickable": true,
+                        "long_clickable": false,
+                        "editable": false,
+                        "scrollable": false,
+                        "checkable": true,
+                        "checked": true,
+                        "enabled": true,
+                        "bounds": { "x": 0.7, "y": 0.2, "width": 0.2, "height": 0.05 }
+                    }]
+                }
+            })
+            .to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": {
+                    "method": "accessibility_action",
+                    "node_id": 2,
+                    "label": "Wi-Fi",
+                    "center_x": 0.8,
+                    "center_y": 0.225
+                }
+            })
+            .to_string()),
         ]));
 
         let adapter = AndroidPlatformAdapter::new(Arc::clone(&host) as Arc<dyn HostBridge>);
@@ -442,6 +493,22 @@ mod tests {
         assert_eq!(adapter.list_apps(Some("set"), 5).unwrap().len(), 1);
         adapter.open_settings(SettingsTarget::Wifi).unwrap();
 
+        let tree = adapter.inspect_ui(Some("Wi-Fi"), 40).unwrap();
+        assert_eq!(tree.snapshot_id, 12);
+        assert_eq!(tree.nodes.len(), 1);
+        assert_eq!(tree.nodes[0].id, 2);
+
+        let clicked = adapter
+            .click_node(&ClickNodeTarget {
+                snapshot_id: Some(12),
+                node_id: Some(2),
+                query: None,
+                long_click: false,
+            })
+            .unwrap();
+        assert_eq!(clicked.method, "accessibility_action");
+        assert_eq!(clicked.node_id, Some(2));
+
         let reqs = host.take_requests();
         assert_eq!(reqs[1], HostRequest::SetBrightness { percent: 100 });
         assert_eq!(reqs[3], HostRequest::SetVolume { percent: 100 });
@@ -449,6 +516,22 @@ mod tests {
             reqs[10],
             HostRequest::DeviceOpenSettings {
                 target: "wifi".to_string(),
+            }
+        );
+        assert_eq!(
+            reqs[11],
+            HostRequest::DeviceInspectUi {
+                query: Some("Wi-Fi".to_string()),
+                max_nodes: 40,
+            }
+        );
+        assert_eq!(
+            reqs[12],
+            HostRequest::DeviceClickNode {
+                snapshot_id: Some(12),
+                node_id: Some(2),
+                query: None,
+                long_click: false,
             }
         );
     }

@@ -99,11 +99,72 @@ pub struct LaunchedAppInfo {
     pub label: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiNodeInfo {
+    pub id: u32,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_id: Option<String>,
+    pub clickable: bool,
+    pub long_clickable: bool,
+    pub editable: bool,
+    pub scrollable: bool,
+    pub checkable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
+    pub enabled: bool,
+    pub bounds: UiBounds,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiTreeSnapshot {
+    pub snapshot_id: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_name: Option<String>,
+    pub window_count: usize,
+    pub total_nodes: usize,
+    pub truncated: bool,
+    pub nodes: Vec<UiNodeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClickNodeTarget {
+    pub snapshot_id: Option<u64>,
+    pub node_id: Option<u32>,
+    pub query: Option<String>,
+    pub long_click: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClickNodeResult {
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub center_x: f64,
+    pub center_y: f64,
+}
+
 pub trait DeviceControlPort: Send + Sync {
     fn navigate(&self, action: DeviceNavAction) -> Result<()>;
     fn open_app(&self, query: &str) -> Result<LaunchedAppInfo>;
     fn list_apps(&self, filter: Option<&str>, limit: usize) -> Result<Vec<InstalledAppInfo>>;
     fn open_settings(&self, target: SettingsTarget) -> Result<()>;
+    fn inspect_ui(&self, query: Option<&str>, max_nodes: usize) -> Result<UiTreeSnapshot>;
+    fn click_node(&self, target: &ClickNodeTarget) -> Result<ClickNodeResult>;
 }
 
 pub struct UnsupportedDeviceControl;
@@ -122,6 +183,14 @@ impl DeviceControlPort for UnsupportedDeviceControl {
     }
 
     fn open_settings(&self, _target: SettingsTarget) -> Result<()> {
+        bail!("Device control is only supported when a mobile/Android backend is attached")
+    }
+
+    fn inspect_ui(&self, _query: Option<&str>, _max_nodes: usize) -> Result<UiTreeSnapshot> {
+        bail!("Device control is only supported when a mobile/Android backend is attached")
+    }
+
+    fn click_node(&self, _target: &ClickNodeTarget) -> Result<ClickNodeResult> {
         bail!("Device control is only supported when a mobile/Android backend is attached")
     }
 }
@@ -247,5 +316,77 @@ mod tests {
         assert!(port.open_app("Settings").unwrap_err().to_string().contains(expected));
         assert!(port.list_apps(None, 10).unwrap_err().to_string().contains(expected));
         assert!(port.open_settings(SettingsTarget::Wifi).unwrap_err().to_string().contains(expected));
+        assert!(port.inspect_ui(None, 80).unwrap_err().to_string().contains(expected));
+        assert!(
+            port.click_node(&ClickNodeTarget {
+                snapshot_id: Some(1),
+                node_id: Some(2),
+                query: None,
+                long_click: false,
+            })
+            .unwrap_err()
+            .to_string()
+            .contains(expected)
+        );
+    }
+
+    #[test]
+    fn ui_tree_and_click_node_serde_roundtrip() {
+        let snapshot = UiTreeSnapshot {
+            snapshot_id: 7,
+            package_name: Some("com.android.settings".to_string()),
+            window_count: 1,
+            total_nodes: 24,
+            truncated: true,
+            nodes: vec![UiNodeInfo {
+                id: 3,
+                role: "switch".to_string(),
+                text: Some("Wi-Fi".to_string()),
+                desc: None,
+                resource_id: Some("android:id/switch_widget".to_string()),
+                clickable: true,
+                long_clickable: false,
+                editable: false,
+                scrollable: false,
+                checkable: true,
+                checked: Some(true),
+                enabled: true,
+                bounds: UiBounds {
+                    x: 0.75,
+                    y: 0.2,
+                    width: 0.15,
+                    height: 0.06,
+                },
+            }],
+        };
+
+        let encoded = serde_json::to_string(&snapshot).unwrap();
+        assert!(!encoded.contains("\"desc\""));
+        let decoded: UiTreeSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, snapshot);
+
+        let result = ClickNodeResult {
+            method: "accessibility_action".to_string(),
+            node_id: Some(3),
+            label: Some("Wi-Fi".to_string()),
+            center_x: 0.825,
+            center_y: 0.23,
+        };
+        let encoded_res = serde_json::to_string(&result).unwrap();
+        let decoded_res: ClickNodeResult = serde_json::from_str(&encoded_res).unwrap();
+        assert_eq!(decoded_res, result);
+
+        let result_sparse = ClickNodeResult {
+            method: "gesture_tap".to_string(),
+            node_id: None,
+            label: None,
+            center_x: 0.5,
+            center_y: 0.5,
+        };
+        let encoded_sparse = serde_json::to_string(&result_sparse).unwrap();
+        assert!(!encoded_sparse.contains("\"node_id\""));
+        assert!(!encoded_sparse.contains("\"label\""));
+        let decoded_sparse: ClickNodeResult = serde_json::from_str(&encoded_sparse).unwrap();
+        assert_eq!(decoded_sparse, result_sparse);
     }
 }
