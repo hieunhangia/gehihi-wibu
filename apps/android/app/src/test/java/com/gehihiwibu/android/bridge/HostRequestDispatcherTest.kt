@@ -1,8 +1,12 @@
 package com.gehihiwibu.android.bridge
 
 import com.gehihiwibu.android.accessibility.AccessibilityActions
+import com.gehihiwibu.android.accessibility.ClickNodeResultData
 import com.gehihiwibu.android.accessibility.RawSnapshot
 import com.gehihiwibu.android.accessibility.SnapshotPayload
+import com.gehihiwibu.android.accessibility.UiBoundsData
+import com.gehihiwibu.android.accessibility.UiNodeData
+import com.gehihiwibu.android.accessibility.UiTreeSnapshotData
 import com.gehihiwibu.android.system.AppEntry
 import com.gehihiwibu.android.system.BatteryData
 import com.gehihiwibu.android.system.BrightnessData
@@ -67,6 +71,50 @@ class HostRequestDispatcherTest {
 
         override fun navigate(action: String) {
             calls.add("nav:$action")
+        }
+
+        override fun inspectUi(query: String?, maxNodes: Int): UiTreeSnapshotData {
+            calls.add("inspect_ui:$query,$maxNodes")
+            return UiTreeSnapshotData(
+                snapshotId = 7L,
+                packageName = "com.android.settings",
+                windowCount = 1,
+                totalNodes = 24,
+                truncated = true,
+                nodes = listOf(
+                    UiNodeData(
+                        id = 3,
+                        role = "switch",
+                        text = "Wi-Fi",
+                        desc = null,
+                        resourceId = "android:id/switch_widget",
+                        clickable = true,
+                        longClickable = false,
+                        editable = false,
+                        scrollable = false,
+                        checkable = true,
+                        checked = true,
+                        enabled = true,
+                        bounds = UiBoundsData(x = 0.75, y = 0.2, width = 0.15, height = 0.06)
+                    )
+                )
+            )
+        }
+
+        override fun clickNode(
+            snapshotId: Long?,
+            nodeId: Int?,
+            query: String?,
+            longClick: Boolean
+        ): ClickNodeResultData {
+            calls.add("click_node:$snapshotId,$nodeId,$query,$longClick")
+            return ClickNodeResultData(
+                method = "accessibility_action",
+                nodeId = nodeId ?: 3,
+                label = query ?: "Wi-Fi",
+                centerX = 0.825,
+                centerY = 0.23
+            )
         }
     }
 
@@ -269,6 +317,53 @@ class HostRequestDispatcherTest {
             """{"op":"device_open_settings","target":"wifi"}"""
         )).getBoolean("ok"))
 
+        // UI-tree inspection & node clicking ops
+        val inspectResp = JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"device_inspect_ui","query":"Wi-Fi","max_nodes":40}"""
+        ))
+        assertTrue(inspectResp.getBoolean("ok"))
+        val inspectData = inspectResp.getJSONObject("data")
+        assertEquals(7L, inspectData.getLong("snapshot_id"))
+        assertEquals("com.android.settings", inspectData.getString("package_name"))
+        assertEquals(1, inspectData.getInt("window_count"))
+        assertEquals(24, inspectData.getInt("total_nodes"))
+        assertTrue(inspectData.getBoolean("truncated"))
+        val nodeJson = inspectData.getJSONArray("nodes").getJSONObject(0)
+        assertEquals(3, nodeJson.getInt("id"))
+        assertEquals("switch", nodeJson.getString("role"))
+        assertEquals("Wi-Fi", nodeJson.getString("text"))
+        assertFalse(nodeJson.has("desc"))
+        assertEquals("android:id/switch_widget", nodeJson.getString("resource_id"))
+        assertTrue(nodeJson.getBoolean("clickable"))
+        assertFalse(nodeJson.getBoolean("long_clickable"))
+        assertFalse(nodeJson.getBoolean("editable"))
+        assertFalse(nodeJson.getBoolean("scrollable"))
+        assertTrue(nodeJson.getBoolean("checkable"))
+        assertTrue(nodeJson.getBoolean("checked"))
+        assertTrue(nodeJson.getBoolean("enabled"))
+        val boundsJson = nodeJson.getJSONObject("bounds")
+        assertEquals(0.75, boundsJson.getDouble("x"), 1e-6)
+        assertEquals(0.2, boundsJson.getDouble("y"), 1e-6)
+        assertEquals(0.15, boundsJson.getDouble("width"), 1e-6)
+        assertEquals(0.06, boundsJson.getDouble("height"), 1e-6)
+
+        val clickResp = JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"device_click_node","snapshot_id":7,"node_id":3,"query":null,"long_click":false}"""
+        ))
+        assertTrue(clickResp.getBoolean("ok"))
+        val clickData = clickResp.getJSONObject("data")
+        assertEquals("accessibility_action", clickData.getString("method"))
+        assertEquals(3, clickData.getInt("node_id"))
+        assertEquals("Wi-Fi", clickData.getString("label"))
+        assertEquals(0.825, clickData.getDouble("center_x"), 1e-6)
+        assertEquals(0.23, clickData.getDouble("center_y"), 1e-6)
+
+        // Missing optional keys on device_click_node should not throw
+        val clickSparseResp = JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"device_click_node","query":"Wi-Fi","long_click":true}"""
+        ))
+        assertTrue(clickSparseResp.getBoolean("ok"))
+
         // Event forwarding
         dispatcher.onSessionEvent("""{"type":"ready"}""")
         assertEquals(listOf("""{"type":"ready"}"""), events)
@@ -284,7 +379,9 @@ class HostRequestDispatcherTest {
             """{"op":"drag","from_x":0.1,"from_y":0.1,"to_x":0.9,"to_y":0.9,"button":"left"}""",
             """{"op":"capture_snapshot","max_dimension":1024,"jpeg_quality":80}""",
             """{"op":"type_text","text":"hi"}""",
-            """{"op":"device_navigate","action":"back"}"""
+            """{"op":"device_navigate","action":"back"}""",
+            """{"op":"device_inspect_ui","query":null,"max_nodes":80}""",
+            """{"op":"device_click_node","snapshot_id":1,"node_id":2,"query":null,"long_click":false}"""
         )) {
             val resp = JSONObject(dispatcher.dispatchHostRequest(req))
             assertFalse(resp.getBoolean("ok"))

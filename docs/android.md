@@ -54,8 +54,10 @@ Sau khi mở ứng dụng, cấp đủ 5 quyền để trợ lý hoạt động 
 
 ## Các công cụ hoạt động trên Android
 
-- **Điều khiển màn hình (qua AccessibilityService)**:
-  - `tap` (chạm, nhấn đúp, nhấn giữ)
+- **Điều khiển màn hình (qua AccessibilityService — ưu tiên cây UI, fallback VLM)**:
+  - `inspect_ui` (`device_inspect_ui`): Đọc cây Accessibility UI đa cửa sổ theo thứ tự Z-order (`layer` giảm dần), tự gộp nhãn Jetpack Compose/Material 3, lọc bỏ nút ẩn (`visibleToUser = false`) để chống prompt injection, làm sạch nhãn điều khiển và trả về `snapshot_id`/`node_id` tạm thời.
+  - `click_node` (`device_click_node`): Nhấn phần tử theo `node_id` (từ `snapshot_id` hiện tại) hoặc `query` với cơ chế 2 lớp: thử `performAction(ACTION_CLICK/ACTION_LONG_CLICK)` trước, tự fallback sang `dispatchGesture` tap tại tâm nút nếu wrapper Compose/WebView từ chối action.
+  - `tap` / `click_screen` (fallback VLM): Khi phần tử là hình ảnh, Canvas hoặc WebView không xuất hiện trong cây UI, chuyển sang nhấn theo tọa độ từ `capture_snapshot` + VLM. Các ứng dụng Android chuẩn và bảng Cài đặt (`Settings`) hoạt động nhanh và chính xác mà **không cần cấu hình VLM server bên ngoài**.
   - `scroll` (cuộn theo hướng)
   - `drag` (kéo thả)
   - `capture_snapshot` (chụp ảnh màn hình phục vụ VLM/xác minh)

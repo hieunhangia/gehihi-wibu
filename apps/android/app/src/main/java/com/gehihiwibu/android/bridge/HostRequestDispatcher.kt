@@ -1,6 +1,8 @@
 package com.gehihiwibu.android.bridge
 
 import com.gehihiwibu.android.accessibility.AccessibilityActions
+import com.gehihiwibu.android.accessibility.UiNodeData
+import com.gehihiwibu.android.accessibility.UiTreeExtractor
 import com.gehihiwibu.android.system.BatteryData
 import com.gehihiwibu.android.system.BrightnessData
 import com.gehihiwibu.android.system.ConnectivityData
@@ -160,6 +162,45 @@ class HostRequestDispatcher(
                     JSONObject()
                 }
 
+                "device_inspect_ui" -> {
+                    val acc = requireAccessibility()
+                    val snapshot = acc.inspectUi(
+                        query = req.optNullableString("query"),
+                        maxNodes = req.optInt("max_nodes", UiTreeExtractor.DEFAULT_MAX_NODES)
+                    )
+                    val nodesArray = JSONArray()
+                    for (node in snapshot.nodes) {
+                        nodesArray.put(node.toJson())
+                    }
+                    JSONObject()
+                        .put("snapshot_id", snapshot.snapshotId)
+                        .apply {
+                            snapshot.packageName?.let { put("package_name", it) }
+                        }
+                        .put("window_count", snapshot.windowCount)
+                        .put("total_nodes", snapshot.totalNodes)
+                        .put("truncated", snapshot.truncated)
+                        .put("nodes", nodesArray)
+                }
+
+                "device_click_node" -> {
+                    val acc = requireAccessibility()
+                    val result = acc.clickNode(
+                        snapshotId = req.optNullableLong("snapshot_id"),
+                        nodeId = req.optNullableInt("node_id"),
+                        query = req.optNullableString("query"),
+                        longClick = req.optBoolean("long_click", false)
+                    )
+                    JSONObject()
+                        .put("method", result.method)
+                        .apply {
+                            result.nodeId?.let { put("node_id", it) }
+                            result.label?.let { put("label", it) }
+                        }
+                        .put("center_x", result.centerX)
+                        .put("center_y", result.centerY)
+                }
+
                 else -> return errorJson("Thao tác không được hỗ trợ: '$op'")
             }
 
@@ -195,7 +236,40 @@ class HostRequestDispatcher(
         if (isNull(key)) null else getBoolean(key)
 
     private fun JSONObject.optNullableString(key: String): String? =
-        if (isNull(key)) null else getString(key)
+        if (!has(key) || isNull(key)) null else getString(key)
+
+    private fun JSONObject.optNullableLong(key: String): Long? =
+        if (!has(key) || isNull(key)) null else getLong(key)
+
+    private fun JSONObject.optNullableInt(key: String): Int? =
+        if (!has(key) || isNull(key)) null else getInt(key)
+
+    private fun UiNodeData.toJson(): JSONObject =
+        JSONObject()
+            .put("id", id)
+            .put("role", role)
+            .apply {
+                text?.let { put("text", it) }
+                desc?.let { put("desc", it) }
+                resourceId?.let { put("resource_id", it) }
+            }
+            .put("clickable", clickable)
+            .put("long_clickable", longClickable)
+            .put("editable", editable)
+            .put("scrollable", scrollable)
+            .put("checkable", checkable)
+            .apply {
+                checked?.let { put("checked", it) }
+            }
+            .put("enabled", enabled)
+            .put(
+                "bounds",
+                JSONObject()
+                    .put("x", bounds.x)
+                    .put("y", bounds.y)
+                    .put("width", bounds.width)
+                    .put("height", bounds.height)
+            )
 
     private fun BrightnessData.toJson(): JSONObject =
         JSONObject()
