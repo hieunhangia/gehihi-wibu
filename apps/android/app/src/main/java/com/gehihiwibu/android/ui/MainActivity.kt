@@ -6,10 +6,12 @@ import android.os.Bundle
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.gehihiwibu.android.R
 import com.gehihiwibu.android.config.AgentConfig
 import com.gehihiwibu.android.config.AgentConfigStore
@@ -17,13 +19,20 @@ import com.gehihiwibu.android.config.VlmConfig
 import com.gehihiwibu.android.databinding.ActivityMainBinding
 import com.gehihiwibu.android.permissions.PermissionChecker
 import com.gehihiwibu.android.permissions.PermissionStatus
+import com.gehihiwibu.android.service.AgentForegroundService
+import com.gehihiwibu.android.service.AgentRuntimeHub
+import com.gehihiwibu.android.service.AgentSessionUiState
+import com.gehihiwibu.android.service.SessionPhase
 import com.google.android.material.button.MaterialButton
+import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var configStore: AgentConfigStore
     private var currentConfig: AgentConfig = AgentConfig()
+    private var lastSessionState: AgentSessionUiState = AgentSessionUiState()
+    private var updatingScreenSwitch: Boolean = false
     private var lastPermissionStatus: PermissionStatus = PermissionStatus(
         microphone = false,
         notifications = false,
@@ -51,6 +60,7 @@ class MainActivity : AppCompatActivity() {
         bindPermissionButtons()
         bindConfigControls()
         bindSessionControls()
+        observeSessionState()
         refreshState()
     }
 
@@ -144,9 +154,56 @@ class MainActivity : AppCompatActivity() {
 
     private fun bindSessionControls() {
         binding.btnStartAssistant.setOnClickListener {
-            val msg = getString(R.string.status_service_placeholder)
-            binding.textSessionStatus.text = msg
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            val phase = lastSessionState.phase
+            if (phase == SessionPhase.STARTING || phase == SessionPhase.RUNNING) {
+                AgentForegroundService.stop(this)
+                return@setOnClickListener
+            }
+
+            val candidate = readConfigFromForm()
+            val formErrors = candidate.validate()
+            if (formErrors.isEmpty() && candidate != currentConfig) {
+                configStore.save(candidate)
+                currentConfig = candidate
+                binding.textConfigFeedback.visibility = View.VISIBLE
+                binding.textConfigFeedback.setTextColor(
+                    ContextCompat.getColor(this, android.R.color.holo_green_dark)
+                )
+                binding.textConfigFeedback.text = getString(R.string.msg_config_saved)
+            }
+
+            if (currentConfig.validate().isNotEmpty()) {
+                updateSessionControlState()
+                return@setOnClickListener
+            }
+
+            AgentRuntimeHub.resetErrorIfIdle()
+            AgentForegroundService.start(this)
+        }
+
+        binding.btnToggleMic.setOnClickListener {
+            AgentForegroundService.toggleMic(this)
+        }
+
+        binding.btnCancelTools.setOnClickListener {
+            AgentForegroundService.cancelActiveTools(this)
+        }
+
+        binding.switchScreenActive.setOnCheckedChangeListener { _, isChecked ->
+            if (!updatingScreenSwitch) {
+                AgentForegroundService.setScreenActive(this, isChecked)
+            }
+        }
+    }
+
+    private fun observeSessionState() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                AgentRuntimeHub.state.collect { state ->
+                    lastSessionState = state
+                    updateSessionControlState()
+                }
+            }
         }
     }
 
@@ -222,12 +279,43 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateSessionControlState() {
+        val session = lastSessionState
+        val isActive = session.phase == SessionPhase.STARTING || session.phase == SessionPhase.RUNNING
         val configValid = currentConfig.validate().isEmpty()
         val permissionsReady = lastPermissionStatus.allGranted
-        binding.btnStartAssistant.isEnabled = configValid && permissionsReady
+
+        binding.btnStartAssistant.text = getString(
+            if (isActive) R.string.btn_stop_assistant else R.string.btn_start_assistant
+        )
+        binding.btnStartAssistant.isEnabled = isActive || (configValid && permissionsReady)
+
+        binding.containerActiveSessionControls.visibility =
+            if (isActive) View.VISIBLE else View.GONE
+
+        binding.btnToggleMic.text = getString(
+            if (session.micMuted) R.string.btn_unmute_mic else R.string.btn_mute_mic
+        )
+        binding.btnCancelTools.isEnabled = session.activityState == "tool_running"
+
+        updatingScreenSwitch = true
+        binding.switchScreenActive.isChecked = session.screenActive
+        updatingScreenSwitch = false
+
+        val errorMsg = session.lastError?.takeIf { it.isNotBlank() }
+        if (errorMsg != null) {
+            binding.textSessionError.visibility = View.VISIBLE
+            binding.textSessionError.text = errorMsg
+        } else {
+            binding.textSessionError.visibility = View.GONE
+            binding.textSessionError.text = ""
+        }
+
         binding.textSessionStatus.text = when {
+            isActive -> session.statusText
+            session.phase == SessionPhase.ERROR -> session.statusText
             !configValid -> getString(R.string.status_missing_config)
             !permissionsReady -> getString(R.string.status_missing_permissions)
+            session.statusText == "Đã dừng." -> session.statusText
             else -> getString(R.string.status_ready)
         }
     }
