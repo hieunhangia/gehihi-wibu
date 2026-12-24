@@ -15,20 +15,16 @@ use vlm_client::{DEFAULT_VLM_TIMEOUT, GroundingProfile, VlmClient, VlmClientConf
 pub use gemini_live::DEFAULT_GEMINI_WS_URL;
 pub use tavily_client::DEFAULT_TAVILY_API_URL;
 
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-4-live";
+
 #[derive(Clone)]
 pub struct AppConfig {
     pub gemini_api_key: String,
-    pub gemini_model: String,
     pub gemini_voice: String,
-    pub gemini_ws_url: String,
     pub tavily_api_key: Option<String>,
     pub tavily_api_url: String,
-    pub gemini_language_code: Option<String>,
     pub gemini_thinking_level: Option<ThinkingLevel>,
     pub gemini_media_resolution: Option<MediaResolution>,
-    pub gemini_proactive_video: bool,
-    pub gemini_session_resumption: bool,
-    pub gemini_greet_on_connect: bool,
     pub vlm: Option<VlmClientConfig>,
     pub enabled_tools: ToolEnableConfig,
     pub session_guard: SessionGuardConfig,
@@ -38,20 +34,14 @@ impl fmt::Debug for AppConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppConfig")
             .field("gemini_api_key", &"[REDACTED]")
-            .field("gemini_model", &self.gemini_model)
             .field("gemini_voice", &self.gemini_voice)
-            .field("gemini_ws_url", &self.gemini_ws_url)
             .field(
                 "tavily_api_key",
                 &self.tavily_api_key.as_deref().map(|_| "[REDACTED]"),
             )
             .field("tavily_api_url", &self.tavily_api_url)
-            .field("gemini_language_code", &self.gemini_language_code)
             .field("gemini_thinking_level", &self.gemini_thinking_level)
             .field("gemini_media_resolution", &self.gemini_media_resolution)
-            .field("gemini_proactive_video", &self.gemini_proactive_video)
-            .field("gemini_session_resumption", &self.gemini_session_resumption)
-            .field("gemini_greet_on_connect", &self.gemini_greet_on_connect)
             .field("vlm", &self.vlm)
             .field("enabled_tools", &self.enabled_tools)
             .field("session_guard", &self.session_guard)
@@ -86,15 +76,11 @@ impl AppConfig {
         };
 
         let gemini_api_key = require("GEMINI_API_KEY")?;
-        let gemini_model = require("GEMINI_MODEL")?;
         let gemini_voice = require("GEMINI_VOICE")?;
 
-        let gemini_ws_url =
-            get_trimmed("GEMINI_WS_URL").unwrap_or_else(|| DEFAULT_GEMINI_WS_URL.to_string());
         let tavily_api_key = get_trimmed("TAVILY_API_KEY");
         let tavily_api_url =
             get_trimmed("TAVILY_API_URL").unwrap_or_else(|| DEFAULT_TAVILY_API_URL.to_string());
-        let gemini_language_code = get_trimmed("GEMINI_LANGUAGE_CODE");
 
         let gemini_thinking_level = match get_trimmed("GEMINI_THINKING_LEVEL") {
             Some(raw) => {
@@ -120,22 +106,6 @@ impl AppConfig {
             }
             None => Some(MediaResolution::Medium),
         };
-
-        let gemini_proactive_video = parse_bool_var(
-            "GEMINI_PROACTIVE_VIDEO",
-            get_trimmed("GEMINI_PROACTIVE_VIDEO"),
-            true,
-        )?;
-        let gemini_session_resumption = parse_bool_var(
-            "GEMINI_SESSION_RESUMPTION",
-            get_trimmed("GEMINI_SESSION_RESUMPTION"),
-            true,
-        )?;
-        let gemini_greet_on_connect = parse_bool_var(
-            "GEMINI_GREET_ON_CONNECT",
-            get_trimmed("GEMINI_GREET_ON_CONNECT"),
-            true,
-        )?;
 
         let enabled_tools = ToolEnableConfig {
             web_search: parse_bool_var(
@@ -259,17 +229,11 @@ impl AppConfig {
 
         Ok(Self {
             gemini_api_key,
-            gemini_model,
             gemini_voice,
-            gemini_ws_url,
             tavily_api_key,
             tavily_api_url,
-            gemini_language_code,
             gemini_thinking_level,
             gemini_media_resolution,
-            gemini_proactive_video,
-            gemini_session_resumption,
-            gemini_greet_on_connect,
             vlm,
             enabled_tools,
             session_guard,
@@ -294,17 +258,17 @@ impl AppConfig {
 impl From<&AppConfig> for GeminiSessionConfig {
     fn from(cfg: &AppConfig) -> Self {
         Self {
-            ws_url: cfg.gemini_ws_url.clone(),
+            ws_url: DEFAULT_GEMINI_WS_URL.to_string(),
             api_key: cfg.gemini_api_key.clone(),
-            model: cfg.gemini_model.clone(),
+            model: DEFAULT_GEMINI_MODEL.to_string(),
             voice: cfg.gemini_voice.clone(),
-            language_code: cfg.gemini_language_code.clone(),
+            language_code: None,
             system_instruction: String::new(),
             tool_declarations: Vec::new(),
             thinking_level: cfg.gemini_thinking_level,
             media_resolution: cfg.gemini_media_resolution,
-            proactive_video: cfg.gemini_proactive_video,
-            enable_session_resumption: cfg.gemini_session_resumption,
+            proactive_video: true,
+            enable_session_resumption: true,
             session_resumption_handle: None,
         }
     }
@@ -368,24 +332,11 @@ mod tests {
 
     #[test]
     fn missing_or_blank_required_vars_fail_with_var_name() {
-        let err = AppConfig::from_lookup(map_lookup(&[
-            ("GEMINI_MODEL", "gemini-4-live"),
-            ("GEMINI_VOICE", "Aoede"),
-        ]))
-        .unwrap_err();
+        let err = AppConfig::from_lookup(map_lookup(&[("GEMINI_VOICE", "Aoede")])).unwrap_err();
         assert!(err.to_string().contains("GEMINI_API_KEY"));
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "secret"),
-            ("GEMINI_MODEL", "   "),
-            ("GEMINI_VOICE", "Aoede"),
-        ]))
-        .unwrap_err();
-        assert!(err.to_string().contains("GEMINI_MODEL"));
-
-        let err = AppConfig::from_lookup(map_lookup(&[
-            ("GEMINI_API_KEY", "secret"),
-            ("GEMINI_MODEL", "gemini-4-live"),
             ("GEMINI_VOICE", ""),
         ]))
         .unwrap_err();
@@ -396,68 +347,57 @@ mod tests {
     fn defaults_and_whitespace_only_optional_vars() {
         let cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "  secret-key  "),
-            ("GEMINI_MODEL", " gemini-4-live "),
             ("GEMINI_VOICE", " Aoede "),
-            ("GEMINI_WS_URL", "   "),
             ("TAVILY_API_KEY", "\t\n"),
             ("TAVILY_API_URL", " "),
-            ("GEMINI_LANGUAGE_CODE", "  "),
             ("GEMINI_THINKING_LEVEL", "   "),
             ("GEMINI_MEDIA_RESOLUTION", "  "),
-            ("GEMINI_PROACTIVE_VIDEO", " "),
-            ("GEMINI_SESSION_RESUMPTION", ""),
-            ("GEMINI_GREET_ON_CONNECT", "  "),
         ]))
         .unwrap();
 
         assert_eq!(cfg.gemini_api_key, "secret-key");
-        assert_eq!(cfg.gemini_model, "gemini-4-live");
         assert_eq!(cfg.gemini_voice, "Aoede");
-        assert_eq!(cfg.gemini_ws_url, DEFAULT_GEMINI_WS_URL);
         assert_eq!(cfg.tavily_api_key, None);
         assert_eq!(cfg.tavily_api_url, DEFAULT_TAVILY_API_URL);
-        assert_eq!(cfg.gemini_language_code, None);
         assert_eq!(cfg.gemini_thinking_level, None);
         assert_eq!(cfg.gemini_media_resolution, Some(MediaResolution::Medium));
-        assert!(cfg.gemini_proactive_video);
-        assert!(cfg.gemini_session_resumption);
-        assert!(cfg.gemini_greet_on_connect);
     }
 
     #[test]
-    fn overrides_and_boolean_variants() {
+    fn overrides_work_and_removed_env_vars_are_ignored() {
         let cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k1"),
-            ("GEMINI_MODEL", "m1"),
             ("GEMINI_VOICE", "v1"),
-            ("GEMINI_WS_URL", "wss://example.com/ws"),
+            ("GEMINI_MODEL", "ignored-model"),
+            ("GEMINI_WS_URL", "wss://ignored.example/ws"),
+            ("GEMINI_LANGUAGE_CODE", "ja-JP"),
+            ("GEMINI_PROACTIVE_VIDEO", "false"),
+            ("GEMINI_SESSION_RESUMPTION", "false"),
+            ("GEMINI_GREET_ON_CONNECT", "false"),
             ("TAVILY_API_KEY", "tvly-123"),
             ("TAVILY_API_URL", "https://tavily.local/search"),
-            ("GEMINI_LANGUAGE_CODE", "vi-VN"),
             ("GEMINI_THINKING_LEVEL", " Medium "),
             ("GEMINI_MEDIA_RESOLUTION", " High "),
-            ("GEMINI_PROACTIVE_VIDEO", "off"),
-            ("GEMINI_SESSION_RESUMPTION", "No"),
-            ("GEMINI_GREET_ON_CONNECT", "false"),
         ]))
         .unwrap();
 
-        assert_eq!(cfg.gemini_ws_url, "wss://example.com/ws");
         assert_eq!(cfg.tavily_api_key.as_deref(), Some("tvly-123"));
         assert_eq!(cfg.tavily_api_url, "https://tavily.local/search");
-        assert_eq!(cfg.gemini_language_code.as_deref(), Some("vi-VN"));
         assert_eq!(cfg.gemini_thinking_level, Some(ThinkingLevel::Medium));
         assert_eq!(cfg.gemini_media_resolution, Some(MediaResolution::High));
-        assert!(!cfg.gemini_proactive_video);
-        assert!(!cfg.gemini_session_resumption);
-        assert!(!cfg.gemini_greet_on_connect);
+
+        let session_cfg = GeminiSessionConfig::from(&cfg);
+        assert_eq!(session_cfg.ws_url, DEFAULT_GEMINI_WS_URL);
+        assert_eq!(session_cfg.model, DEFAULT_GEMINI_MODEL);
+        assert_eq!(session_cfg.language_code, None);
+        assert!(session_cfg.proactive_video);
+        assert!(session_cfg.enable_session_resumption);
     }
 
     #[test]
-    fn invalid_thinking_level_and_invalid_booleans_error() {
+    fn invalid_thinking_level_and_media_resolution_error() {
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("GEMINI_THINKING_LEVEL", "ultra"),
         ]))
@@ -466,7 +406,6 @@ mod tests {
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("GEMINI_MEDIA_RESOLUTION", "4k"),
         ]))
@@ -476,55 +415,17 @@ mod tests {
 
         let auto_cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("GEMINI_MEDIA_RESOLUTION", " Auto "),
         ]))
         .unwrap();
         assert_eq!(auto_cfg.gemini_media_resolution, None);
-
-        let err = AppConfig::from_lookup(map_lookup(&[
-            ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
-            ("GEMINI_VOICE", "v"),
-            ("GEMINI_PROACTIVE_VIDEO", "maybe"),
-        ]))
-        .unwrap_err();
-        assert!(err.to_string().contains("GEMINI_PROACTIVE_VIDEO"));
-
-        let err = AppConfig::from_lookup(map_lookup(&[
-            ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
-            ("GEMINI_VOICE", "v"),
-            ("GEMINI_SESSION_RESUMPTION", "2"),
-        ]))
-        .unwrap_err();
-        assert!(err.to_string().contains("GEMINI_SESSION_RESUMPTION"));
-
-        let err = AppConfig::from_lookup(map_lookup(&[
-            ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
-            ("GEMINI_VOICE", "v"),
-            ("GEMINI_GREET_ON_CONNECT", "nah"),
-        ]))
-        .unwrap_err();
-        assert!(err.to_string().contains("GEMINI_GREET_ON_CONNECT"));
-
-        let cfg = AppConfig::from_lookup(map_lookup(&[
-            ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
-            ("GEMINI_VOICE", "v"),
-            ("GEMINI_GREET_ON_CONNECT", "0"),
-        ]))
-        .unwrap();
-        assert!(!cfg.gemini_greet_on_connect);
     }
 
     #[test]
     fn debug_redacts_both_api_keys() {
         let cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "super-secret-gemini-key"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("TAVILY_API_KEY", "super-secret-tavily-key"),
         ]))
@@ -546,13 +447,9 @@ mod tests {
 
         let app_cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "my-secret-api-key"),
-            ("GEMINI_MODEL", "gemini-4-live"),
             ("GEMINI_VOICE", "Aoede"),
-            ("GEMINI_LANGUAGE_CODE", "vi-VN"),
             ("GEMINI_THINKING_LEVEL", "high"),
             ("GEMINI_MEDIA_RESOLUTION", "low"),
-            ("GEMINI_PROACTIVE_VIDEO", "false"),
-            ("GEMINI_SESSION_RESUMPTION", "true"),
         ]))
         .unwrap();
 
@@ -569,12 +466,13 @@ mod tests {
                 behavior: FunctionBehavior::Blocking,
             });
 
-        assert_eq!(session_cfg.ws_url, app_cfg.gemini_ws_url);
+        assert_eq!(session_cfg.ws_url, DEFAULT_GEMINI_WS_URL);
+        assert_eq!(session_cfg.model, DEFAULT_GEMINI_MODEL);
         assert_eq!(session_cfg.api_key, "my-secret-api-key");
-        assert_eq!(session_cfg.language_code.as_deref(), Some("vi-VN"));
+        assert_eq!(session_cfg.language_code, None);
         assert_eq!(session_cfg.thinking_level, Some(ThinkingLevel::High));
         assert_eq!(session_cfg.media_resolution, Some(MediaResolution::Low));
-        assert!(!session_cfg.proactive_video);
+        assert!(session_cfg.proactive_video);
         assert!(session_cfg.enable_session_resumption);
 
         let dbg = format!("{session_cfg:?}");
@@ -588,7 +486,6 @@ mod tests {
     fn default_enabled_tools_and_no_vlm() {
         let cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("VLM_PROFILE", "  "),
             ("VLM_BASE_URL", "\t"),
@@ -611,7 +508,6 @@ mod tests {
     fn parses_all_tool_enable_toggles_and_rejects_invalid() {
         let cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("TOOL_WEB_SEARCH_ENABLED", "false"),
             ("TOOL_TYPE_TEXT_ENABLED", "0"),
@@ -644,7 +540,6 @@ mod tests {
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("TOOL_SYSTEM_CONTROL_ENABLED", "maybe"),
         ]))
@@ -656,7 +551,6 @@ mod tests {
     fn parses_vlm_lfm3_defaults_without_key_or_model_override() {
         let cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "gemini-should-not-fallback"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("VLM_PROFILE", "lfm3-vl"),
             ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
@@ -675,7 +569,6 @@ mod tests {
     fn parses_vlm_holo3_1_with_api_key_and_custom_options() {
         let cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "gemini-key"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("VLM_PROFILE", "holo3.1"),
             ("VLM_BASE_URL", "http://127.0.0.1:11434/v1"),
@@ -703,7 +596,6 @@ mod tests {
     fn partial_or_invalid_vlm_config_errors() {
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
         ]))
@@ -712,7 +604,6 @@ mod tests {
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("VLM_PROFILE", "lfm3-vl"),
         ]))
@@ -721,7 +612,6 @@ mod tests {
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("VLM_PROFILE", "qwen"),
             ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
@@ -733,7 +623,6 @@ mod tests {
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("VLM_PROFILE", "holo3.1"),
             ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
@@ -744,7 +633,6 @@ mod tests {
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("VLM_PROFILE", "holo3.1"),
             ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
@@ -755,7 +643,6 @@ mod tests {
 
         let err = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("VLM_PROFILE", "holo3.1"),
             ("VLM_BASE_URL", "not-a-url"),
@@ -768,7 +655,6 @@ mod tests {
     fn debug_redacts_vlm_api_key() {
         let cfg = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "super-secret-gemini-key"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("TAVILY_API_KEY", "super-secret-tavily-key"),
             ("VLM_PROFILE", "holo3.1"),
@@ -789,7 +675,6 @@ mod tests {
     fn session_guard_defaults_on_missing_or_blank() {
         let cfg_missing = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
         ]))
         .unwrap();
@@ -801,7 +686,6 @@ mod tests {
 
         let cfg_empty = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("AGENT_MAX_TOOL_CALLS_PER_TURN", ""),
         ]))
@@ -810,7 +694,6 @@ mod tests {
 
         let cfg_ws = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
             ("AGENT_MAX_TOOL_CALLS_PER_TURN", "   "),
         ]))
@@ -823,7 +706,6 @@ mod tests {
         for (raw, expected) in [("1", 1), ("25", 25), ("500", 500)] {
             let cfg = AppConfig::from_lookup(map_lookup(&[
                 ("GEMINI_API_KEY", "k"),
-                ("GEMINI_MODEL", "m"),
                 ("GEMINI_VOICE", "v"),
                 ("AGENT_MAX_TOOL_CALLS_PER_TURN", raw),
             ]))
@@ -837,7 +719,6 @@ mod tests {
         for raw in ["0", "501", "-1", "-5", "abc"] {
             let err = AppConfig::from_lookup(map_lookup(&[
                 ("GEMINI_API_KEY", "k"),
-                ("GEMINI_MODEL", "m"),
                 ("GEMINI_VOICE", "v"),
                 ("AGENT_MAX_TOOL_CALLS_PER_TURN", raw),
             ]))
@@ -858,7 +739,6 @@ mod tests {
     fn default_enabled_tools_include_system_control() {
         let defaults = AppConfig::from_lookup(map_lookup(&[
             ("GEMINI_API_KEY", "k"),
-            ("GEMINI_MODEL", "m"),
             ("GEMINI_VOICE", "v"),
         ]))
         .unwrap();

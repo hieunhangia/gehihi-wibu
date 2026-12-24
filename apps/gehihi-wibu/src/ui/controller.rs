@@ -987,7 +987,7 @@ async fn start_runtime(
         StartSessionOptions {
             voice_override: None,
             initial_screen_active,
-            greet_on_connect: app_cfg.gemini_greet_on_connect,
+            greet_on_connect: true,
             guard_config: app_cfg.session_guard,
             tool_policy: Some(tool_policy),
         },

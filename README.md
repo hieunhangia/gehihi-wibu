@@ -12,7 +12,7 @@ Trợ lý màn hình tiếng Việt viết bằng **Rust (edition 2024)**, kết
 ## Khởi động nhanh
 
 1. Cài đặt thư viện hệ thống theo hướng dẫn tại [Cài đặt, Phát triển & Build](docs/setup-and-build.md).
-2. Tạo file cấu hình và điền `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_VOICE`:
+2. Tạo file cấu hình và điền `GEMINI_API_KEY`, `GEMINI_VOICE`:
    ```bash
    cp .env.example .env
    ```
