@@ -9,6 +9,7 @@ avatar-core.workspace = true
 desktop-io = { workspace = true, default-features = false, features = ["control"] }
 gemini-live.workspace = true
 live-session.workspace = true
+platform-ports.workspace = true
 serde_json.workspace = true
 tavily-client.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }

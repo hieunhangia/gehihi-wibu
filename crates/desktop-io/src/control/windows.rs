@@ -17,9 +17,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use crate::control::{
-    DEFAULT_DRAG_STEPS, MouseButton, NormalizedPoint, PointerPort, ScreenRect, ScreenSnapshot,
-    ScreenSnapshotPort, ScrollDirection, compute_virtual_desktop_bounds,
-    normalized_to_win32_virtual_desktop, run_click_with, run_drag_with, validate_scroll_ticks,
+    DEFAULT_DRAG_STEPS, ScreenRect, compute_virtual_desktop_bounds,
+    normalized_to_win32_virtual_desktop, run_click_with, run_drag_with,
+    scroll_direction_to_win32_wheel,
+};
+use platform_ports::{
+    MouseButton, NormalizedPoint, PointerPort, ScreenSnapshot, ScreenSnapshotPort, ScrollDirection,
+    validate_scroll_ticks,
 };
 use crate::screen::frame::encode_frame_jpeg;
 use crate::screen::windows::capture_primary_monitor;
@@ -219,7 +223,7 @@ impl PointerPort for WindowsPointer {
             move_to_normalized_with(pt, primary, virtual_desktop)?;
             std::thread::sleep(POINTER_SETTLE_DELAY);
         }
-        let (is_horizontal, delta) = direction.to_win32_wheel(ticks);
+        let (is_horizontal, delta) = scroll_direction_to_win32_wheel(direction, ticks);
         let flag = if is_horizontal {
             MOUSEEVENTF_HWHEEL
         } else {

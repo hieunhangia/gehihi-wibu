@@ -3,10 +3,8 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use desktop_io::control::{
-    NormalizedPoint, ScreenSnapshot, ScreenSnapshotPort, compare_snapshots,
-    compute_snapshot_fingerprint,
-};
+use desktop_io::control::{compare_snapshots, compute_snapshot_fingerprint};
+use platform_ports::{NormalizedPoint, ScreenSnapshot, ScreenSnapshotPort};
 use live_session::tool::{ToolObservation, ToolOutcome, ToolVisualFrame};
 
 pub const DEFAULT_INPUT_SETTLE_DELAY: Duration = Duration::from_millis(450);

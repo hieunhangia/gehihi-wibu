@@ -7,8 +7,9 @@ use crate::verification::{
     DEFAULT_INPUT_SETTLE_DELAY, POST_ACTION_FRAME_JPEG_QUALITY, POST_ACTION_FRAME_MAX_DIMENSION,
     apply_verification, capture_snapshot_best_effort, verify_post_action,
 };
-use desktop_io::control::ScreenSnapshotPort;
-use desktop_io::typing::{PasteShortcut, TextTyper, TypeTextResult, validate_printable_text};
+use platform_ports::{
+    PasteShortcut, ScreenSnapshotPort, TextTyper, TypeTextResult, validate_printable_text,
+};
 use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
 
@@ -213,7 +214,7 @@ mod tests {
 
     use super::*;
     use live_session::tool::ToolRegistry;
-    use desktop_io::typing::MAX_TYPE_TEXT_CHARS;
+    use platform_ports::MAX_TYPE_TEXT_CHARS;
 
     struct MockTyper {
         calls: Mutex<Vec<(String, PasteShortcut)>>,
@@ -535,13 +536,13 @@ mod tests {
     }
 
     struct SequenceSnapshot {
-        items: Mutex<std::collections::VecDeque<Result<desktop_io::control::ScreenSnapshot, String>>>,
+        items: Mutex<std::collections::VecDeque<Result<platform_ports::ScreenSnapshot, String>>>,
         calls: AtomicUsize,
     }
 
     impl SequenceSnapshot {
         fn new(
-            items: Vec<Result<desktop_io::control::ScreenSnapshot, String>>,
+            items: Vec<Result<platform_ports::ScreenSnapshot, String>>,
         ) -> Arc<Self> {
             Arc::new(Self {
                 items: Mutex::new(items.into()),
@@ -559,7 +560,7 @@ mod tests {
             &self,
             _max_dimension: u32,
             _jpeg_quality: u8,
-        ) -> anyhow::Result<desktop_io::control::ScreenSnapshot> {
+        ) -> anyhow::Result<platform_ports::ScreenSnapshot> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             match self.items.lock().unwrap().pop_front() {
                 Some(Ok(snap)) => Ok(snap),

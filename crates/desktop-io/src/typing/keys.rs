@@ -1,650 +1,197 @@
-//! OS-independent keyboard key codes, hotkey combinations, paste shortcuts,
-//! and safe press/release key-chord injection.
+//! OS-specific keycode mappings and safe press/release key-chord injection.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
+use platform_ports::KeyCode;
 
-/// Supported paste shortcuts for clipboard-paste text typing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum PasteShortcut {
-    #[default]
-    CtrlV,
-    CtrlShiftV,
-    ShiftInsert,
-}
-
-impl PasteShortcut {
-    /// Parse a paste shortcut name (case-insensitive, trimmed).
-    ///
-    /// Accepted forms:
-    /// - `"ctrl_v"` | `"ctrl+v"` -> [`PasteShortcut::CtrlV`]
-    /// - `"ctrl_shift_v"` | `"ctrl+shift+v"` -> [`PasteShortcut::CtrlShiftV`]
-    /// - `"shift_insert"` | `"shift+insert"` -> [`PasteShortcut::ShiftInsert`]
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "ctrl_v" | "ctrl+v" => Some(Self::CtrlV),
-            "ctrl_shift_v" | "ctrl+shift+v" => Some(Self::CtrlShiftV),
-            "shift_insert" | "shift+insert" => Some(Self::ShiftInsert),
-            _ => None,
-        }
-    }
-
-    /// Convert this paste shortcut into its corresponding [`KeyCombo`].
-    pub fn to_key_combo(self) -> KeyCombo {
-        match self {
-            Self::CtrlV => KeyCombo {
-                modifiers: vec![KeyCode::Ctrl],
-                key: KeyCode::V,
-            },
-            Self::CtrlShiftV => KeyCombo {
-                modifiers: vec![KeyCode::Ctrl, KeyCode::Shift],
-                key: KeyCode::V,
-            },
-            Self::ShiftInsert => KeyCombo {
-                modifiers: vec![KeyCode::Shift],
-                key: KeyCode::Insert,
-            },
-        }
-    }
-}
-
-/// OS-independent keyboard key code covering modifiers, alphanumerics, function keys,
-/// navigation/editing keys, and standard US punctuation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum KeyCode {
-    // Modifiers
-    Ctrl,
-    Shift,
-    Alt,
-    Super,
-
-    // Letters
-    A,
-    B,
-    C,
-    D,
-    E,
-    F,
-    G,
-    H,
-    I,
-    J,
-    K,
-    L,
-    M,
-    N,
-    O,
-    P,
-    Q,
-    R,
-    S,
-    T,
-    U,
-    V,
-    W,
-    X,
-    Y,
-    Z,
-
-    // Digits
-    Digit0,
-    Digit1,
-    Digit2,
-    Digit3,
-    Digit4,
-    Digit5,
-    Digit6,
-    Digit7,
-    Digit8,
-    Digit9,
-
-    // Function
-    F1,
-    F2,
-    F3,
-    F4,
-    F5,
-    F6,
-    F7,
-    F8,
-    F9,
-    F10,
-    F11,
-    F12,
-
-    // Navigation / Edit
-    Enter,
-    Tab,
-    Escape,
-    Backspace,
-    Delete,
-    Insert,
-    Space,
-    Home,
-    End,
-    PageUp,
-    PageDown,
-    Up,
-    Down,
-    Left,
-    Right,
-
-    // Punctuation
-    Minus,
-    Equal,
-    LeftBracket,
-    RightBracket,
-    Backslash,
-    Semicolon,
-    Apostrophe,
-    Grave,
-    Comma,
-    Period,
-    Slash,
-
-    // Hardware / Media
-    VolumeMute,
-    VolumeDown,
-    VolumeUp,
-    MediaNext,
-    MediaPrev,
-    MediaStop,
-    MediaPlayPause,
-    PrintScreen,
-    BrightnessDown,
-    BrightnessUp,
-}
-
-impl KeyCode {
-    /// Returns `true` if this key is a modifier key (`Ctrl`, `Shift`, `Alt`, or `Super`).
-    pub fn is_modifier(self) -> bool {
-        matches!(self, Self::Ctrl | Self::Shift | Self::Alt | Self::Super)
-    }
-
-    /// Parse a single key token (case-insensitive, trimmed), supporting common aliases.
-    pub fn parse(raw: &str) -> Option<Self> {
-        let key = match raw.trim().to_ascii_lowercase().as_str() {
-            // Modifiers
-            "ctrl" | "control" | "lctrl" => Self::Ctrl,
-            "shift" | "lshift" => Self::Shift,
-            "alt" | "option" | "lalt" => Self::Alt,
-            "super" | "meta" | "win" | "cmd" | "command" | "gui" => Self::Super,
-
-            // Letters
-            "a" => Self::A,
-            "b" => Self::B,
-            "c" => Self::C,
-            "d" => Self::D,
-            "e" => Self::E,
-            "f" => Self::F,
-            "g" => Self::G,
-            "h" => Self::H,
-            "i" => Self::I,
-            "j" => Self::J,
-            "k" => Self::K,
-            "l" => Self::L,
-            "m" => Self::M,
-            "n" => Self::N,
-            "o" => Self::O,
-            "p" => Self::P,
-            "q" => Self::Q,
-            "r" => Self::R,
-            "s" => Self::S,
-            "t" => Self::T,
-            "u" => Self::U,
-            "v" => Self::V,
-            "w" => Self::W,
-            "x" => Self::X,
-            "y" => Self::Y,
-            "z" => Self::Z,
-
-            // Digits
-            "0" | "digit0" => Self::Digit0,
-            "1" | "digit1" => Self::Digit1,
-            "2" | "digit2" => Self::Digit2,
-            "3" | "digit3" => Self::Digit3,
-            "4" | "digit4" => Self::Digit4,
-            "5" | "digit5" => Self::Digit5,
-            "6" | "digit6" => Self::Digit6,
-            "7" | "digit7" => Self::Digit7,
-            "8" | "digit8" => Self::Digit8,
-            "9" | "digit9" => Self::Digit9,
-
-            // Function
-            "f1" => Self::F1,
-            "f2" => Self::F2,
-            "f3" => Self::F3,
-            "f4" => Self::F4,
-            "f5" => Self::F5,
-            "f6" => Self::F6,
-            "f7" => Self::F7,
-            "f8" => Self::F8,
-            "f9" => Self::F9,
-            "f10" => Self::F10,
-            "f11" => Self::F11,
-            "f12" => Self::F12,
-
-            // Navigation / Edit
-            "enter" | "return" => Self::Enter,
-            "tab" => Self::Tab,
-            "escape" | "esc" => Self::Escape,
-            "backspace" => Self::Backspace,
-            "delete" | "del" => Self::Delete,
-            "insert" | "ins" => Self::Insert,
-            "space" => Self::Space,
-            "home" => Self::Home,
-            "end" => Self::End,
-            "pageup" | "pgup" => Self::PageUp,
-            "pagedown" | "pgdn" => Self::PageDown,
-            "up" | "arrowup" => Self::Up,
-            "down" | "arrowdown" => Self::Down,
-            "left" | "arrowleft" => Self::Left,
-            "right" | "arrowright" => Self::Right,
-
-            // Punctuation
-            "-" | "minus" => Self::Minus,
-            "=" | "equal" => Self::Equal,
-            "[" | "leftbracket" => Self::LeftBracket,
-            "]" | "rightbracket" => Self::RightBracket,
-            "\\" | "backslash" => Self::Backslash,
-            ";" | "semicolon" => Self::Semicolon,
-            "'" | "apostrophe" => Self::Apostrophe,
-            "`" | "grave" => Self::Grave,
-            "," | "comma" => Self::Comma,
-            "." | "period" => Self::Period,
-            "/" | "slash" => Self::Slash,
-
-            // Hardware / Media
-            "volumemute" | "mute" => Self::VolumeMute,
-            "volumedown" | "voldown" => Self::VolumeDown,
-            "volumeup" | "volup" => Self::VolumeUp,
-            "medianext" | "nexttrack" => Self::MediaNext,
-            "mediaprev" | "prevtrack" => Self::MediaPrev,
-            "mediastop" => Self::MediaStop,
-            "mediaplaypause" | "playpause" => Self::MediaPlayPause,
-            "printscreen" | "prtsc" | "sysrq" => Self::PrintScreen,
-            "brightnessdown" => Self::BrightnessDown,
-            "brightnessup" => Self::BrightnessUp,
-
-            _ => return None,
-        };
-        Some(key)
-    }
-
-    /// Canonical display name for this key.
-    pub fn canonical_name(self) -> &'static str {
-        match self {
-            Self::Ctrl => "Ctrl",
-            Self::Shift => "Shift",
-            Self::Alt => "Alt",
-            Self::Super => "Super",
-            Self::A => "A",
-            Self::B => "B",
-            Self::C => "C",
-            Self::D => "D",
-            Self::E => "E",
-            Self::F => "F",
-            Self::G => "G",
-            Self::H => "H",
-            Self::I => "I",
-            Self::J => "J",
-            Self::K => "K",
-            Self::L => "L",
-            Self::M => "M",
-            Self::N => "N",
-            Self::O => "O",
-            Self::P => "P",
-            Self::Q => "Q",
-            Self::R => "R",
-            Self::S => "S",
-            Self::T => "T",
-            Self::U => "U",
-            Self::V => "V",
-            Self::W => "W",
-            Self::X => "X",
-            Self::Y => "Y",
-            Self::Z => "Z",
-            Self::Digit0 => "0",
-            Self::Digit1 => "1",
-            Self::Digit2 => "2",
-            Self::Digit3 => "3",
-            Self::Digit4 => "4",
-            Self::Digit5 => "5",
-            Self::Digit6 => "6",
-            Self::Digit7 => "7",
-            Self::Digit8 => "8",
-            Self::Digit9 => "9",
-            Self::F1 => "F1",
-            Self::F2 => "F2",
-            Self::F3 => "F3",
-            Self::F4 => "F4",
-            Self::F5 => "F5",
-            Self::F6 => "F6",
-            Self::F7 => "F7",
-            Self::F8 => "F8",
-            Self::F9 => "F9",
-            Self::F10 => "F10",
-            Self::F11 => "F11",
-            Self::F12 => "F12",
-            Self::Enter => "Enter",
-            Self::Tab => "Tab",
-            Self::Escape => "Escape",
-            Self::Backspace => "Backspace",
-            Self::Delete => "Delete",
-            Self::Insert => "Insert",
-            Self::Space => "Space",
-            Self::Home => "Home",
-            Self::End => "End",
-            Self::PageUp => "PageUp",
-            Self::PageDown => "PageDown",
-            Self::Up => "Up",
-            Self::Down => "Down",
-            Self::Left => "Left",
-            Self::Right => "Right",
-            Self::Minus => "-",
-            Self::Equal => "=",
-            Self::LeftBracket => "[",
-            Self::RightBracket => "]",
-            Self::Backslash => "\\",
-            Self::Semicolon => ";",
-            Self::Apostrophe => "'",
-            Self::Grave => "`",
-            Self::Comma => ",",
-            Self::Period => ".",
-            Self::Slash => "/",
-            Self::VolumeMute => "VolumeMute",
-            Self::VolumeDown => "VolumeDown",
-            Self::VolumeUp => "VolumeUp",
-            Self::MediaNext => "MediaNext",
-            Self::MediaPrev => "MediaPrev",
-            Self::MediaStop => "MediaStop",
-            Self::MediaPlayPause => "MediaPlayPause",
-            Self::PrintScreen => "PrintScreen",
-            Self::BrightnessDown => "BrightnessDown",
-            Self::BrightnessUp => "BrightnessUp",
-        }
-    }
-
-    /// Return the exact Linux evdev keycode from `<linux/input-event-codes.h>`.
-    pub fn to_evdev_keycode(self) -> i32 {
-        match self {
-            Self::Escape => 1,
-            Self::Digit1 => 2,
-            Self::Digit2 => 3,
-            Self::Digit3 => 4,
-            Self::Digit4 => 5,
-            Self::Digit5 => 6,
-            Self::Digit6 => 7,
-            Self::Digit7 => 8,
-            Self::Digit8 => 9,
-            Self::Digit9 => 10,
-            Self::Digit0 => 11,
-            Self::Minus => 12,
-            Self::Equal => 13,
-            Self::Backspace => 14,
-            Self::Tab => 15,
-            Self::Q => 16,
-            Self::W => 17,
-            Self::E => 18,
-            Self::R => 19,
-            Self::T => 20,
-            Self::Y => 21,
-            Self::U => 22,
-            Self::I => 23,
-            Self::O => 24,
-            Self::P => 25,
-            Self::LeftBracket => 26,
-            Self::RightBracket => 27,
-            Self::Enter => 28,
-            Self::Ctrl => 29,
-            Self::A => 30,
-            Self::S => 31,
-            Self::D => 32,
-            Self::F => 33,
-            Self::G => 34,
-            Self::H => 35,
-            Self::J => 36,
-            Self::K => 37,
-            Self::L => 38,
-            Self::Semicolon => 39,
-            Self::Apostrophe => 40,
-            Self::Grave => 41,
-            Self::Shift => 42,
-            Self::Backslash => 43,
-            Self::Z => 44,
-            Self::X => 45,
-            Self::C => 46,
-            Self::V => 47,
-            Self::B => 48,
-            Self::N => 49,
-            Self::M => 50,
-            Self::Comma => 51,
-            Self::Period => 52,
-            Self::Slash => 53,
-            Self::Alt => 56,
-            Self::Space => 57,
-            Self::F1 => 59,
-            Self::F2 => 60,
-            Self::F3 => 61,
-            Self::F4 => 62,
-            Self::F5 => 63,
-            Self::F6 => 64,
-            Self::F7 => 65,
-            Self::F8 => 66,
-            Self::F9 => 67,
-            Self::F10 => 68,
-            Self::F11 => 87,
-            Self::F12 => 88,
-            Self::Home => 102,
-            Self::Up => 103,
-            Self::PageUp => 104,
-            Self::Left => 105,
-            Self::Right => 106,
-            Self::End => 107,
-            Self::Down => 108,
-            Self::PageDown => 109,
-            Self::Insert => 110,
-            Self::Delete => 111,
-            Self::PrintScreen => 99,
-            Self::VolumeMute => 113,
-            Self::VolumeDown => 114,
-            Self::VolumeUp => 115,
-            Self::Super => 125,
-            Self::MediaNext => 163,
-            Self::MediaPlayPause => 164,
-            Self::MediaPrev => 165,
-            Self::MediaStop => 166,
-            Self::BrightnessDown => 224,
-            Self::BrightnessUp => 225,
-        }
-    }
-
-    /// Return the OS-independent Win32 virtual-key code and `is_extended` flag, or `None` if
-    /// the key has no standard Win32 `SendInput` virtual-key mapping.
-    pub fn to_win32_vk(self) -> Option<(u16, bool)> {
-        let vk = match self {
-            Self::Backspace => (0x08, false),
-            Self::Tab => (0x09, false),
-            Self::Enter => (0x0D, false),
-            Self::Shift => (0x10, false),
-            Self::Ctrl => (0x11, false),
-            Self::Alt => (0x12, false),
-            Self::Escape => (0x1B, false),
-            Self::Space => (0x20, false),
-            Self::PageUp => (0x21, true),
-            Self::PageDown => (0x22, true),
-            Self::End => (0x23, true),
-            Self::Home => (0x24, true),
-            Self::Left => (0x25, true),
-            Self::Up => (0x26, true),
-            Self::Right => (0x27, true),
-            Self::Down => (0x28, true),
-            Self::PrintScreen => (0x2C, true),
-            Self::Insert => (0x2D, true),
-            Self::Delete => (0x2E, true),
-            Self::Digit0 => (0x30, false),
-            Self::Digit1 => (0x31, false),
-            Self::Digit2 => (0x32, false),
-            Self::Digit3 => (0x33, false),
-            Self::Digit4 => (0x34, false),
-            Self::Digit5 => (0x35, false),
-            Self::Digit6 => (0x36, false),
-            Self::Digit7 => (0x37, false),
-            Self::Digit8 => (0x38, false),
-            Self::Digit9 => (0x39, false),
-            Self::A => (0x41, false),
-            Self::B => (0x42, false),
-            Self::C => (0x43, false),
-            Self::D => (0x44, false),
-            Self::E => (0x45, false),
-            Self::F => (0x46, false),
-            Self::G => (0x47, false),
-            Self::H => (0x48, false),
-            Self::I => (0x49, false),
-            Self::J => (0x4A, false),
-            Self::K => (0x4B, false),
-            Self::L => (0x4C, false),
-            Self::M => (0x4D, false),
-            Self::N => (0x4E, false),
-            Self::O => (0x4F, false),
-            Self::P => (0x50, false),
-            Self::Q => (0x51, false),
-            Self::R => (0x52, false),
-            Self::S => (0x53, false),
-            Self::T => (0x54, false),
-            Self::U => (0x55, false),
-            Self::V => (0x56, false),
-            Self::W => (0x57, false),
-            Self::X => (0x58, false),
-            Self::Y => (0x59, false),
-            Self::Z => (0x5A, false),
-            Self::Super => (0x5B, true),
-            Self::F1 => (0x70, false),
-            Self::F2 => (0x71, false),
-            Self::F3 => (0x72, false),
-            Self::F4 => (0x73, false),
-            Self::F5 => (0x74, false),
-            Self::F6 => (0x75, false),
-            Self::F7 => (0x76, false),
-            Self::F8 => (0x77, false),
-            Self::F9 => (0x78, false),
-            Self::F10 => (0x79, false),
-            Self::F11 => (0x7A, false),
-            Self::F12 => (0x7B, false),
-            Self::VolumeMute => (0xAD, true),
-            Self::VolumeDown => (0xAE, true),
-            Self::VolumeUp => (0xAF, true),
-            Self::MediaNext => (0xB0, true),
-            Self::MediaPrev => (0xB1, true),
-            Self::MediaStop => (0xB2, true),
-            Self::MediaPlayPause => (0xB3, true),
-            Self::Semicolon => (0xBA, false),
-            Self::Equal => (0xBB, false),
-            Self::Comma => (0xBC, false),
-            Self::Minus => (0xBD, false),
-            Self::Period => (0xBE, false),
-            Self::Slash => (0xBF, false),
-            Self::Grave => (0xC0, false),
-            Self::LeftBracket => (0xDB, false),
-            Self::Backslash => (0xDC, false),
-            Self::RightBracket => (0xDD, false),
-            Self::Apostrophe => (0xDE, false),
-            Self::BrightnessDown | Self::BrightnessUp => return None,
-        };
-        Some(vk)
+/// Return the exact Linux evdev keycode from `<linux/input-event-codes.h>`.
+pub fn key_code_to_evdev(code: KeyCode) -> i32 {
+    match code {
+        KeyCode::Escape => 1,
+        KeyCode::Digit1 => 2,
+        KeyCode::Digit2 => 3,
+        KeyCode::Digit3 => 4,
+        KeyCode::Digit4 => 5,
+        KeyCode::Digit5 => 6,
+        KeyCode::Digit6 => 7,
+        KeyCode::Digit7 => 8,
+        KeyCode::Digit8 => 9,
+        KeyCode::Digit9 => 10,
+        KeyCode::Digit0 => 11,
+        KeyCode::Minus => 12,
+        KeyCode::Equal => 13,
+        KeyCode::Backspace => 14,
+        KeyCode::Tab => 15,
+        KeyCode::Q => 16,
+        KeyCode::W => 17,
+        KeyCode::E => 18,
+        KeyCode::R => 19,
+        KeyCode::T => 20,
+        KeyCode::Y => 21,
+        KeyCode::U => 22,
+        KeyCode::I => 23,
+        KeyCode::O => 24,
+        KeyCode::P => 25,
+        KeyCode::LeftBracket => 26,
+        KeyCode::RightBracket => 27,
+        KeyCode::Enter => 28,
+        KeyCode::Ctrl => 29,
+        KeyCode::A => 30,
+        KeyCode::S => 31,
+        KeyCode::D => 32,
+        KeyCode::F => 33,
+        KeyCode::G => 34,
+        KeyCode::H => 35,
+        KeyCode::J => 36,
+        KeyCode::K => 37,
+        KeyCode::L => 38,
+        KeyCode::Semicolon => 39,
+        KeyCode::Apostrophe => 40,
+        KeyCode::Grave => 41,
+        KeyCode::Shift => 42,
+        KeyCode::Backslash => 43,
+        KeyCode::Z => 44,
+        KeyCode::X => 45,
+        KeyCode::C => 46,
+        KeyCode::V => 47,
+        KeyCode::B => 48,
+        KeyCode::N => 49,
+        KeyCode::M => 50,
+        KeyCode::Comma => 51,
+        KeyCode::Period => 52,
+        KeyCode::Slash => 53,
+        KeyCode::Alt => 56,
+        KeyCode::Space => 57,
+        KeyCode::F1 => 59,
+        KeyCode::F2 => 60,
+        KeyCode::F3 => 61,
+        KeyCode::F4 => 62,
+        KeyCode::F5 => 63,
+        KeyCode::F6 => 64,
+        KeyCode::F7 => 65,
+        KeyCode::F8 => 66,
+        KeyCode::F9 => 67,
+        KeyCode::F10 => 68,
+        KeyCode::F11 => 87,
+        KeyCode::F12 => 88,
+        KeyCode::Home => 102,
+        KeyCode::Up => 103,
+        KeyCode::PageUp => 104,
+        KeyCode::Left => 105,
+        KeyCode::Right => 106,
+        KeyCode::End => 107,
+        KeyCode::Down => 108,
+        KeyCode::PageDown => 109,
+        KeyCode::Insert => 110,
+        KeyCode::Delete => 111,
+        KeyCode::PrintScreen => 99,
+        KeyCode::VolumeMute => 113,
+        KeyCode::VolumeDown => 114,
+        KeyCode::VolumeUp => 115,
+        KeyCode::Super => 125,
+        KeyCode::MediaNext => 163,
+        KeyCode::MediaPlayPause => 164,
+        KeyCode::MediaPrev => 165,
+        KeyCode::MediaStop => 166,
+        KeyCode::BrightnessDown => 224,
+        KeyCode::BrightnessUp => 225,
     }
 }
 
-/// Validated keyboard shortcut combination consisting of zero or more unique modifiers
-/// and a single primary key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyCombo {
-    pub modifiers: Vec<KeyCode>,
-    pub key: KeyCode,
-}
-
-impl KeyCombo {
-    /// Construct a validated [`KeyCombo`].
-    ///
-    /// Rejects non-modifier keys in `modifiers`, duplicate modifiers, and `key` appearing in `modifiers`.
-    pub fn new(modifiers: Vec<KeyCode>, key: KeyCode) -> Result<Self> {
-        let mut seen = HashSet::with_capacity(modifiers.len());
-        for &m in &modifiers {
-            if !m.is_modifier() {
-                bail!("non-modifier key '{}' cannot appear in modifiers", m.canonical_name());
-            }
-            if !seen.insert(m) {
-                bail!("duplicate modifier key '{}'", m.canonical_name());
-            }
-            if m == key {
-                bail!("primary key '{}' must not also appear in modifiers", key.canonical_name());
-            }
-        }
-        Ok(Self { modifiers, key })
-    }
-
-    /// Parse a key combo string such as `"Ctrl+Shift+V"`, `"shift+insert"`, `"  alt + tab "`, or `"Enter"`.
-    pub fn parse(raw: &str) -> Result<Self> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            bail!("key combo must not be empty");
-        }
-
-        let mut tokens = Vec::new();
-        for segment in trimmed.split('+') {
-            let tok_raw = segment.trim();
-            if tok_raw.is_empty() {
-                bail!("key combo '{trimmed}' contains an empty key segment");
-            }
-            let code = KeyCode::parse(tok_raw)
-                .with_context(|| format!("unknown key '{tok_raw}' in key combo '{trimmed}'"))?;
-            tokens.push(code);
-        }
-
-        if tokens.len() == 1 {
-            return Ok(Self {
-                modifiers: Vec::new(),
-                key: tokens[0],
-            });
-        }
-
-        let mut modifiers = Vec::new();
-        let mut non_modifiers = Vec::new();
-        let mut seen_mods = HashSet::new();
-
-        for tok in tokens {
-            if tok.is_modifier() {
-                if !seen_mods.insert(tok) {
-                    bail!(
-                        "duplicate modifier key '{}' in key combo '{trimmed}'",
-                        tok.canonical_name()
-                    );
-                }
-                modifiers.push(tok);
-            } else {
-                non_modifiers.push(tok);
-            }
-        }
-
-        match non_modifiers.len() {
-            1 => Self::new(modifiers, non_modifiers[0]),
-            0 => bail!("key combo '{trimmed}' must contain a primary non-modifier key"),
-            _ => bail!("key combo '{trimmed}' must contain at most one non-modifier key"),
-        }
-    }
-
-    /// Format this combo using canonical key names joined by `"+"`.
-    pub fn canonical_string(&self) -> String {
-        let mut parts: Vec<&'static str> = self
-            .modifiers
-            .iter()
-            .map(|k| k.canonical_name())
-            .collect();
-        parts.push(self.key.canonical_name());
-        parts.join("+")
-    }
+/// Return the OS-independent Win32 virtual-key code and `is_extended` flag, or `None` if
+/// the key has no standard Win32 `SendInput` virtual-key mapping.
+pub fn key_code_to_win32_vk(code: KeyCode) -> Option<(u16, bool)> {
+    let vk = match code {
+        KeyCode::Backspace => (0x08, false),
+        KeyCode::Tab => (0x09, false),
+        KeyCode::Enter => (0x0D, false),
+        KeyCode::Shift => (0x10, false),
+        KeyCode::Ctrl => (0x11, false),
+        KeyCode::Alt => (0x12, false),
+        KeyCode::Escape => (0x1B, false),
+        KeyCode::Space => (0x20, false),
+        KeyCode::PageUp => (0x21, true),
+        KeyCode::PageDown => (0x22, true),
+        KeyCode::End => (0x23, true),
+        KeyCode::Home => (0x24, true),
+        KeyCode::Left => (0x25, true),
+        KeyCode::Up => (0x26, true),
+        KeyCode::Right => (0x27, true),
+        KeyCode::Down => (0x28, true),
+        KeyCode::PrintScreen => (0x2C, true),
+        KeyCode::Insert => (0x2D, true),
+        KeyCode::Delete => (0x2E, true),
+        KeyCode::Digit0 => (0x30, false),
+        KeyCode::Digit1 => (0x31, false),
+        KeyCode::Digit2 => (0x32, false),
+        KeyCode::Digit3 => (0x33, false),
+        KeyCode::Digit4 => (0x34, false),
+        KeyCode::Digit5 => (0x35, false),
+        KeyCode::Digit6 => (0x36, false),
+        KeyCode::Digit7 => (0x37, false),
+        KeyCode::Digit8 => (0x38, false),
+        KeyCode::Digit9 => (0x39, false),
+        KeyCode::A => (0x41, false),
+        KeyCode::B => (0x42, false),
+        KeyCode::C => (0x43, false),
+        KeyCode::D => (0x44, false),
+        KeyCode::E => (0x45, false),
+        KeyCode::F => (0x46, false),
+        KeyCode::G => (0x47, false),
+        KeyCode::H => (0x48, false),
+        KeyCode::I => (0x49, false),
+        KeyCode::J => (0x4A, false),
+        KeyCode::K => (0x4B, false),
+        KeyCode::L => (0x4C, false),
+        KeyCode::M => (0x4D, false),
+        KeyCode::N => (0x4E, false),
+        KeyCode::O => (0x4F, false),
+        KeyCode::P => (0x50, false),
+        KeyCode::Q => (0x51, false),
+        KeyCode::R => (0x52, false),
+        KeyCode::S => (0x53, false),
+        KeyCode::T => (0x54, false),
+        KeyCode::U => (0x55, false),
+        KeyCode::V => (0x56, false),
+        KeyCode::W => (0x57, false),
+        KeyCode::X => (0x58, false),
+        KeyCode::Y => (0x59, false),
+        KeyCode::Z => (0x5A, false),
+        KeyCode::Super => (0x5B, true),
+        KeyCode::F1 => (0x70, false),
+        KeyCode::F2 => (0x71, false),
+        KeyCode::F3 => (0x72, false),
+        KeyCode::F4 => (0x73, false),
+        KeyCode::F5 => (0x74, false),
+        KeyCode::F6 => (0x75, false),
+        KeyCode::F7 => (0x76, false),
+        KeyCode::F8 => (0x77, false),
+        KeyCode::F9 => (0x78, false),
+        KeyCode::F10 => (0x79, false),
+        KeyCode::F11 => (0x7A, false),
+        KeyCode::F12 => (0x7B, false),
+        KeyCode::VolumeMute => (0xAD, true),
+        KeyCode::VolumeDown => (0xAE, true),
+        KeyCode::VolumeUp => (0xAF, true),
+        KeyCode::MediaNext => (0xB0, true),
+        KeyCode::MediaPrev => (0xB1, true),
+        KeyCode::MediaStop => (0xB2, true),
+        KeyCode::MediaPlayPause => (0xB3, true),
+        KeyCode::Semicolon => (0xBA, false),
+        KeyCode::Equal => (0xBB, false),
+        KeyCode::Comma => (0xBC, false),
+        KeyCode::Minus => (0xBD, false),
+        KeyCode::Period => (0xBE, false),
+        KeyCode::Slash => (0xBF, false),
+        KeyCode::Grave => (0xC0, false),
+        KeyCode::LeftBracket => (0xDB, false),
+        KeyCode::Backslash => (0xDC, false),
+        KeyCode::RightBracket => (0xDD, false),
+        KeyCode::Apostrophe => (0xDE, false),
+        KeyCode::BrightnessDown | KeyCode::BrightnessUp => return None,
+    };
+    Some(vk)
 }
 
 /// Safely inject a key chord using the supplied `send_key(key, pressed)` callback.
@@ -712,107 +259,33 @@ where
 
 #[cfg(test)]
 mod tests {
+    use anyhow::bail;
+
     use super::*;
 
     #[test]
-    fn paste_shortcut_parse_and_to_key_combo() {
-        assert_eq!(PasteShortcut::default(), PasteShortcut::CtrlV);
-        assert_eq!(PasteShortcut::parse("ctrl_v"), Some(PasteShortcut::CtrlV));
-        assert_eq!(PasteShortcut::parse(" CTRL+V "), Some(PasteShortcut::CtrlV));
-        assert_eq!(
-            PasteShortcut::parse("ctrl_shift_v"),
-            Some(PasteShortcut::CtrlShiftV)
-        );
-        assert_eq!(
-            PasteShortcut::parse("Ctrl+Shift+V"),
-            Some(PasteShortcut::CtrlShiftV)
-        );
-        assert_eq!(
-            PasteShortcut::parse("shift_insert"),
-            Some(PasteShortcut::ShiftInsert)
-        );
-        assert_eq!(
-            PasteShortcut::parse(" Shift+Insert "),
-            Some(PasteShortcut::ShiftInsert)
-        );
-        assert_eq!(PasteShortcut::parse("alt+v"), None);
-        assert_eq!(PasteShortcut::parse(""), None);
-
-        assert_eq!(
-            PasteShortcut::CtrlV.to_key_combo().canonical_string(),
-            "Ctrl+V"
-        );
-        assert_eq!(
-            PasteShortcut::CtrlShiftV.to_key_combo().canonical_string(),
-            "Ctrl+Shift+V"
-        );
-        assert_eq!(
-            PasteShortcut::ShiftInsert.to_key_combo().canonical_string(),
-            "Shift+Insert"
-        );
-    }
-
-    #[test]
-    fn keycode_parse_aliases_and_invalid() {
-        assert_eq!(KeyCode::parse(" control "), Some(KeyCode::Ctrl));
-        assert_eq!(KeyCode::parse("LCTRL"), Some(KeyCode::Ctrl));
-        assert_eq!(KeyCode::parse("lshift"), Some(KeyCode::Shift));
-        assert_eq!(KeyCode::parse("Option"), Some(KeyCode::Alt));
-        assert_eq!(KeyCode::parse("lalt"), Some(KeyCode::Alt));
-        for alias in ["meta", "win", "super", "cmd", "command", "gui"] {
-            assert_eq!(KeyCode::parse(alias), Some(KeyCode::Super));
-        }
-        assert_eq!(KeyCode::parse("return"), Some(KeyCode::Enter));
-        assert_eq!(KeyCode::parse("esc"), Some(KeyCode::Escape));
-        assert_eq!(KeyCode::parse("del"), Some(KeyCode::Delete));
-        assert_eq!(KeyCode::parse("ins"), Some(KeyCode::Insert));
-        assert_eq!(KeyCode::parse("pgup"), Some(KeyCode::PageUp));
-        assert_eq!(KeyCode::parse("pgdn"), Some(KeyCode::PageDown));
-        assert_eq!(KeyCode::parse("arrowup"), Some(KeyCode::Up));
-        assert_eq!(KeyCode::parse("arrowdown"), Some(KeyCode::Down));
-        assert_eq!(KeyCode::parse("arrowleft"), Some(KeyCode::Left));
-        assert_eq!(KeyCode::parse("arrowright"), Some(KeyCode::Right));
-        assert_eq!(KeyCode::parse("0"), Some(KeyCode::Digit0));
-        assert_eq!(KeyCode::parse("9"), Some(KeyCode::Digit9));
-        assert_eq!(KeyCode::parse("f12"), Some(KeyCode::F12));
-        assert_eq!(KeyCode::parse("-"), Some(KeyCode::Minus));
-        assert_eq!(KeyCode::parse("="), Some(KeyCode::Equal));
-        assert_eq!(KeyCode::parse("["), Some(KeyCode::LeftBracket));
-        assert_eq!(KeyCode::parse("]"), Some(KeyCode::RightBracket));
-        assert_eq!(KeyCode::parse("\\"), Some(KeyCode::Backslash));
-        assert_eq!(KeyCode::parse(";"), Some(KeyCode::Semicolon));
-        assert_eq!(KeyCode::parse("'"), Some(KeyCode::Apostrophe));
-        assert_eq!(KeyCode::parse("`"), Some(KeyCode::Grave));
-        assert_eq!(KeyCode::parse(","), Some(KeyCode::Comma));
-        assert_eq!(KeyCode::parse("."), Some(KeyCode::Period));
-        assert_eq!(KeyCode::parse("/"), Some(KeyCode::Slash));
-        assert_eq!(KeyCode::parse("UnknownKey"), None);
-        assert_eq!(KeyCode::parse(""), None);
-    }
-
-    #[test]
     fn keycode_evdev_and_win32_mappings() {
-        assert_eq!(KeyCode::Ctrl.to_evdev_keycode(), 29);
-        assert_eq!(KeyCode::Shift.to_evdev_keycode(), 42);
-        assert_eq!(KeyCode::V.to_evdev_keycode(), 47);
-        assert_eq!(KeyCode::Insert.to_evdev_keycode(), 110);
-        assert_eq!(KeyCode::Enter.to_evdev_keycode(), 28);
-        assert_eq!(KeyCode::Super.to_evdev_keycode(), 125);
-        assert_eq!(KeyCode::Escape.to_evdev_keycode(), 1);
-        assert_eq!(KeyCode::F12.to_evdev_keycode(), 88);
-        assert_eq!(KeyCode::Delete.to_evdev_keycode(), 111);
+        assert_eq!(key_code_to_evdev(KeyCode::Ctrl), 29);
+        assert_eq!(key_code_to_evdev(KeyCode::Shift), 42);
+        assert_eq!(key_code_to_evdev(KeyCode::V), 47);
+        assert_eq!(key_code_to_evdev(KeyCode::Insert), 110);
+        assert_eq!(key_code_to_evdev(KeyCode::Enter), 28);
+        assert_eq!(key_code_to_evdev(KeyCode::Super), 125);
+        assert_eq!(key_code_to_evdev(KeyCode::Escape), 1);
+        assert_eq!(key_code_to_evdev(KeyCode::F12), 88);
+        assert_eq!(key_code_to_evdev(KeyCode::Delete), 111);
 
-        assert_eq!(KeyCode::Insert.to_win32_vk(), Some((0x2D, true)));
-        assert_eq!(KeyCode::Up.to_win32_vk(), Some((0x26, true)));
-        assert_eq!(KeyCode::Super.to_win32_vk(), Some((0x5B, true)));
-        assert_eq!(KeyCode::A.to_win32_vk(), Some((0x41, false)));
-        assert_eq!(KeyCode::Ctrl.to_win32_vk(), Some((0x11, false)));
-        assert_eq!(KeyCode::Enter.to_win32_vk(), Some((0x0D, false)));
-        assert_eq!(KeyCode::Slash.to_win32_vk(), Some((0xBF, false)));
+        assert_eq!(key_code_to_win32_vk(KeyCode::Insert), Some((0x2D, true)));
+        assert_eq!(key_code_to_win32_vk(KeyCode::Up), Some((0x26, true)));
+        assert_eq!(key_code_to_win32_vk(KeyCode::Super), Some((0x5B, true)));
+        assert_eq!(key_code_to_win32_vk(KeyCode::A), Some((0x41, false)));
+        assert_eq!(key_code_to_win32_vk(KeyCode::Ctrl), Some((0x11, false)));
+        assert_eq!(key_code_to_win32_vk(KeyCode::Enter), Some((0x0D, false)));
+        assert_eq!(key_code_to_win32_vk(KeyCode::Slash), Some((0xBF, false)));
     }
 
     #[test]
-    fn hardware_and_media_keys_parse_and_map() {
+    fn hardware_and_media_keys_map() {
         let cases = [
             ("mute", KeyCode::VolumeMute, "VolumeMute", 113, Some((0xAD, true))),
             ("VolumeMute", KeyCode::VolumeMute, "VolumeMute", 113, Some((0xAD, true))),
@@ -830,48 +303,9 @@ mod tests {
             let parsed = KeyCode::parse(alias).unwrap();
             assert_eq!(parsed, expected_code, "alias={alias}");
             assert_eq!(parsed.canonical_name(), canonical);
-            assert_eq!(parsed.to_evdev_keycode(), evdev);
-            assert_eq!(parsed.to_win32_vk(), win32);
+            assert_eq!(key_code_to_evdev(parsed), evdev);
+            assert_eq!(key_code_to_win32_vk(parsed), win32);
         }
-    }
-
-    #[test]
-    fn key_combo_parse_valid_and_invalid() {
-        let valid_cases = [
-            ("Ctrl+Shift+V", "Ctrl+Shift+V"),
-            ("shift+insert", "Shift+Insert"),
-            ("  alt + tab ", "Alt+Tab"),
-            ("Enter", "Enter"),
-            ("Super", "Super"),
-            ("F12", "F12"),
-            ("Ctrl+/", "Ctrl+/"),
-        ];
-        for (input, expected) in valid_cases {
-            let parsed = KeyCombo::parse(input).unwrap();
-            assert_eq!(parsed.canonical_string(), expected);
-        }
-
-        let invalid_cases = [
-            "",
-            "   ",
-            "+C",
-            "Ctrl+",
-            "Ctrl++C",
-            "Ctrl+Alt",
-            "Ctrl+A+B",
-            "Ctrl+Ctrl+C",
-            "UnknownKey",
-        ];
-        for input in invalid_cases {
-            assert!(
-                KeyCombo::parse(input).is_err(),
-                "expected error for {input:?}"
-            );
-        }
-
-        assert!(KeyCombo::new(vec![KeyCode::A], KeyCode::B).is_err());
-        assert!(KeyCombo::new(vec![KeyCode::Ctrl, KeyCode::Ctrl], KeyCode::C).is_err());
-        assert!(KeyCombo::new(vec![KeyCode::Ctrl], KeyCode::Ctrl).is_err());
     }
 
     #[test]

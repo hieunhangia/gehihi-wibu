@@ -1,6 +1,6 @@
 use agent_tools::{BuiltinToolsConfig, ToolEnableConfig};
 use anyhow::{Result, bail};
-use desktop_io::control::InstalledAppInfo;
+use platform_ports::InstalledAppInfo;
 use gemini_live::client::{DEFAULT_GEMINI_WS_URL, GeminiSessionConfig};
 use gemini_live::protocol::{MediaResolution, ThinkingLevel};
 use live_session::{

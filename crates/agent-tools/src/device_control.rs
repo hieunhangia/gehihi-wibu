@@ -7,9 +7,8 @@ use crate::verification::{
     DEFAULT_INPUT_SETTLE_DELAY, POST_ACTION_FRAME_JPEG_QUALITY, POST_ACTION_FRAME_MAX_DIMENSION,
     apply_verification, capture_snapshot_best_effort, verify_post_action,
 };
-use desktop_io::control::{
+use platform_ports::{
     ClickNodeTarget, DeviceControlPort, DeviceNavAction, ScreenSnapshotPort, SettingsTarget,
-    create_platform_device_control,
 };
 use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
@@ -78,10 +77,6 @@ impl DeviceControlTool {
             snapshot: None,
             settle_delay: DEFAULT_INPUT_SETTLE_DELAY,
         }
-    }
-
-    pub fn platform_default() -> Self {
-        Self::new(create_platform_device_control())
     }
 
     pub fn with_snapshot(mut self, snapshot: Arc<dyn ScreenSnapshotPort>) -> Self {
@@ -530,7 +525,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use anyhow::bail;
-    use desktop_io::control::{
+    use platform_ports::{
         ClickNodeResult, InstalledAppInfo, LaunchedAppInfo, ScreenSnapshot, UiBounds, UiNodeInfo,
         UiTreeSnapshot,
     };

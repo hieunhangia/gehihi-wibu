@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use desktop_io::control::{MediaAction, SystemControlPort, create_platform_system_control};
+use desktop_io::control::create_platform_system_control;
+use platform_ports::{MediaAction, SystemControlPort};
 use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
 
@@ -268,7 +269,7 @@ mod tests {
     use std::sync::Mutex;
 
     use anyhow::bail;
-    use desktop_io::control::{
+    use platform_ports::{
         BatteryInfo, BrightnessInfo, ConnectivityInfo, SystemStatus, VolumeInfo,
     };
 

@@ -5,8 +5,7 @@ use image::RgbImage;
 use image::imageops::{FilterType, resize};
 
 use crate::screen::frame::compute_scaled_dimensions;
-
-use super::{NormalizedPoint, ScreenSnapshot};
+use platform_ports::{NormalizedPoint, ScreenSnapshot};
 
 pub const DEFAULT_PIXEL_CHANNEL_DELTA: u8 = 20;
 pub const DEFAULT_GLOBAL_CHANGE_THRESHOLD: f64 = 0.005;

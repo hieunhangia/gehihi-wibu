@@ -1,6 +1,5 @@
 //! OS-independent pointer control, on-demand screen snapshots, and unified desktop control ports.
 
-pub mod device;
 pub mod sys_ctrl;
 pub mod verify;
 #[cfg(target_os = "linux")]
@@ -10,15 +9,7 @@ pub mod wayland_pw;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
-pub use device::{
-    ClickNodeResult, ClickNodeTarget, DeviceControlPort, DeviceNavAction, InstalledAppInfo,
-    LaunchedAppInfo, SettingsTarget, UiBounds, UiNodeInfo, UiTreeSnapshot,
-    create_platform_device_control,
-};
-pub use sys_ctrl::{
-    BatteryInfo, BrightnessInfo, ConnectivityInfo, MediaAction, SystemControlPort, SystemStatus,
-    VolumeInfo, clamp_delta_percent, create_platform_system_control,
-};
+pub use sys_ctrl::create_platform_system_control;
 pub use verify::{
     DEFAULT_GLOBAL_CHANGE_THRESHOLD, DEFAULT_LOCAL_CHANGE_THRESHOLD, DEFAULT_PIXEL_CHANNEL_DELTA,
     DEFAULT_ROI_HALF_EXTENT, VisualDiff, compare_snapshots, compute_snapshot_fingerprint,
@@ -28,106 +19,33 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use bytes::Bytes;
-
-use crate::typing::{ClipboardPort, KeyboardPort, TextTyper};
+use platform_ports::{
+    ClipboardPort, KeyboardPort, MouseButton, NormalizedPoint, PointerPort, ScreenSnapshotPort,
+    ScrollDirection, TextTyper,
+};
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-use crate::typing::{KeyCombo, PasteShortcut, TypeTextResult, validate_printable_text};
+use platform_ports::{
+    KeyCombo, PasteShortcut, ScreenSnapshot, TypeTextResult, validate_printable_text,
+    validate_scroll_ticks,
+};
 
-pub const DEFAULT_VLM_MAX_DIMENSION: u32 = 1280;
-pub const DEFAULT_VLM_JPEG_QUALITY: u8 = 85;
-pub const MAX_SCROLL_TICKS: u32 = 20;
 pub const DEFAULT_DRAG_STEPS: usize = 12;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MouseButton {
-    #[default]
-    Left,
-    Right,
-    Middle,
-}
-
-impl MouseButton {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "left" => Some(Self::Left),
-            "right" => Some(Self::Right),
-            "middle" => Some(Self::Middle),
-            _ => None,
-        }
-    }
-
-    pub fn canonical_name(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Middle => "middle",
-        }
-    }
-
-    pub fn to_evdev_button(self) -> i32 {
-        match self {
-            Self::Left => 0x110,
-            Self::Right => 0x111,
-            Self::Middle => 0x112,
-        }
+pub fn mouse_button_to_evdev(button: MouseButton) -> i32 {
+    match button {
+        MouseButton::Left => 0x110,
+        MouseButton::Right => 0x111,
+        MouseButton::Middle => 0x112,
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScrollDirection {
-    Up,
-    Down,
-    Left,
-    Right,
-}
-
-impl ScrollDirection {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "up" => Some(Self::Up),
-            "down" => Some(Self::Down),
-            "left" => Some(Self::Left),
-            "right" => Some(Self::Right),
-            _ => None,
-        }
-    }
-
-    pub fn canonical_name(self) -> &'static str {
-        match self {
-            Self::Up => "up",
-            Self::Down => "down",
-            Self::Left => "left",
-            Self::Right => "right",
-        }
-    }
-
-    pub fn to_win32_wheel(self, ticks: u32) -> (bool, i32) {
-        let delta = ticks as i32 * 120;
-        match self {
-            Self::Up => (false, delta),
-            Self::Down => (false, -delta),
-            Self::Left => (true, -delta),
-            Self::Right => (true, delta),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct NormalizedPoint {
-    pub x: f64,
-    pub y: f64,
-}
-
-impl NormalizedPoint {
-    pub fn new(x: f64, y: f64) -> Result<Self> {
-        if !x.is_finite() || !y.is_finite() {
-            bail!("normalized coordinates must be finite (got x={x}, y={y})");
-        }
-        if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
-            bail!("normalized coordinates must be within 0.0..=1.0 (got x={x}, y={y})");
-        }
-        Ok(Self { x, y })
+pub fn scroll_direction_to_win32_wheel(dir: ScrollDirection, ticks: u32) -> (bool, i32) {
+    let delta = ticks as i32 * 120;
+    match dir {
+        ScrollDirection::Up => (false, delta),
+        ScrollDirection::Down => (false, -delta),
+        ScrollDirection::Left => (true, -delta),
+        ScrollDirection::Right => (true, delta),
     }
 }
 
@@ -137,23 +55,6 @@ pub struct ScreenRect {
     pub y: i32,
     pub width: u32,
     pub height: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScreenSnapshot {
-    pub mime_type: &'static str,
-    pub data: Bytes,
-    pub width: u32,
-    pub height: u32,
-    pub source_width: u32,
-    pub source_height: u32,
-}
-
-pub fn validate_scroll_ticks(ticks: u32) -> Result<u32> {
-    if !(1..=MAX_SCROLL_TICKS).contains(&ticks) {
-        bail!("scroll ticks must be in 1..={MAX_SCROLL_TICKS} (got {ticks})");
-    }
-    Ok(ticks)
 }
 
 /// Compute the exact bounding union of one or more non-empty monitor rectangles
@@ -334,21 +235,6 @@ where
     Ok(())
 }
 
-pub trait PointerPort: Send + Sync {
-    fn click(&self, point: NormalizedPoint, button: MouseButton, double_click: bool) -> Result<()>;
-    fn scroll(
-        &self,
-        point: Option<NormalizedPoint>,
-        direction: ScrollDirection,
-        ticks: u32,
-    ) -> Result<()>;
-    fn drag(&self, from: NormalizedPoint, to: NormalizedPoint, button: MouseButton) -> Result<()>;
-}
-
-pub trait ScreenSnapshotPort: Send + Sync {
-    fn capture_snapshot(&self, max_dimension: u32, jpeg_quality: u8) -> Result<ScreenSnapshot>;
-}
-
 #[derive(Clone)]
 pub struct DesktopControlPorts {
     pub typer: Arc<dyn TextTyper>,
@@ -477,65 +363,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mouse_button_parse_canonical_and_evdev() {
-        assert_eq!(MouseButton::parse("left"), Some(MouseButton::Left));
-        assert_eq!(MouseButton::parse(" RIGHT "), Some(MouseButton::Right));
-        assert_eq!(MouseButton::parse("Middle"), Some(MouseButton::Middle));
-        assert_eq!(MouseButton::parse("extra"), None);
-        assert_eq!(MouseButton::parse(""), None);
-
-        assert_eq!(MouseButton::Left.canonical_name(), "left");
-        assert_eq!(MouseButton::Right.canonical_name(), "right");
-        assert_eq!(MouseButton::Middle.canonical_name(), "middle");
-
-        assert_eq!(MouseButton::Left.to_evdev_button(), 272);
-        assert_eq!(MouseButton::Right.to_evdev_button(), 273);
-        assert_eq!(MouseButton::Middle.to_evdev_button(), 274);
+    fn mouse_button_evdev_mapping() {
+        assert_eq!(mouse_button_to_evdev(MouseButton::Left), 272);
+        assert_eq!(mouse_button_to_evdev(MouseButton::Right), 273);
+        assert_eq!(mouse_button_to_evdev(MouseButton::Middle), 274);
     }
 
     #[test]
-    fn scroll_direction_parse_and_mappings() {
-        assert_eq!(ScrollDirection::parse("up"), Some(ScrollDirection::Up));
+    fn scroll_direction_win32_wheel_mapping() {
         assert_eq!(
-            ScrollDirection::parse(" Down "),
-            Some(ScrollDirection::Down)
-        );
-        assert_eq!(ScrollDirection::parse("LEFT"), Some(ScrollDirection::Left));
-        assert_eq!(
-            ScrollDirection::parse("right"),
-            Some(ScrollDirection::Right)
-        );
-        assert_eq!(ScrollDirection::parse("diagonal"), None);
-
-        assert_eq!(ScrollDirection::Up.to_win32_wheel(2), (false, 240));
-        assert_eq!(ScrollDirection::Down.to_win32_wheel(2), (false, -240));
-        assert_eq!(ScrollDirection::Left.to_win32_wheel(3), (true, -360));
-        assert_eq!(ScrollDirection::Right.to_win32_wheel(3), (true, 360));
-    }
-
-    #[test]
-    fn normalized_point_bounds_and_nan() {
-        assert_eq!(
-            NormalizedPoint::new(0.0, 0.0).unwrap(),
-            NormalizedPoint { x: 0.0, y: 0.0 }
+            scroll_direction_to_win32_wheel(ScrollDirection::Up, 2),
+            (false, 240)
         );
         assert_eq!(
-            NormalizedPoint::new(1.0, 1.0).unwrap(),
-            NormalizedPoint { x: 1.0, y: 1.0 }
+            scroll_direction_to_win32_wheel(ScrollDirection::Down, 2),
+            (false, -240)
         );
-        assert!(NormalizedPoint::new(-0.01, 0.5).is_err());
-        assert!(NormalizedPoint::new(0.5, 1.01).is_err());
-        assert!(NormalizedPoint::new(f64::NAN, 0.5).is_err());
-        assert!(NormalizedPoint::new(0.5, f64::INFINITY).is_err());
-        assert!(NormalizedPoint::new(f64::NEG_INFINITY, 0.5).is_err());
-    }
-
-    #[test]
-    fn validate_scroll_ticks_bounds() {
-        assert!(validate_scroll_ticks(0).is_err());
-        assert_eq!(validate_scroll_ticks(1).unwrap(), 1);
-        assert_eq!(validate_scroll_ticks(MAX_SCROLL_TICKS).unwrap(), 20);
-        assert!(validate_scroll_ticks(MAX_SCROLL_TICKS + 1).is_err());
+        assert_eq!(
+            scroll_direction_to_win32_wheel(ScrollDirection::Left, 3),
+            (true, -360)
+        );
+        assert_eq!(
+            scroll_direction_to_win32_wheel(ScrollDirection::Right, 3),
+            (true, 360)
+        );
     }
 
     #[test]

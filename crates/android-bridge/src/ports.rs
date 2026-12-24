@@ -5,15 +5,12 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
-use desktop_io::control::{
-    BrightnessInfo, ClickNodeResult, ClickNodeTarget, DesktopControlPorts, DeviceControlPort,
-    DeviceNavAction, InstalledAppInfo, LaunchedAppInfo, MediaAction, MouseButton, NormalizedPoint,
-    PointerPort, ScreenSnapshot, ScreenSnapshotPort, ScrollDirection, SettingsTarget,
-    SystemControlPort, SystemStatus, UiTreeSnapshot, VolumeInfo, validate_scroll_ticks,
-};
-use desktop_io::typing::{
-    ClipboardPort, KeyCombo, KeyboardPort, PasteShortcut, TextTyper, TypeTextResult,
-    validate_printable_text,
+use platform_ports::{
+    BrightnessInfo, ClickNodeResult, ClickNodeTarget, ClipboardPort, DeviceControlPort,
+    DeviceNavAction, InstalledAppInfo, KeyCombo, KeyboardPort, LaunchedAppInfo, MediaAction,
+    MouseButton, NormalizedPoint, PasteShortcut, PointerPort, ScreenSnapshot, ScreenSnapshotPort,
+    ScrollDirection, SettingsTarget, SystemControlPort, SystemStatus, TextTyper, TypeTextResult,
+    UiTreeSnapshot, VolumeInfo, validate_printable_text, validate_scroll_ticks,
 };
 use live_session::normalize_video_mime_type;
 use live_session::tool::BoxFuture;
@@ -296,13 +293,11 @@ impl ScreenGrounder for AndroidPlatformAdapter {
 pub fn build_platform_ports(host: Arc<dyn HostBridge>, enable_local_vlm: bool) -> PlatformToolPorts {
     let adapter = Arc::new(AndroidPlatformAdapter::new(host));
     PlatformToolPorts {
-        control: Some(DesktopControlPorts {
-            typer: Arc::clone(&adapter) as Arc<dyn TextTyper>,
-            keyboard: Arc::clone(&adapter) as Arc<dyn KeyboardPort>,
-            clipboard: Arc::clone(&adapter) as Arc<dyn ClipboardPort>,
-            pointer: Arc::clone(&adapter) as Arc<dyn PointerPort>,
-            snapshot: Arc::clone(&adapter) as Arc<dyn ScreenSnapshotPort>,
-        }),
+        typer: Some(Arc::clone(&adapter) as Arc<dyn TextTyper>),
+        keyboard: Some(Arc::clone(&adapter) as Arc<dyn KeyboardPort>),
+        clipboard: Some(Arc::clone(&adapter) as Arc<dyn ClipboardPort>),
+        pointer: Some(Arc::clone(&adapter) as Arc<dyn PointerPort>),
+        snapshot: Some(Arc::clone(&adapter) as Arc<dyn ScreenSnapshotPort>),
         system_control: Some(Arc::clone(&adapter) as Arc<dyn SystemControlPort>),
         device_control: Some(Arc::clone(&adapter) as Arc<dyn DeviceControlPort>),
         grounder: if enable_local_vlm {

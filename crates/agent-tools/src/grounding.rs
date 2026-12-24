@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use desktop_io::control::{MouseButton, ScreenSnapshot};
+use platform_ports::{MouseButton, ScreenSnapshot};
 use live_session::tool::BoxFuture;
 use vlm_client::{GroundingRequest, VlmClient};
 pub use vlm_client::{GroundingPoint, GroundingResult};

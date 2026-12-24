@@ -70,9 +70,13 @@ impl Default for ToolEnableConfig {
 
 #[derive(Clone, Default)]
 pub struct PlatformToolPorts {
-    pub control: Option<desktop_io::control::DesktopControlPorts>,
-    pub system_control: Option<Arc<dyn desktop_io::control::SystemControlPort>>,
-    pub device_control: Option<Arc<dyn desktop_io::control::DeviceControlPort>>,
+    pub typer: Option<Arc<dyn platform_ports::TextTyper>>,
+    pub keyboard: Option<Arc<dyn platform_ports::KeyboardPort>>,
+    pub clipboard: Option<Arc<dyn platform_ports::ClipboardPort>>,
+    pub pointer: Option<Arc<dyn platform_ports::PointerPort>>,
+    pub snapshot: Option<Arc<dyn platform_ports::ScreenSnapshotPort>>,
+    pub system_control: Option<Arc<dyn platform_ports::SystemControlPort>>,
+    pub device_control: Option<Arc<dyn platform_ports::DeviceControlPort>>,
     pub grounder: Option<Arc<dyn ScreenGrounder>>,
 }
 
@@ -150,74 +154,144 @@ pub fn build_builtin_tools_with_ports(
         registry.register(WebSearchTool::new(client))?;
     }
     let input_lock = Arc::new(tokio::sync::Mutex::new(()));
-    let needs_control = config.enabled_tools.type_text
-        || config.enabled_tools.press_hotkey
-        || config.enabled_tools.clipboard
-        || has_click
-        || has_scroll
-        || has_drag;
-    if needs_control || config.enabled_tools.device_control {
-        let control_ports = ports
-            .control
-            .unwrap_or_else(desktop_io::control::create_platform_control_ports);
+    let mut fallback_control: Option<desktop_io::control::DesktopControlPorts> = None;
 
-        if config.enabled_tools.type_text {
-            registry.register(
-                TypeTextTool::with_exec_lock(
-                    Arc::clone(&control_ports.typer),
-                    Arc::clone(&input_lock),
-                )
-                .with_snapshot(Arc::clone(&control_ports.snapshot)),
-            )?;
-        }
-        if config.enabled_tools.press_hotkey {
-            registry.register(
-                PressHotkeyTool::with_exec_lock(
-                    Arc::clone(&control_ports.keyboard),
-                    Arc::clone(&input_lock),
-                )
-                .with_snapshot(Arc::clone(&control_ports.snapshot)),
-            )?;
-        }
-        if config.enabled_tools.clipboard {
-            registry.register(ClipboardTool::with_exec_lock(
-                Arc::clone(&control_ports.clipboard),
-                Arc::clone(&input_lock),
-            ))?;
-        }
-        if has_click && let Some(grounder) = vlm_grounder.as_ref() {
-            registry.register(ClickScreenTool::with_exec_lock(
-                Arc::clone(grounder),
-                Arc::clone(&control_ports.snapshot),
-                Arc::clone(&control_ports.pointer),
-                Arc::clone(&input_lock),
-            ))?;
-        }
-        if has_scroll {
-            registry.register(ScrollScreenTool::with_exec_lock(
-                vlm_grounder.clone(),
-                Arc::clone(&control_ports.snapshot),
-                Arc::clone(&control_ports.pointer),
-                Arc::clone(&input_lock),
-            ))?;
-        }
-        if has_drag && let Some(grounder) = vlm_grounder.as_ref() {
-            registry.register(DragScreenTool::with_exec_lock(
-                Arc::clone(grounder),
-                Arc::clone(&control_ports.snapshot),
-                Arc::clone(&control_ports.pointer),
-                Arc::clone(&input_lock),
-            ))?;
-        }
-        if config.enabled_tools.device_control {
-            let device_port = ports
-                .device_control
-                .unwrap_or_else(desktop_io::control::create_platform_device_control);
-            registry.register(
-                DeviceControlTool::with_exec_lock(device_port, Arc::clone(&input_lock))
-                    .with_snapshot(Arc::clone(&control_ports.snapshot)),
-            )?;
-        }
+    if config.enabled_tools.device_control && ports.device_control.is_none() {
+        anyhow::bail!("device_control tool requires an injected DeviceControlPort");
+    }
+
+    if config.enabled_tools.type_text {
+        let typer = ports.typer.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .typer,
+            )
+        });
+        let snapshot = ports.snapshot.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .snapshot,
+            )
+        });
+        registry.register(
+            TypeTextTool::with_exec_lock(typer, Arc::clone(&input_lock)).with_snapshot(snapshot),
+        )?;
+    }
+    if config.enabled_tools.press_hotkey {
+        let keyboard = ports.keyboard.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .keyboard,
+            )
+        });
+        let snapshot = ports.snapshot.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .snapshot,
+            )
+        });
+        registry.register(
+            PressHotkeyTool::with_exec_lock(keyboard, Arc::clone(&input_lock))
+                .with_snapshot(snapshot),
+        )?;
+    }
+    if config.enabled_tools.clipboard {
+        let clipboard = ports.clipboard.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .clipboard,
+            )
+        });
+        registry.register(ClipboardTool::with_exec_lock(
+            clipboard,
+            Arc::clone(&input_lock),
+        ))?;
+    }
+    if has_click && let Some(grounder) = vlm_grounder.as_ref() {
+        let snapshot = ports.snapshot.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .snapshot,
+            )
+        });
+        let pointer = ports.pointer.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .pointer,
+            )
+        });
+        registry.register(ClickScreenTool::with_exec_lock(
+            Arc::clone(grounder),
+            snapshot,
+            pointer,
+            Arc::clone(&input_lock),
+        ))?;
+    }
+    if has_scroll {
+        let snapshot = ports.snapshot.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .snapshot,
+            )
+        });
+        let pointer = ports.pointer.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .pointer,
+            )
+        });
+        registry.register(ScrollScreenTool::with_exec_lock(
+            vlm_grounder.clone(),
+            snapshot,
+            pointer,
+            Arc::clone(&input_lock),
+        ))?;
+    }
+    if has_drag && let Some(grounder) = vlm_grounder.as_ref() {
+        let snapshot = ports.snapshot.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .snapshot,
+            )
+        });
+        let pointer = ports.pointer.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .pointer,
+            )
+        });
+        registry.register(DragScreenTool::with_exec_lock(
+            Arc::clone(grounder),
+            snapshot,
+            pointer,
+            Arc::clone(&input_lock),
+        ))?;
+    }
+    if config.enabled_tools.device_control
+        && let Some(device_port) = ports.device_control
+    {
+        let snapshot = ports.snapshot.clone().unwrap_or_else(|| {
+            Arc::clone(
+                &fallback_control
+                    .get_or_insert_with(desktop_io::control::create_platform_control_ports)
+                    .snapshot,
+            )
+        });
+        registry.register(
+            DeviceControlTool::with_exec_lock(device_port, Arc::clone(&input_lock))
+                .with_snapshot(snapshot),
+        )?;
     }
     if config.enabled_tools.system_control {
         let sys_port = ports
@@ -629,14 +703,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn build_builtin_tools_with_ports_errors_when_device_control_enabled_without_port() {
+        let cfg = BuiltinToolsConfig {
+            enabled_tools: ToolEnableConfig {
+                web_search: false,
+                type_text: false,
+                set_avatar_state: false,
+                press_hotkey: false,
+                clipboard: false,
+                wait: false,
+                click_screen: false,
+                scroll_screen: false,
+                drag_screen: false,
+                system_control: false,
+                device_control: true,
+            },
+            ..Default::default()
+        };
+
+        let err = build_builtin_tools_with_ports(&cfg, PlatformToolPorts::default())
+            .expect_err("expected error when device_control enabled without injected port");
+        assert!(
+            err.to_string()
+                .contains("device_control tool requires an injected DeviceControlPort"),
+            "unexpected error: {err}"
+        );
+    }
+
     #[tokio::test]
     async fn build_builtin_tools_with_ports_wires_device_and_system_control() {
-        use desktop_io::control::{
-            BatteryInfo, BrightnessInfo, ConnectivityInfo, DeviceControlPort, DeviceNavAction,
-            InstalledAppInfo, LaunchedAppInfo, SettingsTarget, SystemControlPort, SystemStatus,
-            VolumeInfo,
+        use platform_ports::{
+            BatteryInfo, BrightnessInfo, ClickNodeResult, ClickNodeTarget, ConnectivityInfo,
+            DeviceControlPort, DeviceNavAction, InstalledAppInfo, LaunchedAppInfo, MediaAction,
+            ScreenSnapshot, ScreenSnapshotPort, SettingsTarget, SystemControlPort, SystemStatus,
+            UiTreeSnapshot, VolumeInfo,
         };
         use serde_json::json;
+
+        struct StubSnapshot;
+        impl ScreenSnapshotPort for StubSnapshot {
+            fn capture_snapshot(
+                &self,
+                _max_dimension: u32,
+                _jpeg_quality: u8,
+            ) -> anyhow::Result<ScreenSnapshot> {
+                Ok(ScreenSnapshot {
+                    mime_type: "image/jpeg",
+                    data: b"fake-jpg".as_slice().into(),
+                    width: 100,
+                    height: 200,
+                    source_width: 100,
+                    source_height: 200,
+                })
+            }
+        }
 
         struct StubDevice;
         impl DeviceControlPort for StubDevice {
@@ -666,8 +787,8 @@ mod tests {
                 &self,
                 _query: Option<&str>,
                 _max_nodes: usize,
-            ) -> anyhow::Result<desktop_io::control::UiTreeSnapshot> {
-                Ok(desktop_io::control::UiTreeSnapshot {
+            ) -> anyhow::Result<UiTreeSnapshot> {
+                Ok(UiTreeSnapshot {
                     snapshot_id: 1,
                     package_name: Some("com.example.stub".to_string()),
                     window_count: 1,
@@ -676,11 +797,8 @@ mod tests {
                     nodes: vec![],
                 })
             }
-            fn click_node(
-                &self,
-                target: &desktop_io::control::ClickNodeTarget,
-            ) -> anyhow::Result<desktop_io::control::ClickNodeResult> {
-                Ok(desktop_io::control::ClickNodeResult {
+            fn click_node(&self, target: &ClickNodeTarget) -> anyhow::Result<ClickNodeResult> {
+                Ok(ClickNodeResult {
                     method: "accessibility_action".to_string(),
                     node_id: target.node_id,
                     label: target.query.clone(),
@@ -725,7 +843,7 @@ mod tests {
                     backend: "stub".to_string(),
                 })
             }
-            fn media_action(&self, _action: desktop_io::control::MediaAction) -> anyhow::Result<()> {
+            fn media_action(&self, _action: MediaAction) -> anyhow::Result<()> {
                 Ok(())
             }
             fn get_system_status(&self) -> anyhow::Result<SystemStatus> {
@@ -769,10 +887,10 @@ mod tests {
         let bundle = build_builtin_tools_with_ports(
             &cfg,
             PlatformToolPorts {
-                control: None,
+                snapshot: Some(Arc::new(StubSnapshot)),
                 system_control: Some(Arc::new(StubSystem)),
                 device_control: Some(Arc::new(StubDevice)),
-                grounder: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -813,11 +931,11 @@ mod tests {
     async fn build_builtin_tools_with_ports_uses_injected_grounder_without_http_vlm() {
         use std::sync::Mutex;
 
-        use desktop_io::control::{
-            DesktopControlPorts, MouseButton, NormalizedPoint, PointerPort, ScreenSnapshot,
-            ScreenSnapshotPort, ScrollDirection,
+        use platform_ports::{
+            ClipboardPort, KeyCombo, KeyboardPort, MouseButton, NormalizedPoint, PasteShortcut,
+            PointerPort, ScreenSnapshot, ScreenSnapshotPort, ScrollDirection, TextTyper,
+            TypeTextResult,
         };
-        use desktop_io::typing::{ClipboardPort, KeyCombo, KeyboardPort, PasteShortcut, TextTyper, TypeTextResult};
         use live_session::tool::BoxFuture;
         use serde_json::json;
 
@@ -924,13 +1042,11 @@ mod tests {
         let bundle = build_builtin_tools_with_ports(
             &cfg,
             PlatformToolPorts {
-                control: Some(DesktopControlPorts {
-                    typer: Arc::clone(&io) as Arc<dyn TextTyper>,
-                    keyboard: Arc::clone(&io) as Arc<dyn KeyboardPort>,
-                    clipboard: io as Arc<dyn ClipboardPort>,
-                    pointer: Arc::clone(&pointer) as Arc<dyn PointerPort>,
-                    snapshot: Arc::new(StubSnapshot),
-                }),
+                typer: Some(Arc::clone(&io) as Arc<dyn TextTyper>),
+                keyboard: Some(Arc::clone(&io) as Arc<dyn KeyboardPort>),
+                clipboard: Some(io as Arc<dyn ClipboardPort>),
+                pointer: Some(Arc::clone(&pointer) as Arc<dyn PointerPort>),
+                snapshot: Some(Arc::new(StubSnapshot)),
                 system_control: None,
                 device_control: None,
                 grounder: Some(Arc::clone(&grounder) as Arc<dyn ScreenGrounder>),

@@ -13,7 +13,7 @@ use reis::event::{DeviceCapability, EiEvent};
 use reis::tokio::EiConvertEventStream;
 
 #[cfg(feature = "control")]
-use crate::control::{NormalizedPoint, ScrollDirection};
+use platform_ports::{NormalizedPoint, ScrollDirection};
 
 const EIS_CLIENT_NAME: &str = "gehihi-wibu";
 

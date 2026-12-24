@@ -8,6 +8,7 @@ members = [
     "crates/desktop-io",
     "crates/gemini-live",
     "crates/live-session",
+    "crates/platform-ports",
     "crates/tavily-client",
     "crates/vlm-client",
     "crates/voice-audio",
@@ -27,6 +28,7 @@ avatar-wgpu = { path = "crates/avatar-wgpu" }
 desktop-io = { path = "crates/desktop-io" }
 gemini-live = { path = "crates/gemini-live" }
 live-session = { path = "crates/live-session" }
+platform-ports = { path = "crates/platform-ports" }
 tavily-client = { path = "crates/tavily-client" }
 vlm-client = { path = "crates/vlm-client" }
 voice-audio = { path = "crates/voice-audio" }

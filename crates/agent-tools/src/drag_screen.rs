@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use desktop_io::control::{
+use platform_ports::{
     DEFAULT_VLM_JPEG_QUALITY, DEFAULT_VLM_MAX_DIMENSION, NormalizedPoint, PointerPort,
     ScreenSnapshotPort,
 };
@@ -285,7 +285,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use desktop_io::control::{MouseButton, ScreenSnapshot, ScrollDirection};
+    use platform_ports::{MouseButton, ScreenSnapshot, ScrollDirection};
     use vlm_client::{GroundingPoint, GroundingResult};
 
     use super::*;

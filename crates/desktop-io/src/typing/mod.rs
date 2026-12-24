@@ -9,84 +9,22 @@ mod wayland_eis;
 mod wayland_wlr;
 pub mod windows;
 
-pub use keys::{KeyCode, KeyCombo, PasteShortcut, send_key_combo_with};
+pub use keys::{key_code_to_evdev, key_code_to_win32_vk, send_key_combo_with};
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
-
-/// Maximum number of Unicode scalar values permitted in a single `type_text` call.
-pub const MAX_TYPE_TEXT_CHARS: usize = 2_000;
+use anyhow::{Context, Result};
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+use anyhow::bail;
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+use platform_ports::KeyCombo;
+use platform_ports::{
+    ClipboardPort, KeyboardPort, PasteShortcut, TextTyper, TypeTextResult, validate_printable_text,
+};
 
 /// Default delay after triggering paste before restoring the previous clipboard contents.
 pub const DEFAULT_PASTE_RESTORE_DELAY: Duration = Duration::from_millis(150);
-
-/// Validate that `text` is non-empty, non-whitespace-only, within [`MAX_TYPE_TEXT_CHARS`],
-/// and contains only printable characters without control or line/paragraph break characters.
-///
-/// Returns the exact number of Unicode scalar values (`chars().count()`) without trimming or mutating `text`.
-pub fn validate_printable_text(text: &str) -> Result<usize> {
-    if text.is_empty() {
-        bail!("text must not be empty");
-    }
-
-    let mut char_count = 0usize;
-    let mut has_non_whitespace = false;
-
-    for ch in text.chars() {
-        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
-            bail!(
-                "text contains disallowed control or line-break character U+{:04X}",
-                ch as u32
-            );
-        }
-        if !ch.is_whitespace() {
-            has_non_whitespace = true;
-        }
-        char_count += 1;
-    }
-
-    if !has_non_whitespace {
-        bail!("text must not be whitespace-only");
-    }
-
-    if char_count > MAX_TYPE_TEXT_CHARS {
-        bail!("text exceeds maximum length of {MAX_TYPE_TEXT_CHARS} characters (got {char_count})");
-    }
-
-    Ok(char_count)
-}
-
-/// Outcome returned by [`TextTyper::type_text`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypeTextResult {
-    pub chars_typed: usize,
-}
-
-/// OS-agnostic clipboard access port used by [`ClipboardPasteTyper`].
-pub trait ClipboardPort: Send + Sync {
-    /// Read the current plain-text clipboard contents, or `None` if empty/unavailable.
-    fn get_text(&self) -> Result<Option<String>>;
-
-    /// Write plain text to the clipboard.
-    fn set_text(&self, text: &str) -> Result<()>;
-
-    /// Clear the clipboard contents.
-    fn clear(&self) -> Result<()>;
-}
-
-/// OS-agnostic keyboard shortcut injection port.
-pub trait KeyboardPort: Send + Sync {
-    /// Press and release the given key combination.
-    fn press_combo(&self, combo: &KeyCombo) -> Result<()>;
-}
-
-/// High-level text typing abstraction.
-pub trait TextTyper: Send + Sync {
-    /// Validate and type `text` into the currently focused application using `paste_shortcut`.
-    fn type_text(&self, text: &str, paste_shortcut: PasteShortcut) -> Result<TypeTextResult>;
-}
 
 /// Safe clipboard-paste orchestrator that backs up the clipboard, writes validated text,
 /// triggers paste, waits briefly for the target app to read it, and restores the clipboard.
@@ -247,6 +185,8 @@ pub fn create_platform_typer() -> Arc<dyn TextTyper> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
+    use platform_ports::KeyCombo;
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
@@ -333,68 +273,6 @@ mod tests {
                 bail!("{msg}");
             }
             Ok(())
-        }
-    }
-
-    #[test]
-    fn validate_printable_text_accepts_valid_inputs() {
-        let nfc = "Xin chào, tôi là trợ lý tiếng Việt!";
-        assert_eq!(validate_printable_text(nfc).unwrap(), nfc.chars().count());
-
-        let nfd = "e\u{0301}";
-        assert_eq!(validate_printable_text(nfd).unwrap(), 2);
-
-        let emoji = "Chào bạn 😊";
-        assert_eq!(
-            validate_printable_text(emoji).unwrap(),
-            emoji.chars().count()
-        );
-
-        let symbols = "123-456 @ # $ % & * () [] {} / \\ ? !";
-        assert_eq!(
-            validate_printable_text(symbols).unwrap(),
-            symbols.chars().count()
-        );
-
-        let padded = " xin chào ";
-        assert_eq!(
-            validate_printable_text(padded).unwrap(),
-            padded.chars().count()
-        );
-
-        let exact_max = "á".repeat(MAX_TYPE_TEXT_CHARS);
-        assert_eq!(
-            validate_printable_text(&exact_max).unwrap(),
-            MAX_TYPE_TEXT_CHARS
-        );
-    }
-
-    #[test]
-    fn validate_printable_text_rejects_invalid_inputs() {
-        let too_long = "á".repeat(MAX_TYPE_TEXT_CHARS + 1);
-        let invalid_cases = [
-            "",
-            "   ",
-            "\n",
-            "\r",
-            "\t",
-            "hello\nworld",
-            "hello\rworld",
-            "a\tb",
-            "abc\0def",
-            "esc\u{001B}x",
-            "del\u{007F}",
-            "\u{0085}",
-            "line\u{2028}sep",
-            "para\u{2029}sep",
-            too_long.as_str(),
-        ];
-
-        for case in invalid_cases {
-            assert!(
-                validate_printable_text(case).is_err(),
-                "expected rejection for {case:?}"
-            );
         }
     }
 

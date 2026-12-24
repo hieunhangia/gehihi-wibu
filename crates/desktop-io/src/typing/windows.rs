@@ -94,9 +94,10 @@ mod imp {
     };
 
     use super::chunk_unicode_key_events;
-    use crate::typing::{
+    use crate::typing::{key_code_to_win32_vk, send_key_combo_with};
+    use platform_ports::{
         ClipboardPort, KeyCombo, KeyboardPort, PasteShortcut, TextTyper, TypeTextResult,
-        send_key_combo_with, validate_printable_text,
+        validate_printable_text,
     };
 
     const STATIC_CLASS_UTF16: [u16; 7] = [
@@ -458,7 +459,7 @@ mod imp {
         fn press_combo(&self, combo: &KeyCombo) -> Result<()> {
             let mut modifiers = Vec::with_capacity(combo.modifiers.len());
             for &m in &combo.modifiers {
-                let vk = m.to_win32_vk().ok_or_else(|| {
+                let vk = key_code_to_win32_vk(m).ok_or_else(|| {
                     anyhow::anyhow!(
                         "Key '{}' is not supported via Windows keyboard injection; use system_control instead",
                         m.canonical_name()
@@ -466,7 +467,7 @@ mod imp {
                 })?;
                 modifiers.push(vk);
             }
-            let key = combo.key.to_win32_vk().ok_or_else(|| {
+            let key = key_code_to_win32_vk(combo.key).ok_or_else(|| {
                 anyhow::anyhow!(
                     "Key '{}' is not supported via Windows keyboard injection; use system_control instead",
                     combo.key.canonical_name()

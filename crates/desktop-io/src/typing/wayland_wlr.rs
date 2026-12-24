@@ -59,8 +59,12 @@ use crate::control::wayland_ext_capture;
 use crate::control::wayland_pw::PipeWireSnapshotReceiver;
 #[cfg(feature = "control")]
 use crate::control::{
-    DEFAULT_DRAG_STEPS, MouseButton, NormalizedPoint, PointerPort, ScreenSnapshot,
-    ScreenSnapshotPort, ScrollDirection, run_click_with, run_drag_with, validate_scroll_ticks,
+    DEFAULT_DRAG_STEPS, mouse_button_to_evdev, run_click_with, run_drag_with,
+};
+#[cfg(feature = "control")]
+use platform_ports::{
+    MouseButton, NormalizedPoint, PointerPort, ScreenSnapshot, ScreenSnapshotPort, ScrollDirection,
+    validate_scroll_ticks,
 };
 #[cfg(feature = "control")]
 use crate::screen::frame::encode_frame_jpeg;
@@ -78,7 +82,8 @@ use crate::typing::wayland::{
     DEFAULT_PORTAL_START_TIMEOUT, HANDSHAKE_TIMEOUT, close_portal_session,
     is_portal_cancelled_error, restore_token_path,
 };
-use crate::typing::{ClipboardPort, KeyCombo, KeyboardPort, send_key_combo_with};
+use crate::typing::{key_code_to_evdev, send_key_combo_with};
+use platform_ports::{ClipboardPort, KeyCombo, KeyboardPort};
 
 const KEY_HOLD_DELAY: Duration = Duration::from_millis(10);
 #[cfg(feature = "control")]
@@ -1910,9 +1915,9 @@ impl KeyboardPort for WaylandWlrSession {
         let modifiers: Vec<i32> = combo
             .modifiers
             .iter()
-            .map(|k| k.to_evdev_keycode())
+            .map(|&k| key_code_to_evdev(k))
             .collect();
-        let key = combo.key.to_evdev_keycode();
+        let key = key_code_to_evdev(combo.key);
         send_key_combo_with(&modifiers, key, KEY_HOLD_DELAY, |keycode, pressed| {
             self.send_key(keycode, pressed)
         })
@@ -1927,7 +1932,7 @@ impl PointerPort for WaylandWlrSession {
         button: MouseButton,
         double_click: bool,
     ) -> Result<()> {
-        let evdev = button.to_evdev_button() as u32;
+        let evdev = mouse_button_to_evdev(button) as u32;
         run_click_with(
             point,
             double_click,
@@ -1954,7 +1959,7 @@ impl PointerPort for WaylandWlrSession {
     }
 
     fn drag(&self, from: NormalizedPoint, to: NormalizedPoint, button: MouseButton) -> Result<()> {
-        let evdev = button.to_evdev_button() as u32;
+        let evdev = mouse_button_to_evdev(button) as u32;
         run_drag_with(
             from,
             to,
@@ -2054,7 +2059,7 @@ impl ScreenSnapshotPort for WaylandWlrSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::typing::KeyCode;
+    use platform_ports::KeyCode;
 
     const ALL_KEY_CODES: &[KeyCode] = &[
         KeyCode::Ctrl,
@@ -2232,7 +2237,7 @@ mod tests {
         assert!(!keymap.contains('\0'));
 
         for &kc in ALL_KEY_CODES {
-            let xkb_code = kc.to_evdev_keycode() + 8;
+            let xkb_code = key_code_to_evdev(kc) + 8;
             let needle = format!("= {xkb_code};");
             assert!(
                 keymap.contains(&needle),

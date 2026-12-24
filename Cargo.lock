@@ -34,6 +34,7 @@ dependencies = [
  "desktop-io",
  "gemini-live",
  "live-session",
+ "platform-ports",
  "serde_json",
  "tavily-client",
  "tokio",
@@ -113,12 +114,12 @@ dependencies = [
  "anyhow",
  "base64",
  "bytes",
- "desktop-io",
  "futures-util",
  "gemini-live",
  "jni 0.21.1",
  "live-session",
  "ndk-context",
+ "platform-ports",
  "rustls",
  "serde",
  "serde_json",
@@ -833,6 +834,7 @@ dependencies = [
  "futures-util",
  "image",
  "pipewire",
+ "platform-ports",
  "reis",
  "rustix 1.1.6",
  "serde",
@@ -2847,6 +2849,16 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "platform-ports"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "png"

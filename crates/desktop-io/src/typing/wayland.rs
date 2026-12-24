@@ -28,15 +28,22 @@ use crate::typing::wayland_wlr::{
     WaylandBackendKind, WaylandWlrSession, probe_wayland_protocols, select_wayland_backend,
 };
 use crate::typing::{
-    ClipboardPasteTyper, ClipboardPort, DEFAULT_PASTE_RESTORE_DELAY, KeyCombo, KeyboardPort,
-    PasteShortcut, TextTyper, TypeTextResult, send_key_combo_with, validate_printable_text,
+    ClipboardPasteTyper, DEFAULT_PASTE_RESTORE_DELAY, key_code_to_evdev, send_key_combo_with,
+};
+use platform_ports::{
+    ClipboardPort, KeyCombo, KeyboardPort, PasteShortcut, TextTyper, TypeTextResult,
+    validate_printable_text,
 };
 #[cfg(feature = "control")]
 use crate::control::wayland_pw::PipeWireSnapshotReceiver;
 #[cfg(feature = "control")]
 use crate::control::{
-    DEFAULT_DRAG_STEPS, MouseButton, NormalizedPoint, PointerPort, ScreenSnapshot,
-    ScreenSnapshotPort, ScrollDirection, run_click_with, run_drag_with, validate_scroll_ticks,
+    DEFAULT_DRAG_STEPS, mouse_button_to_evdev, run_click_with, run_drag_with,
+};
+#[cfg(feature = "control")]
+use platform_ports::{
+    MouseButton, NormalizedPoint, PointerPort, ScreenSnapshot, ScreenSnapshotPort, ScrollDirection,
+    validate_scroll_ticks,
 };
 #[cfg(feature = "control")]
 use crate::screen::frame::encode_frame_jpeg;
@@ -1254,9 +1261,9 @@ impl KeyboardPort for WaylandPortalSession {
         let modifiers: Vec<i32> = combo
             .modifiers
             .iter()
-            .map(|k| k.to_evdev_keycode())
+            .map(|&k| key_code_to_evdev(k))
             .collect();
-        let key = combo.key.to_evdev_keycode();
+        let key = key_code_to_evdev(combo.key);
         send_key_combo_with(&modifiers, key, KEY_HOLD_DELAY, |keycode, pressed| {
             self.send_key(keycode, pressed)
         })
@@ -1271,7 +1278,7 @@ impl PointerPort for WaylandPortalSession {
         button: MouseButton,
         double_click: bool,
     ) -> Result<()> {
-        let evdev = button.to_evdev_button() as u32;
+        let evdev = mouse_button_to_evdev(button) as u32;
 
         run_click_with(
             point,
@@ -1299,7 +1306,7 @@ impl PointerPort for WaylandPortalSession {
     }
 
     fn drag(&self, from: NormalizedPoint, to: NormalizedPoint, button: MouseButton) -> Result<()> {
-        let evdev = button.to_evdev_button() as u32;
+        let evdev = mouse_button_to_evdev(button) as u32;
 
         run_drag_with(
             from,

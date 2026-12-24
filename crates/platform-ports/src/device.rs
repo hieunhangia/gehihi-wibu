@@ -1,8 +1,6 @@
 //! OS-independent mobile/device control port (navigation, app launch/list, settings panels).
 
-use std::sync::Arc;
-
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,38 +165,6 @@ pub trait DeviceControlPort: Send + Sync {
     fn click_node(&self, target: &ClickNodeTarget) -> Result<ClickNodeResult>;
 }
 
-pub struct UnsupportedDeviceControl;
-
-impl DeviceControlPort for UnsupportedDeviceControl {
-    fn navigate(&self, _action: DeviceNavAction) -> Result<()> {
-        bail!("Device control is only supported when a mobile/Android backend is attached")
-    }
-
-    fn open_app(&self, _query: &str) -> Result<LaunchedAppInfo> {
-        bail!("Device control is only supported when a mobile/Android backend is attached")
-    }
-
-    fn list_apps(&self, _filter: Option<&str>, _limit: usize) -> Result<Vec<InstalledAppInfo>> {
-        bail!("Device control is only supported when a mobile/Android backend is attached")
-    }
-
-    fn open_settings(&self, _target: SettingsTarget) -> Result<()> {
-        bail!("Device control is only supported when a mobile/Android backend is attached")
-    }
-
-    fn inspect_ui(&self, _query: Option<&str>, _max_nodes: usize) -> Result<UiTreeSnapshot> {
-        bail!("Device control is only supported when a mobile/Android backend is attached")
-    }
-
-    fn click_node(&self, _target: &ClickNodeTarget) -> Result<ClickNodeResult> {
-        bail!("Device control is only supported when a mobile/Android backend is attached")
-    }
-}
-
-pub fn create_platform_device_control() -> Arc<dyn DeviceControlPort> {
-    Arc::new(UnsupportedDeviceControl)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,7 +172,10 @@ mod tests {
     #[test]
     fn device_nav_action_parse_and_canonical() {
         assert_eq!(DeviceNavAction::parse("back"), Some(DeviceNavAction::Back));
-        assert_eq!(DeviceNavAction::parse(" HOME "), Some(DeviceNavAction::Home));
+        assert_eq!(
+            DeviceNavAction::parse(" HOME "),
+            Some(DeviceNavAction::Home)
+        );
         assert_eq!(
             DeviceNavAction::parse("Recents"),
             Some(DeviceNavAction::Recents)
@@ -251,10 +220,7 @@ mod tests {
     #[test]
     fn settings_target_parse_and_canonical() {
         assert_eq!(SettingsTarget::parse("wifi"), Some(SettingsTarget::Wifi));
-        assert_eq!(
-            SettingsTarget::parse(" Wi-Fi "),
-            Some(SettingsTarget::Wifi)
-        );
+        assert_eq!(SettingsTarget::parse(" Wi-Fi "), Some(SettingsTarget::Wifi));
         assert_eq!(
             SettingsTarget::parse("internet"),
             Some(SettingsTarget::Internet)
@@ -306,28 +272,6 @@ mod tests {
             "notifications"
         );
         assert_eq!(SettingsTarget::Main.canonical_name(), "main");
-    }
-
-    #[test]
-    fn unsupported_device_control_returns_errors() {
-        let port = create_platform_device_control();
-        let expected = "Device control is only supported when a mobile/Android backend is attached";
-        assert!(port.navigate(DeviceNavAction::Home).unwrap_err().to_string().contains(expected));
-        assert!(port.open_app("Settings").unwrap_err().to_string().contains(expected));
-        assert!(port.list_apps(None, 10).unwrap_err().to_string().contains(expected));
-        assert!(port.open_settings(SettingsTarget::Wifi).unwrap_err().to_string().contains(expected));
-        assert!(port.inspect_ui(None, 80).unwrap_err().to_string().contains(expected));
-        assert!(
-            port.click_node(&ClickNodeTarget {
-                snapshot_id: Some(1),
-                node_id: Some(2),
-                query: None,
-                long_click: false,
-            })
-            .unwrap_err()
-            .to_string()
-            .contains(expected)
-        );
     }
 
     #[test]

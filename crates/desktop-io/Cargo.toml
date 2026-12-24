@@ -27,6 +27,7 @@ typing = [
     "dep:anyhow",
     "dep:ashpd",
     "dep:futures-util",
+    "dep:platform-ports",
     "dep:reis",
     "dep:rustix",
     "dep:serde",
@@ -46,6 +47,7 @@ control = ["screen", "typing", "dep:wayland-protocols-wlr", "dep:windows"]
 anyhow = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 image = { workspace = true, features = ["jpeg", "png"], optional = true }
+platform-ports = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
