@@ -12,3 +12,6 @@
     public java.lang.String dispatchHostRequest(java.lang.String);
     public void onSessionEvent(java.lang.String);
 }
+
+# Preserve LiteRT-LM JNI bindings under R8
+-keep class com.google.ai.edge.litertlm.** { *; }

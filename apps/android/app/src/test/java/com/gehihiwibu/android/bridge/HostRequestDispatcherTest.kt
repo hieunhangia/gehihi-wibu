@@ -14,6 +14,9 @@ import com.gehihiwibu.android.system.ConnectivityData
 import com.gehihiwibu.android.system.SystemActions
 import com.gehihiwibu.android.system.SystemStatusData
 import com.gehihiwibu.android.system.VolumeData
+import com.gehihiwibu.android.vlm.GroundedPoint
+import com.gehihiwibu.android.vlm.LocalVlmGrounder
+import java.util.Base64
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -439,5 +442,108 @@ class HostRequestDispatcherTest {
         val unknownOp = JSONObject(dispatcher.dispatchHostRequest("""{"op":"teleport"}"""))
         assertFalse(unknownOp.getBoolean("ok"))
         assertTrue(unknownOp.getString("error").contains("teleport"))
+    }
+
+    @Test
+    fun groundScreen_dispatchesHappyPathAndErrorsCleanly() {
+        val expectedBytes = byteArrayOf(10, 20, 30, 40)
+        val encoded = Base64.getEncoder().encodeToString(expectedBytes)
+
+        var capturedTarget: String? = null
+        var capturedContext: String? = null
+        var capturedMime: String? = null
+        var capturedBytes: ByteArray? = null
+        var capturedSize: Pair<Int, Int>? = null
+
+        val fakeGrounder = object : LocalVlmGrounder {
+            override fun groundScreen(
+                target: String,
+                context: String?,
+                imageBytes: ByteArray,
+                mimeType: String,
+                width: Int,
+                height: Int
+            ): GroundedPoint {
+                capturedTarget = target
+                capturedContext = context
+                capturedMime = mimeType
+                capturedBytes = imageBytes
+                capturedSize = Pair(width, height)
+                return GroundedPoint(x = 0.42, y = 0.73, rawResponse = """{"box_2d":[700,400,760,440]}""")
+            }
+
+            override fun unload() {}
+        }
+
+        val okDispatcher = HostRequestDispatcher(
+            accessibilityProvider = { null },
+            systemActions = FakeSystem(),
+            localVlmGrounder = fakeGrounder,
+            onEvent = {}
+        )
+        val okResp = JSONObject(
+            okDispatcher.dispatchHostRequest(
+                """{"op":"ground_screen","target":"Gửi","context":"thanh dưới","mime_type":"image/jpeg","image_base64":"$encoded","width":1080,"height":2400}"""
+            )
+        )
+        assertTrue(okResp.getBoolean("ok"))
+        val data = okResp.getJSONObject("data")
+        assertEquals(0.42, data.getDouble("x"), 1e-6)
+        assertEquals(0.73, data.getDouble("y"), 1e-6)
+        assertEquals("""{"box_2d":[700,400,760,440]}""", data.getString("raw_response"))
+        assertEquals("Gửi", capturedTarget)
+        assertEquals("thanh dưới", capturedContext)
+        assertEquals("image/jpeg", capturedMime)
+        assertEquals(expectedBytes.toList(), capturedBytes?.toList())
+        assertEquals(Pair(1080, 2400), capturedSize)
+
+        val badBase64Resp = JSONObject(
+            okDispatcher.dispatchHostRequest(
+                """{"op":"ground_screen","target":"Gửi","mime_type":"image/jpeg","image_base64":"%%%bad%%%","width":100,"height":100}"""
+            )
+        )
+        assertFalse(badBase64Resp.getBoolean("ok"))
+
+        val noGrounderDispatcher = HostRequestDispatcher(
+            accessibilityProvider = { null },
+            systemActions = FakeSystem(),
+            localVlmGrounder = null,
+            onEvent = {}
+        )
+        val noGrounderResp = JSONObject(
+            noGrounderDispatcher.dispatchHostRequest(
+                """{"op":"ground_screen","target":"Gửi","mime_type":"image/jpeg","image_base64":"$encoded","width":100,"height":100}"""
+            )
+        )
+        assertFalse(noGrounderResp.getBoolean("ok"))
+        assertTrue(noGrounderResp.getString("error").contains("VLM"))
+
+        val failingGrounder = object : LocalVlmGrounder {
+            override fun groundScreen(
+                target: String,
+                context: String?,
+                imageBytes: ByteArray,
+                mimeType: String,
+                width: Int,
+                height: Int
+            ): GroundedPoint {
+                throw IllegalStateException("VLM không tìm thấy '$target' trên màn hình.")
+            }
+
+            override fun unload() {}
+        }
+        val failingDispatcher = HostRequestDispatcher(
+            accessibilityProvider = { null },
+            systemActions = FakeSystem(),
+            localVlmGrounder = failingGrounder,
+            onEvent = {}
+        )
+        val failResp = JSONObject(
+            failingDispatcher.dispatchHostRequest(
+                """{"op":"ground_screen","target":"Nút ẩn","mime_type":"image/jpeg","image_base64":"$encoded","width":100,"height":100}"""
+            )
+        )
+        assertFalse(failResp.getBoolean("ok"))
+        assertTrue(failResp.getString("error").contains("Nút ẩn"))
     }
 }

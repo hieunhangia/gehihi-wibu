@@ -6,6 +6,8 @@ import com.gehihiwibu.android.bridge.HostRequestDispatcher
 import com.gehihiwibu.android.bridge.NativeBridge
 import com.gehihiwibu.android.config.AgentConfig
 import com.gehihiwibu.android.system.AndroidSystemController
+import com.gehihiwibu.android.vlm.LiteRtVlmGrounder
+import com.gehihiwibu.android.vlm.VlmModelManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +26,9 @@ object AgentRuntimeHub {
     private var dispatcher: HostRequestDispatcher? = null
 
     @Volatile
+    private var vlmGrounder: LiteRtVlmGrounder? = null
+
+    @Volatile
     private var overlayVisibilityHook: ((Boolean) -> Unit)? = null
 
     fun attachOverlayVisibilityHook(hook: ((Boolean) -> Unit)?) {
@@ -40,15 +45,18 @@ object AgentRuntimeHub {
         }
 
         val ctx = appContext.applicationContext
+        val grounder = LiteRtVlmGrounder(ctx)
         val bridgeDispatcher = HostRequestDispatcher(
             accessibilityProvider = { AgentAccessibilityService.instance },
             systemActions = AndroidSystemController(ctx),
             onSnapshotOverlayVisibility = { hidden -> overlayVisibilityHook?.invoke(hidden) },
+            localVlmGrounder = grounder,
             onEvent = { onNativeEvent(it) }
         )
 
         val ok = NativeBridge.nativeInit(ctx, bridgeDispatcher)
         if (ok) {
+            vlmGrounder = grounder
             dispatcher = bridgeDispatcher
             initialized = true
         }
@@ -62,6 +70,12 @@ object AgentRuntimeHub {
                 val message = validationErrors.joinToString("\n")
                 reportError(message)
                 return Result.failure(IllegalArgumentException(message))
+            }
+
+            if (config.enableLocalVlm && VlmModelManager(appContext).resolveActiveModelFile() == null) {
+                val message = "Đã bật VLM On-device nhưng chưa tải hoặc nhập model .litertlm."
+                reportError(message)
+                return Result.failure(IllegalStateException(message))
             }
 
             if (!ensureInitialized(appContext.applicationContext)) {
@@ -95,6 +109,7 @@ object AgentRuntimeHub {
         if (initialized) {
             NativeBridge.nativeStopSession()
         }
+        vlmGrounder?.unload()
         _state.update {
             it.copy(
                 phase = SessionPhase.IDLE,

@@ -9,6 +9,8 @@ import com.gehihiwibu.android.system.ConnectivityData
 import com.gehihiwibu.android.system.SystemActions
 import com.gehihiwibu.android.system.SystemStatusData
 import com.gehihiwibu.android.system.VolumeData
+import com.gehihiwibu.android.vlm.LocalVlmGrounder
+import java.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -16,6 +18,7 @@ class HostRequestDispatcher(
     private val accessibilityProvider: () -> AccessibilityActions?,
     private val systemActions: SystemActions,
     private val onSnapshotOverlayVisibility: ((Boolean) -> Unit)? = null,
+    private val localVlmGrounder: LocalVlmGrounder? = null,
     private val onEvent: (String) -> Unit
 ) : HostBridgeCallback {
 
@@ -84,6 +87,23 @@ class HostRequestDispatcher(
                         .put("height", snapshot.height)
                         .put("source_width", snapshot.sourceWidth)
                         .put("source_height", snapshot.sourceHeight)
+                }
+
+                "ground_screen" -> {
+                    val grounder = localVlmGrounder
+                        ?: return errorJson("VLM on-device chưa được kích hoạt.")
+                    val target = req.getString("target")
+                    val context = req.optNullableString("context")
+                    val mimeType = req.optString("mime_type", "image/jpeg")
+                    val imageBase64 = req.getString("image_base64")
+                    val width = req.optInt("width", 0)
+                    val height = req.optInt("height", 0)
+                    val imageBytes = Base64.getDecoder().decode(imageBase64)
+                    val pt = grounder.groundScreen(target, context, imageBytes, mimeType, width, height)
+                    JSONObject()
+                        .put("x", pt.x)
+                        .put("y", pt.y)
+                        .put("raw_response", pt.rawResponse)
                 }
 
                 "type_text" -> {

@@ -57,7 +57,12 @@ Sau khi mở ứng dụng, cấp đủ 5 quyền để trợ lý hoạt động 
 - **Điều khiển màn hình (qua AccessibilityService — ưu tiên cây UI, fallback VLM)**:
   - `inspect_ui` (`device_inspect_ui`): Đọc cây Accessibility UI đa cửa sổ theo thứ tự Z-order (`layer` giảm dần), tự gộp nhãn Jetpack Compose/Material 3, lọc bỏ nút ẩn (`visibleToUser = false`) để chống prompt injection, làm sạch nhãn điều khiển và trả về `snapshot_id`/`node_id` tạm thời.
   - `click_node` (`device_click_node`): Nhấn phần tử theo `node_id` (từ `snapshot_id` hiện tại) hoặc `query` với cơ chế 2 lớp: thử `performAction(ACTION_CLICK/ACTION_LONG_CLICK)` trước, tự fallback sang `dispatchGesture` tap tại tâm nút nếu wrapper Compose/WebView từ chối action.
-  - `tap` / `click_screen` (fallback VLM): Khi phần tử là hình ảnh, Canvas hoặc WebView không xuất hiện trong cây UI, chuyển sang nhấn theo tọa độ từ `capture_snapshot` + VLM. Các ứng dụng Android chuẩn và bảng Cài đặt (`Settings`) hoạt động nhanh và chính xác mà **không cần cấu hình VLM server bên ngoài**.
+  - `tap` / `click_screen` (fallback VLM on-device qua `LiteRT-LM`): Khi phần tử là hình ảnh, Canvas hoặc WebView không xuất hiện trong cây UI, chuyển sang nhấn theo tọa độ từ `capture_snapshot` + `ground_screen` chạy trực tiếp trên thiết bị bằng model Gemma 4 (`.litertlm`). Các ứng dụng Android chuẩn và bảng Cài đặt (`Settings`) hoạt động nhanh và chính xác mà **không cần bật VLM**.
+  - **Quản lý model VLM on-device (`VlmModelsActivity`)**:
+    - Vào **Quản lý model VLM** trong màn hình chính để tải preset **Gemma 4 E2B** (~2.4 GB, khuyên dùng RAM >= 6 GB) hoặc **Gemma 4 E4B** (~3.4 GB, RAM >= 8 GB), có hỗ trợ tùy chọn Hugging Face token nếu cần.
+    - Hoặc chọn **Nhập file `.litertlm` từ máy** qua Android SAF (`OpenDocument`) để dùng file model đã tải sẵn.
+    - Hỗ trợ chọn backend **CPU (mặc định, ổn định)** hoặc **GPU (thử nghiệm)**; nếu GPU khởi tạo lỗi trên thiết bị, app tự ghi log cảnh báo và fallback về CPU.
+    - **Quản lý RAM**: Engine `LiteRT-LM` chỉ **lazy load** khi thực sự cần gọi `ground_screen`, tự động **unload sau 90 giây nhàn rỗi**, và được giải phóng ngay khi dừng phiên trợ lý.
   - `scroll` (cuộn theo hướng)
   - `drag` (kéo thả)
   - `capture_snapshot` (chụp ảnh màn hình phục vụ VLM/xác minh)

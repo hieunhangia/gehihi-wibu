@@ -1,6 +1,7 @@
 package com.gehihiwibu.android.ui
 
 import android.Manifest
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.View
@@ -15,7 +16,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.gehihiwibu.android.R
 import com.gehihiwibu.android.config.AgentConfig
 import com.gehihiwibu.android.config.AgentConfigStore
-import com.gehihiwibu.android.config.VlmConfig
 import com.gehihiwibu.android.databinding.ActivityMainBinding
 import com.gehihiwibu.android.permissions.PermissionChecker
 import com.gehihiwibu.android.permissions.PermissionStatus
@@ -23,6 +23,8 @@ import com.gehihiwibu.android.service.AgentForegroundService
 import com.gehihiwibu.android.service.AgentRuntimeHub
 import com.gehihiwibu.android.service.AgentSessionUiState
 import com.gehihiwibu.android.service.SessionPhase
+import com.gehihiwibu.android.vlm.VlmModelCatalog
+import com.gehihiwibu.android.vlm.VlmModelManager
 import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.launch
 
@@ -77,14 +79,6 @@ class MainActivity : AppCompatActivity() {
             thinkingOptions
         )
         binding.inputThinkingLevel.setAdapter(thinkingAdapter)
-
-        val vlmProfiles = VlmConfig.SUPPORTED_PROFILES.toList()
-        val vlmAdapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_dropdown_item_1line,
-            vlmProfiles
-        )
-        binding.inputVlmProfile.setAdapter(vlmAdapter)
     }
 
     private fun loadConfigIntoForm() {
@@ -94,12 +88,7 @@ class MainActivity : AppCompatActivity() {
         binding.inputVoice.setText(currentConfig.voice)
         binding.inputThinkingLevel.setText(currentConfig.thinkingLevel, false)
         binding.inputTavilyApiKey.setText(currentConfig.tavilyApiKey)
-        binding.switchVlmEnabled.isChecked = currentConfig.vlm.enabled
-        binding.inputVlmProfile.setText(currentConfig.vlm.profile, false)
-        binding.inputVlmBaseUrl.setText(currentConfig.vlm.baseUrl)
-        binding.inputVlmModel.setText(currentConfig.vlm.model)
-        binding.inputVlmApiKey.setText(currentConfig.vlm.apiKey)
-        binding.containerVlmFields.visibility = if (currentConfig.vlm.enabled) View.VISIBLE else View.GONE
+        binding.switchLocalVlmEnabled.isChecked = currentConfig.enableLocalVlm
     }
 
     private fun bindPermissionButtons() {
@@ -125,8 +114,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun bindConfigControls() {
-        binding.switchVlmEnabled.setOnCheckedChangeListener { _, isChecked ->
-            binding.containerVlmFields.visibility = if (isChecked) View.VISIBLE else View.GONE
+        binding.btnManageVlmModels.setOnClickListener {
+            startActivity(Intent(this, VlmModelsActivity::class.java))
         }
 
         binding.btnSaveConfig.setOnClickListener {
@@ -212,8 +201,6 @@ class MainActivity : AppCompatActivity() {
             .ifEmpty { AgentConfig.DEFAULT_GEMINI_MODEL }
         val voice = binding.inputVoice.text?.toString().orEmpty().trim()
             .ifEmpty { AgentConfig.DEFAULT_VOICE }
-        val vlmProfile = binding.inputVlmProfile.text?.toString().orEmpty().trim()
-            .ifEmpty { VlmConfig.DEFAULT_VLM_PROFILE }
 
         return AgentConfig(
             geminiApiKey = binding.inputGeminiApiKey.text?.toString().orEmpty(),
@@ -223,13 +210,7 @@ class MainActivity : AppCompatActivity() {
             mediaResolution = currentConfig.mediaResolution,
             proactiveVideo = currentConfig.proactiveVideo,
             tavilyApiKey = binding.inputTavilyApiKey.text?.toString().orEmpty(),
-            vlm = VlmConfig(
-                enabled = binding.switchVlmEnabled.isChecked,
-                profile = vlmProfile,
-                baseUrl = binding.inputVlmBaseUrl.text?.toString().orEmpty(),
-                model = binding.inputVlmModel.text?.toString().orEmpty(),
-                apiKey = binding.inputVlmApiKey.text?.toString().orEmpty()
-            )
+            enableLocalVlm = binding.switchLocalVlmEnabled.isChecked
         )
     }
 
@@ -260,7 +241,24 @@ class MainActivity : AppCompatActivity() {
             binding.btnGrantAccessibility,
             lastPermissionStatus.accessibility
         )
+        updateActiveVlmSummary()
         updateSessionControlState()
+    }
+
+    private fun updateActiveVlmSummary() {
+        val modelManager = VlmModelManager(this)
+        val installed = modelManager.listInstalled()
+        val activeId = modelManager.getActiveModelId()
+        val active = installed.firstOrNull { it.id == activeId } ?: installed.firstOrNull()
+        binding.textActiveVlmModel.text = if (active != null) {
+            getString(
+                R.string.status_local_vlm_active,
+                active.displayName,
+                VlmModelCatalog.formatBytes(active.sizeBytes)
+            )
+        } else {
+            getString(R.string.status_local_vlm_none)
+        }
     }
 
     private fun updatePermissionRow(statusView: TextView, button: MaterialButton, granted: Boolean) {

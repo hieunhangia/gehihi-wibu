@@ -22,34 +22,7 @@ class AgentConfigTest {
     }
 
     @Test
-    fun validate_checksVlmFieldsOnlyWhenEnabled() {
-        val disabled = AgentConfig(
-            geminiApiKey = "test-key",
-            vlm = VlmConfig(enabled = false, profile = "invalid", baseUrl = "")
-        )
-        assertTrue(disabled.validate().isEmpty())
-
-        val missingUrl = AgentConfig(
-            geminiApiKey = "test-key",
-            vlm = VlmConfig(enabled = true, profile = "holo3.1", baseUrl = "  ")
-        )
-        assertEquals(1, missingUrl.validate().size)
-
-        val badProfile = AgentConfig(
-            geminiApiKey = "test-key",
-            vlm = VlmConfig(enabled = true, profile = "other", baseUrl = "http://127.0.0.1:8000/v1")
-        )
-        assertEquals(1, badProfile.validate().size)
-
-        val validVlm = AgentConfig(
-            geminiApiKey = "test-key",
-            vlm = VlmConfig(enabled = true, profile = "lfm3-vl", baseUrl = "http://127.0.0.1:8000/v1")
-        )
-        assertTrue(validVlm.validate().isEmpty())
-    }
-
-    @Test
-    fun toSessionConfigJson_omitsBlankOptionalFieldsAndDisabledVlm() {
+    fun toSessionConfigJson_emitsEnableLocalVlmFalseAndOmitsLegacyVlm() {
         val config = AgentConfig(
             geminiApiKey = "  my-secret  ",
             geminiModel = "gemini-4-live",
@@ -58,7 +31,7 @@ class AgentConfigTest {
             mediaResolution = "medium",
             proactiveVideo = true,
             tavilyApiKey = "   ",
-            vlm = VlmConfig(enabled = false, baseUrl = "http://example.com")
+            enableLocalVlm = false
         )
 
         val json = JSONObject(config.toSessionConfigJson())
@@ -70,32 +43,22 @@ class AgentConfigTest {
         assertFalse(json.has("thinking_level"))
         assertFalse(json.has("tavily_api_key"))
         assertFalse(json.has("vlm"))
+        assertFalse(json.getBoolean("enable_local_vlm"))
     }
 
     @Test
-    fun toSessionConfigJson_includesVlmWhenEnabled() {
+    fun toSessionConfigJson_emitsEnableLocalVlmTrueAndOmitsLegacyVlm() {
         val config = AgentConfig(
             geminiApiKey = "k",
             thinkingLevel = "high",
             tavilyApiKey = "tvly-123",
-            vlm = VlmConfig(
-                enabled = true,
-                profile = "holo3.1",
-                baseUrl = " http://127.0.0.1:8000/v1 ",
-                model = "custom-vlm",
-                apiKey = "   "
-            )
+            enableLocalVlm = true
         )
 
         val json = JSONObject(config.toSessionConfigJson())
         assertEquals("high", json.getString("thinking_level"))
         assertEquals("tvly-123", json.getString("tavily_api_key"))
-        assertTrue(json.has("vlm"))
-
-        val vlm = json.getJSONObject("vlm")
-        assertEquals("holo3.1", vlm.getString("profile"))
-        assertEquals("http://127.0.0.1:8000/v1", vlm.getString("base_url"))
-        assertEquals("custom-vlm", vlm.getString("model"))
-        assertFalse(vlm.has("api_key"))
+        assertFalse(json.has("vlm"))
+        assertTrue(json.getBoolean("enable_local_vlm"))
     }
 }

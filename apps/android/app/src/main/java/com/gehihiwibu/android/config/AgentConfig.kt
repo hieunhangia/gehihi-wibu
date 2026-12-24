@@ -2,19 +2,6 @@ package com.gehihiwibu.android.config
 
 import org.json.JSONObject
 
-data class VlmConfig(
-    val enabled: Boolean = false,
-    val profile: String = DEFAULT_VLM_PROFILE,
-    val baseUrl: String = "",
-    val model: String = "",
-    val apiKey: String = ""
-) {
-    companion object {
-        const val DEFAULT_VLM_PROFILE = "holo3.1"
-        val SUPPORTED_PROFILES = setOf("lfm3-vl", "holo3.1")
-    }
-}
-
 data class AgentConfig(
     val geminiApiKey: String = "",
     val geminiModel: String = DEFAULT_GEMINI_MODEL,
@@ -23,20 +10,12 @@ data class AgentConfig(
     val mediaResolution: String = DEFAULT_MEDIA_RESOLUTION,
     val proactiveVideo: Boolean = true,
     val tavilyApiKey: String = "",
-    val vlm: VlmConfig = VlmConfig()
+    val enableLocalVlm: Boolean = false
 ) {
     fun validate(): List<String> {
         val errors = mutableListOf<String>()
         if (geminiApiKey.isBlank()) {
             errors.add("Gemini API Key không được để trống.")
-        }
-        if (vlm.enabled) {
-            if (vlm.baseUrl.isBlank()) {
-                errors.add("VLM Base URL không được để trống khi bật VLM Grounding.")
-            }
-            if (vlm.profile.trim() !in VlmConfig.SUPPORTED_PROFILES) {
-                errors.add("VLM profile phải là 'lfm3-vl' hoặc 'holo3.1'.")
-            }
         }
         return errors
     }
@@ -63,18 +42,7 @@ data class AgentConfig(
             root.put("tavily_api_key", it)
         }
 
-        if (vlm.enabled) {
-            val vlmJson = JSONObject()
-            vlmJson.put("profile", vlm.profile.trim())
-            vlmJson.put("base_url", vlm.baseUrl.trim())
-            vlm.model.trim().takeIf { it.isNotEmpty() }?.let {
-                vlmJson.put("model", it)
-            }
-            vlm.apiKey.trim().takeIf { it.isNotEmpty() }?.let {
-                vlmJson.put("api_key", it)
-            }
-            root.put("vlm", vlmJson)
-        }
+        root.put("enable_local_vlm", enableLocalVlm)
 
         return root.toString()
     }
