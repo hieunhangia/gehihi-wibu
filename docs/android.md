@@ -40,6 +40,17 @@ adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
 
 (Nếu build `--release`, thay đường dẫn bằng APK trong `apps/android/app/build/outputs/apk/release/`.)
 
+## Cấu hình & Cài đặt
+
+Nhấn biểu tượng bánh răng (**⚙**) ở thanh tiêu đề trên màn hình chính (hoặc nhấn vào thẻ **Cấu hình hiện tại**) để mở màn hình **Cài đặt** (`SettingsActivity`):
+
+- **Gemini Live**: API Key, giọng nói (`ja-jp-assistant-7`), mức suy luận (`minimal`/`low`/`medium`/`high`), độ phân giải media (`low`/`medium`/`high`/`auto`).
+- **Hiệu ứng giọng nói (Voice FX)**: Chọn preset (`off`, `anime_soft`, `anime_cute`, `anime_bright`, `custom`) và tinh chỉnh pitch/formant/chest cut theo `.env.example`.
+- **Tìm kiếm web (Tavily)**: Tavily API Key và Tavily API URL (`https://api.tavily.com/search`).
+- **VLM On-device (LiteRT-LM)**: Bật/tắt fallback VLM on-device và mở **Quản lý model VLM** (`VlmModelsActivity`).
+- **Công cụ & Giới hạn Agent**: Giới hạn số lượt gọi tool mỗi lượt (`1..500`) và bật/tắt 9 nhóm công cụ.
+- **Khôi phục mặc định**: Đặt lại toàn bộ thông số về mặc định `.env.example` (giữ nguyên các API Key đã lưu).
+
 ## Hướng dẫn cấp 5 quyền
 
 Sau khi mở ứng dụng, cấp đủ 5 quyền để trợ lý hoạt động đầy đủ:
@@ -59,7 +70,7 @@ Sau khi mở ứng dụng, cấp đủ 5 quyền để trợ lý hoạt động 
   - `click_node` (`device_click_node`): Nhấn phần tử theo `node_id` (từ `snapshot_id` hiện tại) hoặc `query` với cơ chế 2 lớp: thử `performAction(ACTION_CLICK/ACTION_LONG_CLICK)` trước, tự fallback sang `dispatchGesture` tap tại tâm nút nếu wrapper Compose/WebView từ chối action.
   - `tap` / `click_screen` (fallback VLM on-device qua `LiteRT-LM`): Khi phần tử là hình ảnh, Canvas hoặc WebView không xuất hiện trong cây UI, chuyển sang nhấn theo tọa độ từ `capture_snapshot` + `ground_screen` chạy trực tiếp trên thiết bị bằng model Gemma 4 (`.litertlm`). Các ứng dụng Android chuẩn và bảng Cài đặt (`Settings`) hoạt động nhanh và chính xác mà **không cần bật VLM**.
   - **Quản lý model VLM on-device (`VlmModelsActivity`)**:
-    - Vào **Quản lý model VLM** trong màn hình chính để tải preset **Gemma 4 E2B** (~2.4 GB, khuyên dùng RAM >= 6 GB) hoặc **Gemma 4 E4B** (~3.4 GB, RAM >= 8 GB), có hỗ trợ tùy chọn Hugging Face token nếu cần.
+    - Vào **Cài đặt (⚙) → Quản lý model VLM** để tải preset **Gemma 4 E2B** (~2.4 GB, khuyên dùng RAM >= 6 GB) hoặc **Gemma 4 E4B** (~3.4 GB, RAM >= 8 GB), có hỗ trợ tùy chọn Hugging Face token nếu cần.
     - Hoặc chọn **Nhập file `.litertlm` từ máy** qua Android SAF (`OpenDocument`) để dùng file model đã tải sẵn.
     - Hỗ trợ chọn backend **CPU (mặc định, ổn định)** hoặc **GPU (thử nghiệm)**; nếu GPU khởi tạo lỗi trên thiết bị, app tự ghi log cảnh báo và fallback về CPU.
     - **Quản lý RAM**: Engine `LiteRT-LM` chỉ **lazy load** khi thực sự cần gọi `ground_screen`, tự động **unload sau 90 giây nhàn rỗi**, và được giải phóng ngay khi dừng phiên trợ lý.

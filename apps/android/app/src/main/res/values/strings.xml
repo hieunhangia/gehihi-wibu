@@ -12,17 +12,58 @@
     <string name="perm_status_missing">Chưa cấp</string>
     <string name="btn_grant">Cấp quyền</string>
 
-    <string name="section_config">Cấu hình</string>
+    <string name="title_settings">Cài đặt</string>
+    <string name="cd_navigate_up">Quay lại</string>
+    <string name="section_config_summary">Cấu hình hiện tại</string>
+    <string name="status_api_key_configured">Đã cấu hình</string>
+    <string name="status_api_key_missing">Chưa cấu hình</string>
+    <string name="config_summary_primary">API Key: %1$s · %2$s · %3$s</string>
+    <string name="config_summary_secondary">Voice FX: %1$s · VLM: %2$s</string>
+    <string name="status_summary_vlm_on_model">Bật (%1$s)</string>
+    <string name="status_summary_vlm_on_no_model">Bật (chưa có model)</string>
+    <string name="status_summary_vlm_off">Tắt</string>
+
+    <string name="section_settings_gemini">Gemini Live</string>
+    <string name="section_settings_voice_fx">Hiệu ứng giọng nói (Voice FX)</string>
+    <string name="section_settings_tavily">Tìm kiếm web (Tavily)</string>
+    <string name="section_settings_vlm">VLM On-device (LiteRT-LM)</string>
+    <string name="section_settings_tools">Công cụ &amp; Giới hạn Agent</string>
+
     <string name="hint_gemini_api_key">Gemini API Key</string>
     <string name="hint_voice">Giọng nói (mặc định: ja-jp-assistant-7)</string>
     <string name="hint_thinking_level">Mức suy luận (minimal / low / medium / high)</string>
+    <string name="hint_media_resolution">Độ phân giải media (low / medium / high / auto)</string>
+    <string name="hint_voice_fx_preset">Preset Voice FX</string>
+    <string name="hint_voice_pitch">Pitch semitones (-12.0 .. 12.0, tùy chọn)</string>
+    <string name="hint_voice_formant">Formant brightness (-1.0 .. 1.0, tùy chọn)</string>
+    <string name="hint_voice_chest_cut">Chest cut dB (-12.0 .. 6.0, tùy chọn)</string>
     <string name="hint_tavily_api_key">Tavily API Key (tuỳ chọn)</string>
+    <string name="hint_tavily_api_url">Tavily API URL</string>
+    <string name="hint_max_tool_calls_per_turn">Giới hạn tool mỗi lượt (1..500)</string>
+
+    <string name="label_tool_web_search">Tìm kiếm web (web_search)</string>
+    <string name="label_tool_type_text">Nhập văn bản (type_text)</string>
+    <string name="label_tool_clipboard">Bảng nhớ tạm (clipboard)</string>
+    <string name="label_tool_wait">Chờ (wait)</string>
+    <string name="label_tool_click_screen">Chạm màn hình (click_screen)</string>
+    <string name="label_tool_scroll_screen">Cuộn màn hình (scroll_screen)</string>
+    <string name="label_tool_drag_screen">Kéo thả màn hình (drag_screen)</string>
+    <string name="label_tool_system_control">Điều khiển hệ thống (system_control)</string>
+    <string name="label_tool_device_control">Điều khiển thiết bị (device_control)</string>
+
     <string name="label_local_vlm_enabled">Bật VLM On-device (LiteRT-LM fallback)</string>
     <string name="status_local_vlm_none">Chưa có model .litertlm</string>
     <string name="status_local_vlm_active">Model đang chọn: %1$s (%2$s)</string>
     <string name="btn_manage_vlm_models">Quản lý model VLM</string>
-    <string name="btn_save_config">Lưu cấu hình</string>
-    <string name="msg_config_saved">Đã lưu cấu hình thành công.</string>
+    <string name="btn_save_settings">Lưu cài đặt</string>
+    <string name="btn_reset_defaults">Khôi phục mặc định</string>
+    <string name="btn_cancel">Hủy</string>
+    <string name="btn_reset_confirm">Khôi phục</string>
+    <string name="dialog_reset_defaults_title">Khôi phục mặc định?</string>
+    <string name="dialog_reset_defaults_message">Đặt lại tất cả thông số về mặc định theo .env.example? Các API Key đã lưu sẽ được giữ lại.</string>
+    <string name="msg_settings_saved">Đã lưu cài đặt thành công.</string>
+    <string name="msg_defaults_restored">Đã khôi phục mặc định (giữ nguyên API Key).</string>
+    <string name="err_invalid_max_tool_calls">Giới hạn tool mỗi lượt phải là số nguyên từ %1$d đến %2$d.</string>
 
     <string name="title_vlm_models">Quản lý model VLM on-device</string>
     <string name="subtitle_vlm_models">Tải xuống hoặc nhập file Gemma 4 (.litertlm) để chạy grounding trực tiếp trên thiết bị.</string>
@@ -54,7 +95,7 @@
     <string name="section_session">Điều khiển phiên trợ lý</string>
     <string name="status_ready">Sẵn sàng khởi động trợ lý.</string>
     <string name="status_starting">Đang kết nối trợ lý...</string>
-    <string name="status_missing_config">Cần lưu cấu hình hợp lệ trước khi bắt đầu.</string>
+    <string name="status_missing_config">Chưa cấu hình hợp lệ — nhấn biểu tượng Cài đặt (⚙) để thiết lập.</string>
     <string name="status_missing_permissions">Cần cấp đầy đủ 5 quyền hệ thống trước khi bắt đầu.</string>
     <string name="btn_start_assistant">Bắt đầu trợ lý</string>
     <string name="btn_stop_assistant">Dừng trợ lý</string>

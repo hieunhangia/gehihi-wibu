@@ -5,7 +5,6 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.View
-import android.widget.ArrayAdapter
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -23,7 +22,6 @@ import com.gehihiwibu.android.service.AgentForegroundService
 import com.gehihiwibu.android.service.AgentRuntimeHub
 import com.gehihiwibu.android.service.AgentSessionUiState
 import com.gehihiwibu.android.service.SessionPhase
-import com.gehihiwibu.android.vlm.VlmModelCatalog
 import com.gehihiwibu.android.vlm.VlmModelManager
 import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.launch
@@ -57,10 +55,10 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         configStore = AgentConfigStore(this)
-        setupDropdowns()
-        loadConfigIntoForm()
+        currentConfig = configStore.load()
+
+        bindToolbarAndSummary()
         bindPermissionButtons()
-        bindConfigControls()
         bindSessionControls()
         observeSessionState()
         refreshState()
@@ -68,26 +66,25 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        currentConfig = configStore.load()
         refreshState()
     }
 
-    private fun setupDropdowns() {
-        val thinkingOptions = AgentConfig.THINKING_LEVELS
-        val thinkingAdapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_dropdown_item_1line,
-            thinkingOptions
-        )
-        binding.inputThinkingLevel.setAdapter(thinkingAdapter)
+    private fun openSettings() {
+        startActivity(Intent(this, SettingsActivity::class.java))
     }
 
-    private fun loadConfigIntoForm() {
-        currentConfig = configStore.load()
-        binding.inputGeminiApiKey.setText(currentConfig.geminiApiKey)
-        binding.inputVoice.setText(currentConfig.voice)
-        binding.inputThinkingLevel.setText(currentConfig.thinkingLevel, false)
-        binding.inputTavilyApiKey.setText(currentConfig.tavilyApiKey)
-        binding.switchLocalVlmEnabled.isChecked = currentConfig.enableLocalVlm
+    private fun bindToolbarAndSummary() {
+        binding.toolbarMain.setOnMenuItemClickListener { item ->
+            if (item.itemId == R.id.action_settings) {
+                openSettings()
+                true
+            } else {
+                false
+            }
+        }
+        binding.cardConfigSummary.setOnClickListener { openSettings() }
+        binding.btnOpenSettings.setOnClickListener { openSettings() }
     }
 
     private fun bindPermissionButtons() {
@@ -112,34 +109,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun bindConfigControls() {
-        binding.btnManageVlmModels.setOnClickListener {
-            startActivity(Intent(this, VlmModelsActivity::class.java))
-        }
-
-        binding.btnSaveConfig.setOnClickListener {
-            val candidate = readConfigFromForm()
-            val errors = candidate.validate()
-            if (errors.isNotEmpty()) {
-                binding.textConfigFeedback.visibility = View.VISIBLE
-                binding.textConfigFeedback.setTextColor(
-                    ContextCompat.getColor(this, android.R.color.holo_red_dark)
-                )
-                binding.textConfigFeedback.text = errors.joinToString("\n")
-                return@setOnClickListener
-            }
-
-            configStore.save(candidate)
-            currentConfig = candidate
-            binding.textConfigFeedback.visibility = View.VISIBLE
-            binding.textConfigFeedback.setTextColor(
-                ContextCompat.getColor(this, android.R.color.holo_green_dark)
-            )
-            binding.textConfigFeedback.text = getString(R.string.msg_config_saved)
-            updateSessionControlState()
-        }
-    }
-
     private fun bindSessionControls() {
         binding.btnStartAssistant.setOnClickListener {
             val phase = lastSessionState.phase
@@ -148,19 +117,9 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
 
-            val candidate = readConfigFromForm()
-            val formErrors = candidate.validate()
-            if (formErrors.isEmpty() && candidate != currentConfig) {
-                configStore.save(candidate)
-                currentConfig = candidate
-                binding.textConfigFeedback.visibility = View.VISIBLE
-                binding.textConfigFeedback.setTextColor(
-                    ContextCompat.getColor(this, android.R.color.holo_green_dark)
-                )
-                binding.textConfigFeedback.text = getString(R.string.msg_config_saved)
-            }
-
+            currentConfig = configStore.load()
             if (currentConfig.validate().isNotEmpty()) {
+                updateConfigSummary()
                 updateSessionControlState()
                 return@setOnClickListener
             }
@@ -195,21 +154,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun readConfigFromForm(): AgentConfig {
-        val voice = binding.inputVoice.text?.toString().orEmpty().trim()
-            .ifEmpty { AgentConfig.DEFAULT_VOICE }
-        val thinkingLevel = binding.inputThinkingLevel.text?.toString().orEmpty().trim()
-            .ifEmpty { AgentConfig.DEFAULT_THINKING_LEVEL }
-
-        return currentConfig.copy(
-            geminiApiKey = binding.inputGeminiApiKey.text?.toString().orEmpty(),
-            voice = voice,
-            thinkingLevel = thinkingLevel,
-            tavilyApiKey = binding.inputTavilyApiKey.text?.toString().orEmpty(),
-            enableLocalVlm = binding.switchLocalVlmEnabled.isChecked
-        )
-    }
-
     private fun refreshState() {
         lastPermissionStatus = PermissionChecker.checkAll(this)
         updatePermissionRow(
@@ -237,24 +181,43 @@ class MainActivity : AppCompatActivity() {
             binding.btnGrantAccessibility,
             lastPermissionStatus.accessibility
         )
-        updateActiveVlmSummary()
+        updateConfigSummary()
         updateSessionControlState()
     }
 
-    private fun updateActiveVlmSummary() {
-        val modelManager = VlmModelManager(this)
-        val installed = modelManager.listInstalled()
-        val activeId = modelManager.getActiveModelId()
-        val active = installed.firstOrNull { it.id == activeId } ?: installed.firstOrNull()
-        binding.textActiveVlmModel.text = if (active != null) {
-            getString(
-                R.string.status_local_vlm_active,
-                active.displayName,
-                VlmModelCatalog.formatBytes(active.sizeBytes)
-            )
+    private fun updateConfigSummary() {
+        val apiKeyStatus = getString(
+            if (currentConfig.geminiApiKey.isNotBlank()) {
+                R.string.status_api_key_configured
+            } else {
+                R.string.status_api_key_missing
+            }
+        )
+        binding.textConfigSummaryPrimary.text = getString(
+            R.string.config_summary_primary,
+            apiKeyStatus,
+            currentConfig.voice,
+            currentConfig.thinkingLevel
+        )
+
+        val vlmStatus = if (currentConfig.enableLocalVlm) {
+            val modelManager = VlmModelManager(this)
+            val installed = modelManager.listInstalled()
+            val activeId = modelManager.getActiveModelId()
+            val active = installed.firstOrNull { it.id == activeId } ?: installed.firstOrNull()
+            if (active != null) {
+                getString(R.string.status_summary_vlm_on_model, active.displayName)
+            } else {
+                getString(R.string.status_summary_vlm_on_no_model)
+            }
         } else {
-            getString(R.string.status_local_vlm_none)
+            getString(R.string.status_summary_vlm_off)
         }
+        binding.textConfigSummarySecondary.text = getString(
+            R.string.config_summary_secondary,
+            currentConfig.voiceFxPreset,
+            vlmStatus
+        )
     }
 
     private fun updatePermissionRow(statusView: TextView, button: MaterialButton, granted: Boolean) {
