@@ -91,7 +91,8 @@ class AgentAccessibilityService : AccessibilityService(), AccessibilityActions {
             private set
 
         private const val ACTION_TIMEOUT_SECONDS = 5L
-        private const val SCREENSHOT_MIN_INTERVAL_MS = 1050L
+        private val SCREENSHOT_MIN_INTERVAL_MS: Long =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) 1000L else 1050L
         private const val TAP_DURATION_MS = 50L
         private const val DOUBLE_TAP_GAP_MS = 80L
         private const val LONG_PRESS_DURATION_MS = 600L

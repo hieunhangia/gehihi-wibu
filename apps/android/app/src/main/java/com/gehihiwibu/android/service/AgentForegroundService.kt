@@ -43,9 +43,9 @@ class AgentForegroundService : Service() {
 
     companion object {
         private const val TAG = "AgentForegroundService"
-        private const val STREAM_INTERVAL_MS = 1500L
+        private const val STREAM_INTERVAL_MS = 1000L
         private const val STREAM_ERROR_BACKOFF_MS = 500L
-        private const val STREAM_MAX_DIMENSION = 1024
+        private const val STREAM_MAX_DIMENSION = 768
         private const val STREAM_JPEG_QUALITY = 70
 
         const val CHANNEL_ID = "gehihi_wibu_agent"

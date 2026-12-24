@@ -84,7 +84,6 @@ class MainActivity : AppCompatActivity() {
     private fun loadConfigIntoForm() {
         currentConfig = configStore.load()
         binding.inputGeminiApiKey.setText(currentConfig.geminiApiKey)
-        binding.inputGeminiModel.setText(currentConfig.geminiModel)
         binding.inputVoice.setText(currentConfig.voice)
         binding.inputThinkingLevel.setText(currentConfig.thinkingLevel, false)
         binding.inputTavilyApiKey.setText(currentConfig.tavilyApiKey)
@@ -197,18 +196,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun readConfigFromForm(): AgentConfig {
-        val model = binding.inputGeminiModel.text?.toString().orEmpty().trim()
-            .ifEmpty { AgentConfig.DEFAULT_GEMINI_MODEL }
         val voice = binding.inputVoice.text?.toString().orEmpty().trim()
             .ifEmpty { AgentConfig.DEFAULT_VOICE }
+        val thinkingLevel = binding.inputThinkingLevel.text?.toString().orEmpty().trim()
+            .ifEmpty { AgentConfig.DEFAULT_THINKING_LEVEL }
 
-        return AgentConfig(
+        return currentConfig.copy(
             geminiApiKey = binding.inputGeminiApiKey.text?.toString().orEmpty(),
-            geminiModel = model,
             voice = voice,
-            thinkingLevel = binding.inputThinkingLevel.text?.toString().orEmpty(),
-            mediaResolution = currentConfig.mediaResolution,
-            proactiveVideo = currentConfig.proactiveVideo,
+            thinkingLevel = thinkingLevel,
             tavilyApiKey = binding.inputTavilyApiKey.text?.toString().orEmpty(),
             enableLocalVlm = binding.switchLocalVlmEnabled.isChecked
         )

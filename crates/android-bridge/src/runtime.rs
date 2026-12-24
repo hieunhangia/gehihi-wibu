@@ -12,7 +12,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use voice_audio::engine::CaptureEvent;
-use voice_audio::{AudioEngineConfig, AudioEvent, VoiceAudioEngine};
+use voice_audio::{AudioEvent, VoiceAudioEngine};
 
 use crate::ports::{HostBridge, build_platform_ports};
 use crate::protocol::{AndroidSessionConfig, BridgeEvent};
@@ -83,6 +83,8 @@ impl AndroidRuntime {
     pub fn start_session(&self, config: AndroidSessionConfig) -> Result<()> {
         let gemini_cfg = config.to_gemini_config()?;
         let tools_cfg = config.to_builtin_tools_config()?;
+        let audio_cfg = config.to_audio_engine_config()?;
+        let guard_config = config.to_session_guard_config()?;
 
         let mut active_guard = self
             .active
@@ -100,8 +102,8 @@ impl AndroidRuntime {
             voice_override: None,
             initial_screen_active: config.initial_screen_active,
             greet_on_connect: config.greet_on_connect,
+            guard_config,
             tool_policy: Some(Arc::new(DesktopToolPolicy)),
-            ..StartSessionOptions::default()
         };
 
         let _rt_guard = self.rt.enter();
@@ -110,8 +112,7 @@ impl AndroidRuntime {
             let (capture_tx, capture_rx) = mpsc::channel::<CaptureEvent>(AUDIO_CHANNEL_CAPACITY);
             let (audio_event_tx, audio_event_rx) =
                 mpsc::channel::<AudioEvent>(AUDIO_CHANNEL_CAPACITY);
-            let engine =
-                VoiceAudioEngine::start(AudioEngineConfig::default(), capture_tx, audio_event_tx)?;
+            let engine = VoiceAudioEngine::start(audio_cfg, capture_tx, audio_event_tx)?;
             (
                 Arc::new(Mutex::new(Some(engine))),
                 Some(capture_rx),

@@ -14,9 +14,8 @@
 
     <string name="section_config">Cấu hình</string>
     <string name="hint_gemini_api_key">Gemini API Key</string>
-    <string name="hint_gemini_model">Model (mặc định: gemini-4-live)</string>
-    <string name="hint_voice">Giọng nói (mặc định: Aoede)</string>
-    <string name="hint_thinking_level">Mức suy luận (minimal / low / medium / high / trống)</string>
+    <string name="hint_voice">Giọng nói (mặc định: ja-jp-assistant-7)</string>
+    <string name="hint_thinking_level">Mức suy luận (minimal / low / medium / high)</string>
     <string name="hint_tavily_api_key">Tavily API Key (tuỳ chọn)</string>
     <string name="label_local_vlm_enabled">Bật VLM On-device (LiteRT-LM fallback)</string>
     <string name="status_local_vlm_none">Chưa có model .litertlm</string>
