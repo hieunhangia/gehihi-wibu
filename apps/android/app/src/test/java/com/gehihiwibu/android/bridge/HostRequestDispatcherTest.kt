@@ -1,0 +1,293 @@
+package com.gehihiwibu.android.bridge
+
+import com.gehihiwibu.android.accessibility.AccessibilityActions
+import com.gehihiwibu.android.accessibility.SnapshotPayload
+import com.gehihiwibu.android.system.AppEntry
+import com.gehihiwibu.android.system.BatteryData
+import com.gehihiwibu.android.system.BrightnessData
+import com.gehihiwibu.android.system.ConnectivityData
+import com.gehihiwibu.android.system.SystemActions
+import com.gehihiwibu.android.system.SystemStatusData
+import com.gehihiwibu.android.system.VolumeData
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HostRequestDispatcherTest {
+
+    private class FakeAccessibility : AccessibilityActions {
+        val calls = mutableListOf<String>()
+
+        override fun tap(x: Double, y: Double, button: String, doubleClick: Boolean) {
+            calls.add("tap:$x,$y,$button,$doubleClick")
+        }
+
+        override fun scroll(x: Double?, y: Double?, direction: String, ticks: Int) {
+            calls.add("scroll:$x,$y,$direction,$ticks")
+        }
+
+        override fun drag(fromX: Double, fromY: Double, toX: Double, toY: Double) {
+            calls.add("drag:$fromX,$fromY->$toX,$toY")
+        }
+
+        override fun captureSnapshot(maxDimension: Int, jpegQuality: Int): SnapshotPayload {
+            calls.add("snapshot:$maxDimension,$jpegQuality")
+            return SnapshotPayload(
+                mimeType = "image/jpeg",
+                dataBase64 = "abc123",
+                width = 540,
+                height = 1200,
+                sourceWidth = 1080,
+                sourceHeight = 2400
+            )
+        }
+
+        override fun typeText(text: String) {
+            calls.add("type:$text")
+        }
+
+        override fun navigate(action: String) {
+            calls.add("nav:$action")
+        }
+    }
+
+    private class FakeSystem : SystemActions {
+        val calls = mutableListOf<String>()
+        var clipboard: String? = "hello"
+        var brightnessState = BrightnessData(60, "android_settings")
+        var volumeState = VolumeData(40, false, "android_audio")
+        var apps = listOf(AppEntry("com.android.settings", "Settings"))
+
+        override fun getBrightness(): BrightnessData = brightnessState
+
+        override fun setBrightness(percent: Int): BrightnessData {
+            brightnessState = BrightnessData(percent, "android_settings")
+            return brightnessState
+        }
+
+        override fun getVolume(): VolumeData = volumeState
+
+        override fun setVolume(percent: Int): VolumeData {
+            volumeState = volumeState.copy(percent = percent)
+            return volumeState
+        }
+
+        override fun setMute(muted: Boolean?): VolumeData {
+            val next = muted ?: !volumeState.muted
+            volumeState = volumeState.copy(muted = next)
+            return volumeState
+        }
+
+        override fun mediaAction(action: String) {
+            calls.add("media:$action")
+        }
+
+        override fun getSystemStatus(): SystemStatusData = SystemStatusData(
+            os = "android",
+            desktop = null,
+            brightness = brightnessState,
+            volume = volumeState,
+            battery = BatteryData(85, "Charging"),
+            connectivity = ConnectivityData(
+                wifiEnabled = true,
+                wifiSsid = null,
+                bluetoothEnabled = null,
+                mobileDataEnabled = false,
+                airplaneMode = false
+            )
+        )
+
+        override fun clipboardGet(): String? = clipboard
+
+        override fun clipboardSet(text: String) {
+            clipboard = text
+        }
+
+        override fun clipboardClear() {
+            clipboard = null
+        }
+
+        override fun listApps(filter: String?, limit: Int): List<AppEntry> {
+            calls.add("list_apps:$filter,$limit")
+            return apps
+        }
+
+        override fun openApp(query: String): AppEntry {
+            if (query == "missing") {
+                throw IllegalArgumentException("Không tìm thấy ứng dụng phù hợp với 'missing'")
+            }
+            calls.add("open_app:$query")
+            return apps.first()
+        }
+
+        override fun openSettings(target: String) {
+            calls.add("settings:$target")
+        }
+    }
+
+    @Test
+    fun dispatchesAllSupportedOpsAndMatchesProtocolSchemas() {
+        val acc = FakeAccessibility()
+        val sys = FakeSystem()
+        val events = mutableListOf<String>()
+        val dispatcher = HostRequestDispatcher({ acc }, sys) { events.add(it) }
+
+        // Accessibility ops
+        assertTrue(JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"tap","x":0.25,"y":0.75,"button":"left","double_click":true}"""
+        )).getBoolean("ok"))
+
+        assertTrue(JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"scroll","x":null,"y":0.5,"direction":"down","ticks":3}"""
+        )).getBoolean("ok"))
+
+        assertTrue(JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"drag","from_x":0.1,"from_y":0.2,"to_x":0.8,"to_y":0.9,"button":"left"}"""
+        )).getBoolean("ok"))
+
+        val snap = JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"capture_snapshot","max_dimension":1280,"jpeg_quality":85}"""
+        ))
+        assertTrue(snap.getBoolean("ok"))
+        val snapData = snap.getJSONObject("data")
+        assertEquals("image/jpeg", snapData.getString("mime_type"))
+        assertEquals("abc123", snapData.getString("data_base64"))
+        assertEquals(540, snapData.getInt("width"))
+        assertEquals(1200, snapData.getInt("height"))
+        assertEquals(1080, snapData.getInt("source_width"))
+        assertEquals(2400, snapData.getInt("source_height"))
+
+        assertTrue(JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"type_text","text":"xin chao"}"""
+        )).getBoolean("ok"))
+
+        assertTrue(JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"device_navigate","action":"home"}"""
+        )).getBoolean("ok"))
+
+        // press_combo unsupported on Android
+        val combo = JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"press_combo","keys":"Ctrl+V"}"""
+        ))
+        assertFalse(combo.getBoolean("ok"))
+        assertTrue(combo.getString("error").contains("press_combo"))
+
+        // Clipboard ops
+        assertEquals(
+            "hello",
+            JSONObject(dispatcher.dispatchHostRequest("""{"op":"clipboard_get"}"""))
+                .getJSONObject("data").getString("text")
+        )
+        assertTrue(JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"clipboard_set","text":"copied"}"""
+        )).getBoolean("ok"))
+        assertEquals("copied", sys.clipboard)
+        assertTrue(JSONObject(dispatcher.dispatchHostRequest("""{"op":"clipboard_clear"}""")).getBoolean("ok"))
+        assertTrue(
+            JSONObject(dispatcher.dispatchHostRequest("""{"op":"clipboard_get"}"""))
+                .getJSONObject("data").isNull("text")
+        )
+
+        // System ops
+        val b = JSONObject(dispatcher.dispatchHostRequest("""{"op":"set_brightness","percent":77}"""))
+        assertEquals(77, b.getJSONObject("data").getInt("percent"))
+        assertEquals("android_settings", b.getJSONObject("data").getString("backend"))
+        assertEquals(
+            77,
+            JSONObject(dispatcher.dispatchHostRequest("""{"op":"get_brightness"}"""))
+                .getJSONObject("data").getInt("percent")
+        )
+
+        val v = JSONObject(dispatcher.dispatchHostRequest("""{"op":"set_volume","percent":55}"""))
+        assertEquals(55, v.getJSONObject("data").getInt("percent"))
+        assertEquals("android_audio", v.getJSONObject("data").getString("backend"))
+        assertEquals(
+            55,
+            JSONObject(dispatcher.dispatchHostRequest("""{"op":"get_volume"}"""))
+                .getJSONObject("data").getInt("percent")
+        )
+
+        val m = JSONObject(dispatcher.dispatchHostRequest("""{"op":"set_mute","muted":true}"""))
+        assertTrue(m.getJSONObject("data").getBoolean("muted"))
+        val mToggle = JSONObject(dispatcher.dispatchHostRequest("""{"op":"set_mute","muted":null}"""))
+        assertFalse(mToggle.getJSONObject("data").getBoolean("muted"))
+
+        assertTrue(JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"media_action","action":"play_pause"}"""
+        )).getBoolean("ok"))
+
+        val status = JSONObject(dispatcher.dispatchHostRequest("""{"op":"get_system_status"}"""))
+        assertTrue(status.getBoolean("ok"))
+        val statusData = status.getJSONObject("data")
+        assertEquals("android", statusData.getString("os"))
+        assertTrue(statusData.isNull("desktop"))
+        assertEquals(85, statusData.getJSONObject("battery").getInt("percent"))
+        assertEquals("Charging", statusData.getJSONObject("battery").getString("status"))
+        assertTrue(statusData.getJSONObject("connectivity").getBoolean("wifi_enabled"))
+        assertTrue(statusData.getJSONObject("connectivity").isNull("bluetooth_enabled"))
+
+        // App & settings ops
+        val listApps = JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"device_list_apps","filter":"set","limit":10}"""
+        ))
+        assertEquals(
+            "com.android.settings",
+            listApps.getJSONObject("data").getJSONArray("apps").getJSONObject(0).getString("package_name")
+        )
+
+        val openApp = JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"device_open_app","query":"Settings"}"""
+        ))
+        assertEquals("Settings", openApp.getJSONObject("data").getString("label"))
+
+        val missingApp = JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"device_open_app","query":"missing"}"""
+        ))
+        assertFalse(missingApp.getBoolean("ok"))
+        assertTrue(missingApp.getString("error").contains("missing"))
+
+        assertTrue(JSONObject(dispatcher.dispatchHostRequest(
+            """{"op":"device_open_settings","target":"wifi"}"""
+        )).getBoolean("ok"))
+
+        // Event forwarding
+        dispatcher.onSessionEvent("""{"type":"ready"}""")
+        assertEquals(listOf("""{"type":"ready"}"""), events)
+    }
+
+    @Test
+    fun returnsClearErrorWhenAccessibilityServiceUnavailable() {
+        val dispatcher = HostRequestDispatcher({ null }, FakeSystem()) {}
+
+        for (req in listOf(
+            """{"op":"tap","x":0.5,"y":0.5,"button":"left","double_click":false}""",
+            """{"op":"scroll","x":null,"y":null,"direction":"down","ticks":1}""",
+            """{"op":"drag","from_x":0.1,"from_y":0.1,"to_x":0.9,"to_y":0.9,"button":"left"}""",
+            """{"op":"capture_snapshot","max_dimension":1024,"jpeg_quality":80}""",
+            """{"op":"type_text","text":"hi"}""",
+            """{"op":"device_navigate","action":"back"}"""
+        )) {
+            val resp = JSONObject(dispatcher.dispatchHostRequest(req))
+            assertFalse(resp.getBoolean("ok"))
+            assertTrue(resp.getString("error").contains("AccessibilityService"))
+        }
+    }
+
+    @Test
+    fun handlesMalformedJsonAndUnknownOpWithoutThrowing() {
+        val dispatcher = HostRequestDispatcher({ null }, FakeSystem()) {}
+
+        val malformed = JSONObject(dispatcher.dispatchHostRequest("{not-json"))
+        assertFalse(malformed.getBoolean("ok"))
+        assertTrue(malformed.getString("error").isNotBlank())
+
+        val missingOp = JSONObject(dispatcher.dispatchHostRequest("""{"foo":"bar"}"""))
+        assertFalse(missingOp.getBoolean("ok"))
+
+        val unknownOp = JSONObject(dispatcher.dispatchHostRequest("""{"op":"teleport"}"""))
+        assertFalse(unknownOp.getBoolean("ok"))
+        assertTrue(unknownOp.getString("error").contains("teleport"))
+    }
+}

@@ -32,4 +32,6 @@
     <string name="status_missing_permissions">Cần cấp đầy đủ 5 quyền hệ thống trước khi bắt đầu.</string>
     <string name="status_service_placeholder">Dịch vụ trợ lý sẽ được kết nối ở Bước 5.</string>
     <string name="btn_start_assistant">Bắt đầu trợ lý</string>
+
+    <string name="accessibility_service_description">Cho phép trợ lý AI đọc nội dung màn hình, chụp ảnh màn hình và thực hiện thao tác chạm, cuộn, kéo thả hoặc điều hướng thay bạn khi được yêu cầu.</string>
 </resources>
