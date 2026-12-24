@@ -13,15 +13,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "windows")]
 use std::thread;
-use std::time::{Duration, Instant};
+#[cfg(target_os = "windows")]
+use std::time::Instant;
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use tokio::sync::{mpsc, watch};
 
 use crate::cursor::GlobalCursorSample;
 use crate::screen::frame::{
-    DEFAULT_CAPTURE_INTERVAL, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_DIMENSION,
-    DEFAULT_STATIC_HEARTBEAT, EncodedFrame, FrameDeduplicator, RawFrame, encode_frame_jpeg,
+    DEFAULT_CAPTURE_INTERVAL, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_DIMENSION, EncodedFrame, RawFrame,
+    encode_frame_jpeg,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +70,6 @@ pub struct ScreenCaptureConfig {
     pub max_dimension: u32,
     pub jpeg_quality: u8,
     pub capture_interval: Duration,
-    pub static_heartbeat: Duration,
     pub cursor_sink: Option<watch::Sender<Option<GlobalCursorSample>>>,
 }
 
@@ -78,7 +79,6 @@ impl Default for ScreenCaptureConfig {
             max_dimension: DEFAULT_MAX_DIMENSION,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
             capture_interval: DEFAULT_CAPTURE_INTERVAL,
-            static_heartbeat: DEFAULT_STATIC_HEARTBEAT,
             cursor_sink: None,
         }
     }
@@ -130,7 +130,6 @@ enum BackendHandle {
 
 pub struct ScreenCaptureEngine {
     running: Arc<AtomicBool>,
-    immediate_flag: Arc<AtomicBool>,
     event_tx: mpsc::Sender<ScreenEvent>,
     backend: Option<BackendHandle>,
 }
@@ -150,7 +149,6 @@ impl ScreenCaptureEngine {
         }
 
         let running = Arc::new(AtomicBool::new(true));
-        let immediate_flag = Arc::new(AtomicBool::new(false));
         let display_server = detect_display_server();
 
         let backend = match display_server {
@@ -160,7 +158,6 @@ impl ScreenCaptureEngine {
                     config,
                     event_tx.clone(),
                     Arc::clone(&running),
-                    Arc::clone(&immediate_flag),
                     cancel_rx,
                 )
                 .map_err(|err| anyhow::anyhow!(format_screen_error_vietnamese(&err.to_string())))?;
@@ -172,7 +169,6 @@ impl ScreenCaptureEngine {
                     config,
                     event_tx.clone(),
                     Arc::clone(&running),
-                    Arc::clone(&immediate_flag),
                 )
                 .map_err(|err| anyhow::anyhow!(format_screen_error_vietnamese(&err.to_string())))?;
                 BackendHandle::Windows(handle)
@@ -185,14 +181,9 @@ impl ScreenCaptureEngine {
 
         Ok(Self {
             running,
-            immediate_flag,
             event_tx,
             backend: Some(backend),
         })
-    }
-
-    pub fn request_immediate_frame(&self) {
-        self.immediate_flag.store(true, Ordering::Release);
     }
 
     pub fn stop(mut self) {
@@ -219,42 +210,29 @@ impl Drop for ScreenCaptureEngine {
     }
 }
 
-pub(crate) fn process_and_emit_frame(
+pub(crate) fn encode_and_emit_frame(
     frame: &RawFrame,
     config: &ScreenCaptureConfig,
-    dedup: &mut FrameDeduplicator,
-    immediate_flag: &AtomicBool,
     event_tx: &mpsc::Sender<ScreenEvent>,
-) {
-    let force = immediate_flag.swap(false, Ordering::AcqRel);
-    let fingerprint = FrameDeduplicator::compute_fingerprint(frame);
-    if !dedup.should_send(fingerprint, Instant::now(), force) {
-        return;
-    }
-
+) -> Option<EncodedFrame> {
     match encode_frame_jpeg(frame, config.max_dimension, config.jpeg_quality) {
         Ok(encoded) => {
-            let _ = event_tx.try_send(ScreenEvent::Frame(encoded));
+            let _ = event_tx.try_send(ScreenEvent::Frame(encoded.clone()));
+            Some(encoded)
         }
         Err(err) => {
             tracing::warn!(error = %err, "failed to encode captured screen frame");
+            None
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-pub(crate) fn wait_for_next_capture(
-    running: &AtomicBool,
-    immediate_flag: &AtomicBool,
-    interval: Duration,
-) -> bool {
+pub(crate) fn wait_for_next_capture(running: &AtomicBool, interval: Duration) -> bool {
     const SLICE: Duration = Duration::from_millis(50);
     let deadline = Instant::now() + interval;
 
     while running.load(Ordering::Acquire) {
-        if immediate_flag.load(Ordering::Acquire) {
-            return true;
-        }
         let now = Instant::now();
         if now >= deadline {
             return true;
@@ -268,6 +246,8 @@ pub(crate) fn wait_for_next_capture(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     fn assert_send<T: Send>() {}

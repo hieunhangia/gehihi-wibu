@@ -3,7 +3,7 @@ use std::os::fd::OwnedFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self as std_mpsc, TrySendError};
+use std::sync::mpsc::{self as std_mpsc, RecvTimeoutError, TrySendError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,7 @@ use pw::spa::pod::serialize::PodSerializer;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::cursor::{CursorCoordinateSpace, GlobalCursorSample, cursor_sample_changed};
-use crate::screen::frame::{FrameDeduplicator, RawFrame, draw_cursor_marker};
+use crate::screen::frame::{EncodedFrame, RawFrame, draw_cursor_marker};
 use crate::screen::pw_common::{
     StreamVideoFormat, build_buffers_param_pod, build_enum_format_pod, extract_raw_frame,
     parse_raw_video_format,
@@ -28,7 +28,7 @@ use crate::screen::token_store::{
     clear_restore_token, default_restore_token_path, load_restore_token, save_restore_token,
 };
 use crate::screen::{
-    ScreenCaptureConfig, ScreenEvent, format_screen_error_vietnamese, process_and_emit_frame,
+    ScreenCaptureConfig, ScreenEvent, encode_and_emit_frame, format_screen_error_vietnamese,
 };
 
 const PORTAL_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,7 +47,6 @@ impl WaylandCaptureHandle {
         config: ScreenCaptureConfig,
         event_tx: mpsc::Sender<ScreenEvent>,
         running: Arc<AtomicBool>,
-        immediate_flag: Arc<AtomicBool>,
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> Result<Self> {
         if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
@@ -77,7 +76,6 @@ impl WaylandCaptureHandle {
                         config,
                         event_tx.clone(),
                         thread_running,
-                        immediate_flag,
                         ready_tx,
                         stop_rx,
                         cancel_rx,
@@ -148,7 +146,6 @@ async fn run_wayland_session(
     config: ScreenCaptureConfig,
     event_tx: mpsc::Sender<ScreenEvent>,
     running: Arc<AtomicBool>,
-    immediate_flag: Arc<AtomicBool>,
     ready_tx: std_mpsc::SyncSender<Result<()>>,
     stop_rx: oneshot::Receiver<()>,
     mut cancel_rx: Option<watch::Receiver<bool>>,
@@ -183,35 +180,58 @@ async fn run_wayland_session(
 
     let enc_running = Arc::clone(&running);
     let enc_event_tx = event_tx.clone();
-    let enc_immediate = Arc::clone(&immediate_flag);
     let enc_config = config.clone();
     let enc_thread = thread::Builder::new()
         .name("screen-pw-enc".to_string())
         .spawn(move || {
-            let mut dedup = FrameDeduplicator::new(enc_config.static_heartbeat);
+            let interval = enc_config.capture_interval;
+            let mut pending_raw: Option<RawFrame> = None;
+            let mut last_encoded: Option<EncodedFrame> = None;
+            let mut next_emit_at: Option<Instant> = None;
+
             while enc_running.load(Ordering::Acquire) {
-                match frame_rx.recv() {
+                let Some(deadline) = next_emit_at else {
+                    match frame_rx.recv() {
+                        Ok(frame) => {
+                            if !enc_running.load(Ordering::Acquire) {
+                                break;
+                            }
+                            last_encoded = encode_and_emit_frame(&frame, &enc_config, &enc_event_tx);
+                            next_emit_at = Some(Instant::now() + interval);
+                        }
+                        Err(_) => break,
+                    }
+                    continue;
+                };
+
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match frame_rx.recv_timeout(wait) {
                     Ok(frame) => {
+                        pending_raw = Some(frame);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
                         if !enc_running.load(Ordering::Acquire) {
                             break;
                         }
-                        process_and_emit_frame(
-                            &frame,
-                            &enc_config,
-                            &mut dedup,
-                            &enc_immediate,
-                            &enc_event_tx,
-                        );
+                        if let Some(frame) = pending_raw.take() {
+                            if let Some(encoded) =
+                                encode_and_emit_frame(&frame, &enc_config, &enc_event_tx)
+                            {
+                                last_encoded = Some(encoded);
+                            }
+                        } else if let Some(encoded) = &last_encoded {
+                            let _ = enc_event_tx.try_send(ScreenEvent::Frame(encoded.clone()));
+                        }
+                        next_emit_at = Some(Instant::now() + interval);
                     }
-                    Err(_) => break,
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
         })
         .context("failed to spawn PipeWire encoder thread")?;
 
     let pw_running = Arc::clone(&running);
-    let pw_immediate = Arc::clone(&immediate_flag);
-    let pw_interval = config.capture_interval;
+    let pw_interval = (config.capture_interval / 2).max(Duration::from_millis(100));
     let pw_node_id = portal.node_id;
     let pw_fd = portal.fd;
     let pw_using_metadata_cursor = portal.using_metadata_cursor;
@@ -228,7 +248,6 @@ async fn run_wayland_session(
                 pw_node_id,
                 pw_interval,
                 pw_running,
-                pw_immediate,
                 pw_using_metadata_cursor,
                 cursor_sink,
                 frame_tx,
@@ -518,7 +537,6 @@ fn run_pipewire_loop(
     node_id: u32,
     capture_interval: std::time::Duration,
     running: Arc<AtomicBool>,
-    immediate_flag: Arc<AtomicBool>,
     using_metadata_cursor: bool,
     cursor_sink: Option<watch::Sender<Option<GlobalCursorSample>>>,
     frame_tx: std_mpsc::SyncSender<RawFrame>,
@@ -785,12 +803,10 @@ fn run_pipewire_loop(
                 }
             }
 
-            let force = immediate_flag.load(Ordering::Acquire);
-            let due = force
-                || match user_data.last_capture {
-                    None => true,
-                    Some(prev) => now.saturating_duration_since(prev) >= capture_interval,
-                };
+            let due = match user_data.last_capture {
+                None => true,
+                Some(prev) => now.saturating_duration_since(prev) >= capture_interval,
+            };
             if !due {
                 return;
             }
@@ -922,14 +938,12 @@ mod tests {
         let (_tx, rx) = watch::channel(true);
         let (event_tx, mut event_rx) = mpsc::channel(4);
         let running = Arc::new(AtomicBool::new(true));
-        let immediate_flag = Arc::new(AtomicBool::new(false));
 
         let started = Instant::now();
         let res = WaylandCaptureHandle::start(
             ScreenCaptureConfig::default(),
             event_tx,
             running,
-            immediate_flag,
             Some(rx),
         );
         let elapsed = started.elapsed();

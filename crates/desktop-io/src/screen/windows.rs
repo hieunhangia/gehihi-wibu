@@ -17,10 +17,10 @@ use tokio::sync::mpsc;
 use xcap::{Frame as XcapFrame, FrameReceiver, Monitor, VideoRecorder, VideoRecorderOptions};
 
 #[cfg(target_os = "windows")]
-use crate::screen::frame::{FrameDeduplicator, PixelFormat, RawFrame};
+use crate::screen::frame::{PixelFormat, RawFrame};
 #[cfg(target_os = "windows")]
 use crate::screen::{
-    ScreenCaptureConfig, ScreenEvent, format_screen_error_vietnamese, process_and_emit_frame,
+    ScreenCaptureConfig, ScreenEvent, encode_and_emit_frame, format_screen_error_vietnamese,
     wait_for_next_capture,
 };
 
@@ -258,7 +258,6 @@ impl WindowsCaptureHandle {
         config: ScreenCaptureConfig,
         event_tx: mpsc::Sender<ScreenEvent>,
         running: Arc<AtomicBool>,
-        immediate_flag: Arc<AtomicBool>,
     ) -> Result<Self> {
         crate::init_windows_dpi_awareness();
         let _initial_monitor = find_primary_monitor()?;
@@ -267,7 +266,6 @@ impl WindowsCaptureHandle {
         let thread = thread::Builder::new()
             .name("screen-win".to_string())
             .spawn(move || {
-                let mut dedup = FrameDeduplicator::new(config.static_heartbeat);
                 let mut recovery = CaptureRecoveryState::new();
                 let mut session: Option<CaptureSession> = None;
                 let target_fps = target_fps_from_interval(config.capture_interval);
@@ -283,22 +281,12 @@ impl WindowsCaptureHandle {
                         if recovery.on_success() {
                             let _ = event_tx.try_send(ScreenEvent::StateChanged { active: true });
                         }
-                        process_and_emit_frame(
-                            frame,
-                            &config,
-                            &mut dedup,
-                            &immediate_flag,
-                            &event_tx,
-                        );
+                        let _ = encode_and_emit_frame(frame, &config, &event_tx);
                         Ok(())
                     })();
 
                     let continue_loop = match frame_result {
-                        Ok(()) => wait_for_next_capture(
-                            &thread_running,
-                            &immediate_flag,
-                            config.capture_interval,
-                        ),
+                        Ok(()) => wait_for_next_capture(&thread_running, config.capture_interval),
                         Err(err) => {
                             session = None;
                             let (entered_degraded, backoff) = recovery.on_error();

@@ -267,7 +267,6 @@ pub async fn run_controller_loop(
                                     },
                                 )
                             } else {
-                                rt.flush_pending_initial_screen_frame();
                                 RuntimeStep::Continue
                             }
                         } else {
@@ -441,11 +440,6 @@ pub async fn run_controller_loop(
             session_ev = rt.session_rx.recv() => match session_ev {
                 Some(SessionEvent::Ready { .. }) => {
                     rt.ready = true;
-                    if !rt.pending_initial_screen_frame
-                        && let Some(screen) = &rt.screen
-                    {
-                        screen.request_immediate_frame();
-                    }
                     let step = emit_ui_event(
                         &event_tx,
                         wake.as_ref(),
@@ -471,14 +465,7 @@ pub async fn run_controller_loop(
                     RuntimeStep::Continue
                 }
                 Some(SessionEvent::Activity(activity)) => {
-                    let was_reconnecting = rt.is_reconnecting;
                     rt.is_reconnecting = activity.state == ServerActivityState::Reconnecting;
-                    if was_reconnecting && !rt.is_reconnecting && rt.ready {
-                        rt.pending_initial_screen_frame = false;
-                        if let Some(screen) = &rt.screen {
-                            screen.request_immediate_frame();
-                        }
-                    }
                     emit_ui_event(
                         &event_tx,
                         wake.as_ref(),
@@ -503,7 +490,6 @@ pub async fn run_controller_loop(
                 }
                 Some(SessionEvent::Interrupted) => {
                     rt.audio.interrupt_playback();
-                    rt.flush_pending_initial_screen_frame();
                     if let Some(sample) = rt.lip_sync.reset()
                         && matches!(
                             emit_ui_event(
@@ -528,7 +514,6 @@ pub async fn run_controller_loop(
                 }
                 Some(SessionEvent::TurnComplete) => {
                     rt.audio.flush_playback_fx();
-                    rt.flush_pending_initial_screen_frame();
                     emit_ui_event(
                         &event_tx,
                         wake.as_ref(),
@@ -721,24 +706,10 @@ impl LipSyncBridge {
     }
 }
 
-fn should_flush_pending_initial_screen_frame(
-    pending: &mut bool,
-    ready: bool,
-    is_reconnecting: bool,
-) -> bool {
-    if *pending && ready && !is_reconnecting {
-        *pending = false;
-        true
-    } else {
-        false
-    }
-}
-
 struct ActiveRuntime {
     run_id: u64,
     ready: bool,
     is_reconnecting: bool,
-    pending_initial_screen_frame: bool,
     session: SessionHandle,
     session_rx: mpsc::Receiver<SessionEvent>,
     session_join: JoinHandle<()>,
@@ -752,19 +723,6 @@ struct ActiveRuntime {
     cursor_rx: watch::Receiver<Option<GlobalCursorSample>>,
     avatar_state_rx: Option<broadcast::Receiver<AvatarStateCommand>>,
     screen_off_sentinel: Option<Bytes>,
-}
-
-impl ActiveRuntime {
-    fn flush_pending_initial_screen_frame(&mut self) {
-        if should_flush_pending_initial_screen_frame(
-            &mut self.pending_initial_screen_frame,
-            self.ready,
-            self.is_reconnecting,
-        ) && let Some(screen) = &self.screen
-        {
-            screen.request_immediate_frame();
-        }
-    }
 }
 
 fn spawn_stop_pending_audio(audio_join: JoinHandle<anyhow::Result<VoiceAudioEngine>>) {
@@ -1046,7 +1004,6 @@ async fn start_runtime(
         run_id,
         ready: false,
         is_reconnecting: false,
-        pending_initial_screen_frame: app_cfg.gemini_greet_on_connect && screen.is_some(),
         session,
         session_rx,
         session_join,
@@ -1282,25 +1239,5 @@ mod tests {
 
         assert_eq!(bridge.reset(), Some(LipSyncSample::silent()));
         assert_eq!(bridge.reset(), None);
-    }
-
-    #[test]
-    fn initial_screen_frame_deferral_respects_greet_ready_and_reconnect() {
-        // greet_on_connect = false -> never deferred; Ready requests immediately.
-        let greet_on_connect = false;
-        let has_screen = true;
-        let mut pending = greet_on_connect && has_screen;
-        assert!(!pending);
-        assert!(!should_flush_pending_initial_screen_frame(&mut pending, true, false));
-
-        // greet_on_connect = true -> deferred until ready and not reconnecting, then flushed once.
-        let mut pending = true;
-        assert!(!should_flush_pending_initial_screen_frame(&mut pending, false, false));
-        assert!(pending);
-        assert!(!should_flush_pending_initial_screen_frame(&mut pending, true, true));
-        assert!(pending);
-        assert!(should_flush_pending_initial_screen_frame(&mut pending, true, false));
-        assert!(!pending);
-        assert!(!should_flush_pending_initial_screen_frame(&mut pending, true, false));
     }
 }

@@ -99,7 +99,6 @@ pub struct SessionState {
     resumption_handle: Option<String>,
     resumption_resumable: bool,
     reconnecting: bool,
-    awaiting_greeting: bool,
     turn_in_progress: bool,
     interaction_in_progress: bool,
     pending_go_away_reconnect: bool,
@@ -121,7 +120,6 @@ impl fmt::Debug for SessionState {
             )
             .field("resumption_resumable", &self.resumption_resumable)
             .field("reconnecting", &self.reconnecting)
-            .field("awaiting_greeting", &self.awaiting_greeting)
             .field("turn_in_progress", &self.turn_in_progress)
             .field("interaction_in_progress", &self.interaction_in_progress)
             .field("pending_go_away_reconnect", &self.pending_go_away_reconnect)
@@ -143,7 +141,6 @@ impl SessionState {
             resumption_handle: None,
             resumption_resumable: false,
             reconnecting: false,
-            awaiting_greeting: false,
             turn_in_progress: false,
             interaction_in_progress: false,
             pending_go_away_reconnect: false,
@@ -175,23 +172,6 @@ impl SessionState {
         self.reconnecting
     }
 
-    pub fn on_greeting_sent(&mut self) {
-        self.awaiting_greeting = true;
-    }
-
-    pub fn clear_awaiting_greeting(&mut self) {
-        self.awaiting_greeting = false;
-    }
-
-    pub fn is_busy_for_periodic_video(&self) -> bool {
-        self.reconnecting
-            || self.awaiting_greeting
-            || self.turn_in_progress
-            || self.interaction_in_progress
-            || !self.active_tools.is_empty()
-            || self.pending_tool_followup
-    }
-
     pub fn active_tool_count(&self) -> usize {
         self.active_tools.len()
     }
@@ -215,7 +195,6 @@ impl SessionState {
     }
 
     pub fn on_model_output(&mut self) {
-        self.awaiting_greeting = false;
         if !self.turn_in_progress {
             self.pending_tool_followup = false;
         }
@@ -224,13 +203,11 @@ impl SessionState {
 
     /// Mark the current model turn complete while preserving non-blocking tools and interaction state.
     pub fn on_turn_complete(&mut self) {
-        self.awaiting_greeting = false;
         self.turn_in_progress = false;
     }
 
     /// Clear turn and interaction progress on interruption while preserving active tools.
     pub fn on_interrupted(&mut self) {
-        self.awaiting_greeting = false;
         self.turn_in_progress = false;
         self.interaction_in_progress = false;
         self.pending_tool_followup = false;
@@ -267,7 +244,6 @@ impl SessionState {
     pub fn should_reconnect_for_go_away(&self) -> bool {
         self.pending_go_away_reconnect
             && !self.reconnecting
-            && !self.awaiting_greeting
             && !self.turn_in_progress
             && !self.interaction_in_progress
             && self.active_tools.is_empty()
@@ -353,7 +329,6 @@ impl SessionState {
         let handle = self.resumption_handle.take()?;
         self.session_gen = self.session_gen.wrapping_add(1);
         self.active_tools.clear();
-        self.awaiting_greeting = false;
         self.turn_in_progress = false;
         self.interaction_in_progress = false;
         self.resumption_resumable = false;
@@ -686,66 +661,5 @@ mod tests {
 
         state.on_turn_complete();
         assert!(state.should_reconnect_for_go_away());
-    }
-
-    #[test]
-    fn awaiting_greeting_and_periodic_video_busy_states() {
-        let mut state = SessionState::new(true, true);
-        state.on_resumption_update(Some("handle-greeting".to_string()), true);
-        assert_eq!(state.on_go_away(), GoAwayDecision::DeferReconnect);
-        assert!(!state.is_busy_for_periodic_video());
-        assert!(state.should_reconnect_for_go_away());
-
-        // awaiting_greeting blocks periodic video and defers go_away reconnect
-        state.on_greeting_sent();
-        assert!(state.is_busy_for_periodic_video());
-        assert!(!state.should_reconnect_for_go_away());
-        assert!(format!("{state:?}").contains("awaiting_greeting: true"));
-
-        // clear_awaiting_greeting clears it directly
-        state.clear_awaiting_greeting();
-        assert!(!state.is_busy_for_periodic_video());
-        assert!(state.should_reconnect_for_go_away());
-
-        // on_model_output clears awaiting_greeting and sets turn_in_progress
-        state.on_greeting_sent();
-        state.on_model_output();
-        assert!(state.is_busy_for_periodic_video());
-        state.on_turn_complete();
-        assert!(!state.is_busy_for_periodic_video());
-        assert!(state.should_reconnect_for_go_away());
-
-        // on_turn_complete clears awaiting_greeting
-        state.on_greeting_sent();
-        state.on_turn_complete();
-        assert!(!state.is_busy_for_periodic_video());
-
-        // on_interrupted clears awaiting_greeting
-        state.on_greeting_sent();
-        state.on_interrupted();
-        assert!(!state.is_busy_for_periodic_video());
-
-        // interaction_in_progress blocks periodic video
-        state.on_interaction_status(InteractionStatus::InProgress);
-        assert!(state.is_busy_for_periodic_video());
-        state.on_interaction_status(InteractionStatus::Idle);
-        assert!(!state.is_busy_for_periodic_video());
-
-        // active_tools and pending_tool_followup block periodic video
-        let sgen = state.session_gen();
-        let t = state.start_tool(Some("c1".to_string()), "click_screen", "Clicking");
-        assert!(state.is_busy_for_periodic_video());
-        assert!(state.finish_tool(sgen, t.run_id));
-        state.on_tool_response_sent(true);
-        assert!(state.is_busy_for_periodic_video());
-        state.on_interrupted();
-        assert!(!state.is_busy_for_periodic_video());
-
-        // begin_reconnect clears awaiting_greeting and sets reconnecting
-        state.on_greeting_sent();
-        assert!(state.begin_reconnect().is_some());
-        assert!(state.is_busy_for_periodic_video());
-        state.finish_reconnect();
-        assert!(!state.is_busy_for_periodic_video());
     }
 }

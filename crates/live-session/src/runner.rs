@@ -28,7 +28,6 @@ const CMD_CHANNEL_CAPACITY: usize = 64;
 const EVENT_CHANNEL_CAPACITY: usize = 128;
 pub const MAX_VIDEO_FRAME_BYTES: usize = 1024 * 1024;
 const PERIODIC_VIDEO_MIN_INTERVAL: Duration = Duration::from_millis(1000);
-const POST_TOOL_VIDEO_COOLDOWN: Duration = Duration::from_millis(1500);
 const RECONNECT_BACKOFFS: [Duration; 3] = [
     Duration::from_millis(200),
     Duration::from_millis(600),
@@ -584,7 +583,6 @@ async fn run_session_inner(
             .await;
             return;
         }
-        session_state.on_greeting_sent();
     }
 
     if !emit_event(
@@ -604,8 +602,7 @@ async fn run_session_inner(
     let mut session_guard = SessionGuard::new(opts.guard_config);
     let mut active_tool_meta: HashMap<ToolRunId, ActiveToolMeta> = HashMap::new();
     let mut next_silent_run_id: u64 = 1;
-    let mut last_periodic_video_at: Option<tokio::time::Instant> = None;
-    let mut last_tool_activity_at: Option<tokio::time::Instant> = None;
+    let mut last_video_sent_at: Option<tokio::time::Instant> = None;
 
     loop {
         let step = tokio::select! {
@@ -684,9 +681,7 @@ async fn run_session_inner(
                                 {
                                     Ok(sent) => {
                                         if sent {
-                                            let now = tokio::time::Instant::now();
-                                            last_tool_activity_at = Some(now);
-                                            last_periodic_video_at = Some(now);
+                                            last_video_sent_at = Some(tokio::time::Instant::now());
                                         }
                                         annotate_verification_frame_sent(
                                             &mut msg.payload.response,
@@ -705,7 +700,6 @@ async fn run_session_inner(
                                 Ok(()) => {
                                     session_state.on_tool_response_sent(followup);
                                     if is_busy {
-                                        last_tool_activity_at = Some(tokio::time::Instant::now());
                                         if let Some(message) = msg.error_notice
                                             && !emit_event(
                                                 event_tx,
@@ -768,8 +762,7 @@ async fn run_session_inner(
                     tool_handles,
                     silent_tool_handles,
                     &mut active_tool_meta,
-                    &mut last_periodic_video_at,
-                    last_tool_activity_at,
+                    &mut last_video_sent_at,
                     event_tx,
                 )
                 .await
@@ -814,8 +807,7 @@ async fn run_session_inner(
                     ReconnectOutcome::Reconnected((new_tx, new_rx)) => {
                         *active_tx = Some(new_tx);
                         gemini_rx = new_rx;
-                        last_periodic_video_at = None;
-                        last_tool_activity_at = None;
+                        last_video_sent_at = None;
                     }
                     ReconnectOutcome::Aborted => break,
                 }
@@ -835,8 +827,7 @@ async fn handle_command(
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
     silent_tool_handles: &mut HashMap<u64, (Option<String>, JoinHandle<()>)>,
     active_tool_meta: &mut HashMap<ToolRunId, ActiveToolMeta>,
-    last_periodic_video_at: &mut Option<tokio::time::Instant>,
-    last_tool_activity_at: Option<tokio::time::Instant>,
+    last_video_sent_at: &mut Option<tokio::time::Instant>,
     event_tx: &mpsc::Sender<SessionEvent>,
 ) -> LoopStep {
     let Some(cmd) = cmd else {
@@ -860,36 +851,18 @@ async fn handle_command(
             }
         }
         SessionCommand::VideoFrame { mime_type, data } => {
-            let suppressed = session_state.screen_active()
-                && (if session_state.is_busy_for_periodic_video() {
-                    tracing::debug!(
-                        "Suppressing periodic video frame while session is busy (greeting/turn/thinking/tool/followup)"
-                    );
-                    true
-                } else if last_tool_activity_at
-                    .is_some_and(|t| t.elapsed() < POST_TOOL_VIDEO_COOLDOWN)
-                {
-                    tracing::debug!(
-                        "Suppressing periodic video frame during post-tool cooldown"
-                    );
-                    true
-                } else if last_periodic_video_at
-                    .is_some_and(|t| t.elapsed() < PERIODIC_VIDEO_MIN_INTERVAL)
-                {
-                    tracing::debug!("Suppressing periodic video frame below min interval");
-                    true
-                } else {
-                    false
-                });
+            let throttled = session_state.screen_active()
+                && last_video_sent_at.is_some_and(|t| t.elapsed() < PERIODIC_VIDEO_MIN_INTERVAL);
 
-            if suppressed {
+            if throttled {
+                tracing::debug!("Dropping video frame arriving faster than 1 FPS");
                 Ok(())
             } else {
                 match validate_video_frame_bytes(mime_type, &data) {
                     Ok(norm_mime) => {
                         let res = send_with_timeout(tx.send_video_frame(norm_mime, &data)).await;
                         if res.is_ok() && session_state.screen_active() {
-                            *last_periodic_video_at = Some(tokio::time::Instant::now());
+                            *last_video_sent_at = Some(tokio::time::Instant::now());
                         }
                         res
                     }
@@ -906,7 +879,6 @@ async fn handle_command(
             if trimmed.is_empty() {
                 Ok(())
             } else {
-                session_state.clear_awaiting_greeting();
                 session_state.clear_pending_tool_followup();
                 session_guard.on_user_input();
                 send_with_timeout(tx.send_text(trimmed)).await
@@ -1029,7 +1001,6 @@ async fn handle_gemini_events(
             }
             GeminiEvent::InputTranscript { text } => {
                 if !text.trim().is_empty() {
-                    session_state.clear_awaiting_greeting();
                     session_state.clear_pending_tool_followup();
                     session_guard.on_user_input();
                 }
@@ -4215,21 +4186,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn periodic_video_suppressed_during_greeting_turn_and_non_visual_tool_cooldown() {
-        struct QuickNonVisualTool;
-        impl Tool for QuickNonVisualTool {
+    async fn video_frames_stream_at_1fps_and_respect_post_action_and_sentinel() {
+        struct VisualTool;
+        impl Tool for VisualTool {
             fn name(&self) -> &'static str {
-                "quick_non_visual"
+                "visual_tool"
             }
             fn declaration(&self) -> FunctionDeclaration {
                 FunctionDeclaration {
-                    name: "quick_non_visual".to_string(),
-                    description: "quick non-visual busy tool".to_string(),
+                    name: "visual_tool".to_string(),
+                    description: "tool with post-action frame".to_string(),
                     parameters: json!({ "type": "object", "properties": {} }),
                 }
             }
             fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
-                Box::pin(async { ToolOutcome::ok(json!({ "ok": true })) })
+                Box::pin(async {
+                    ToolOutcome::ok(json!({ "ok": true }))
+                        .with_post_action_frame("image/jpeg", Bytes::from_static(b"post-action"))
+                })
             }
         }
 
@@ -4252,40 +4226,20 @@ mod tests {
                 serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
             assert_eq!(greeting["realtimeInput"]["text"], INITIAL_GREETING_TRIGGER);
 
-            // Start greeting speech (turn_in_progress = true), then finish it.
-            write
-                .send(Message::text(
-                    json!({
-                        "serverContent": {
-                            "modelTurn": { "parts": [{ "text": "Chào senpai!" }] }
-                        }
-                    })
-                    .to_string(),
-                ))
-                .await
-                .unwrap();
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            write
-                .send(Message::text(
-                    json!({ "serverContent": { "turnComplete": true } }).to_string(),
-                ))
-                .await
-                .unwrap();
-
-            // 2. Only `after-greeting` should arrive (frames during greeting & turn were suppressed).
-            let after_greeting: Value =
+            // 2. First frame passes immediately even while greeting has not finished; rapid second frame is rate-limited at 1 FPS.
+            let first: Value =
                 serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
             assert_eq!(
-                after_greeting["realtimeInput"]["video"]["data"],
-                STANDARD.encode(b"after-greeting")
+                first["realtimeInput"]["video"]["data"],
+                STANDARD.encode(b"first-frame")
             );
 
-            // 3. Run a non-visual busy tool (no post_action_frame).
+            // 3. Post-action frame from tool bypasses 1 FPS throttle immediately.
             write
                 .send(Message::text(
                     json!({
                         "toolCall": {
-                            "functionCalls": [{ "id": "nv-1", "name": "quick_non_visual", "args": {} }]
+                            "functionCalls": [{ "id": "vt-1", "name": "visual_tool", "args": {} }]
                         }
                     })
                     .to_string(),
@@ -4293,25 +4247,17 @@ mod tests {
                 .await
                 .unwrap();
 
+            let post_action: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                post_action["realtimeInput"]["video"]["data"],
+                STANDARD.encode(b"post-action")
+            );
             let tool_resp: Value =
                 serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-            assert_eq!(tool_resp["toolResponse"]["functionResponses"][0]["id"], "nv-1");
+            assert_eq!(tool_resp["toolResponse"]["functionResponses"][0]["id"], "vt-1");
 
-            // Model follows up and completes turn while POST_TOOL_VIDEO_COOLDOWN is still active.
-            write
-                .send(Message::text(
-                    json!({
-                        "serverContent": {
-                            "modelTurn": { "parts": [{ "text": "Xong rồi nè!" }] },
-                            "turnComplete": true
-                        }
-                    })
-                    .to_string(),
-                ))
-                .await
-                .unwrap();
-
-            // 4. Turn off screen to send sentinel; frame during cooldown & pending_tool_followup must have been dropped.
+            // 4. Screen-off sentinel bypasses 1 FPS throttle immediately.
             let ctx_off: Value =
                 serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
             assert!(ctx_off.get("contextUpdate").is_some());
@@ -4320,7 +4266,7 @@ mod tests {
                 serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
             assert_eq!(
                 sentinel["realtimeInput"]["video"]["data"],
-                STANDARD.encode(b"sentinel-after-nv")
+                STANDARD.encode(b"sentinel-off")
             );
 
             while let Some(Ok(msg)) = read.next().await {
@@ -4331,7 +4277,7 @@ mod tests {
         });
 
         let mut reg = ToolRegistry::new();
-        reg.register(QuickNonVisualTool).unwrap();
+        reg.register(VisualTool).unwrap();
 
         let (handle, mut rx, join) = spawn_session(
             test_session_config(format!("ws://{addr}")),
@@ -4345,18 +4291,10 @@ mod tests {
 
         assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
 
-        // Immediately after Ready, awaiting_greeting is true -> must be suppressed.
-        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"during-awaiting")));
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        // During turn_in_progress -> must be suppressed.
-        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"during-turn")));
+        // First frame goes through even right after greeting trigger; second frame within 1s is dropped.
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"first-frame")));
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"too-fast")));
 
-        assert_eq!(recv_event(&mut rx).await, SessionEvent::TurnComplete);
-
-        // Now idle -> frame passes immediately.
-        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"after-greeting")));
-
-        // Wait for non-visual busy tool to run and finish.
         assert!(matches!(
             recv_event(&mut rx).await,
             SessionEvent::Activity(a) if a.state == crate::state::ServerActivityState::ToolRunning
@@ -4366,16 +4304,12 @@ mod tests {
             SessionEvent::Activity(ServerActivity::idle())
         );
 
-        // While pending_tool_followup is true -> must be suppressed.
-        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"during-followup")));
-        assert_eq!(recv_event(&mut rx).await, SessionEvent::TurnComplete);
+        // Regular frame immediately after post-action frame is rate-limited at 1 FPS.
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"after-tool-too-fast")));
 
-        // Even after TurnComplete, POST_TOOL_VIDEO_COOLDOWN (1500ms) is still active -> must be suppressed.
-        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"during-nv-cooldown")));
-
-        // Screen-off sentinel bypasses cooldown.
+        // Screen-off sentinel bypasses 1 FPS limit.
         handle.send_screen_state(false).await.unwrap();
-        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"sentinel-after-nv")));
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"sentinel-off")));
 
         tokio::time::sleep(Duration::from_millis(50)).await;
         handle.request_stop();

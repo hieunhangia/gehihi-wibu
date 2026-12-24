@@ -4,7 +4,7 @@
   - Thu âm micro và phát âm thanh phản hồi độ trễ thấp, hỗ trợ ngắt lời tự nhiên (barge-in).
   - **Chủ động chào hỏi theo khung giờ** ngay khi kết nối thành công lần đầu (và không chào lặp khi tự nối lại phiên qua Session Resumption).
 - **Chia sẻ toàn màn hình trực tiếp:**
-  - Gửi khung hình định kỳ giới hạn tối thiểu `1000 ms` (~1 FPS) định dạng JPEG (kích thước tối đa `1024 px`), tự tạm chặn khi phiên đang bận (`is_busy_for_periodic_video`: chờ lời chào, đang nói, suy nghĩ, tool đang chạy hoặc chờ phản hồi sau tool), áp dụng cooldown `1500 ms` sau hoạt động của tool bận (`POST_TOOL_VIDEO_COOLDOWN`) và tự động lọc khung hình tĩnh để tiết kiệm băng thông.
+  - Gửi khung hình liên tục đúng chuẩn **1 FPS** (`1000 ms`) định dạng JPEG (kích thước tối đa `768 px`) để Gemini 4 Live xử lý chủ động (`proactiveVideo = true`); `live-session` giới hạn tốc độ tối đa 1 FPS và ưu tiên đi thẳng cho ảnh xác minh `post_action_frame` của tool.
   - Hỗ trợ native trên **Linux Wayland** (`xdg-desktop-portal` + `PipeWire`, tự động lưu và xoay vòng `restore_token` để chỉ cần cấp quyền 1 lần) và **Windows** (`xcap`).
 - **Xử lý âm thanh & Voice FX thuần Rust:**
   - Khử tiếng vọng WebRTC **AEC3 + lọc nhiễu NS + cân bằng âm lượng AGC2** qua `sonora` kết hợp `cpal` và `EchoGuard`, cho phép dùng loa ngoài mà không bị vọng tiếng và vẫn ngắt lời tự nhiên.

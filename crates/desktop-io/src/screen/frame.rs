@@ -1,4 +1,4 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
@@ -8,11 +8,10 @@ use image::{Rgb, RgbImage};
 
 pub const MAX_VIDEO_FRAME_BYTES: usize = 1024 * 1024;
 
-pub const DEFAULT_MAX_DIMENSION: u32 = 1024;
+pub const DEFAULT_MAX_DIMENSION: u32 = 768;
 pub const DEFAULT_JPEG_QUALITY: u8 = 78;
 pub const FALLBACK_JPEG_QUALITY: u8 = 55;
 pub const DEFAULT_CAPTURE_INTERVAL: Duration = Duration::from_millis(1000);
-pub const DEFAULT_STATIC_HEARTBEAT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {
@@ -169,95 +168,6 @@ pub fn encode_frame_jpeg(frame: &RawFrame, max_dim: u32, quality: u8) -> Result<
         width: tw,
         height: th,
     })
-}
-
-/// Skips redundant encoding/uploads when the desktop screen is static, while still
-/// allowing periodic heartbeats and forced immediate frames.
-#[derive(Debug, Clone)]
-pub struct FrameDeduplicator {
-    last_hash: Option<u64>,
-    last_sent_at: Option<Instant>,
-    heartbeat_interval: Duration,
-}
-
-impl FrameDeduplicator {
-    pub fn new(heartbeat_interval: Duration) -> Self {
-        Self {
-            last_hash: None,
-            last_sent_at: None,
-            heartbeat_interval,
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.last_hash = None;
-        self.last_sent_at = None;
-    }
-
-    /// Fast FNV-1a 64-bit fingerprint sampling strided pixels along valid row spans.
-    pub fn compute_fingerprint(frame: &RawFrame) -> u64 {
-        const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-        const FNV_PRIME: u64 = 0x100000001b3;
-
-        let mut hash = FNV_OFFSET_BASIS;
-        let mut mix = |bytes: &[u8]| {
-            for &b in bytes {
-                hash ^= u64::from(b);
-                hash = hash.wrapping_mul(FNV_PRIME);
-            }
-        };
-
-        mix(&frame.width.to_le_bytes());
-        mix(&frame.height.to_le_bytes());
-        let fmt_tag: u8 = match frame.format {
-            PixelFormat::Rgba => 1,
-            PixelFormat::Bgra => 2,
-            PixelFormat::Rgbx => 3,
-            PixelFormat::Bgrx => 4,
-        };
-        mix(&[fmt_tag]);
-
-        let row_bytes = (frame.width as usize).saturating_mul(4);
-        if frame.width == 0 || frame.height == 0 || frame.stride < row_bytes {
-            return hash;
-        }
-
-        let height = frame.height as usize;
-        for y in (0..height).step_by(4) {
-            let Some(row_start) = y.checked_mul(frame.stride) else {
-                break;
-            };
-            let Some(row_end) = row_start.checked_add(row_bytes) else {
-                break;
-            };
-            if row_end > frame.data.len() {
-                break;
-            }
-            let row = &frame.data[row_start..row_end];
-            for offset in (0..row_bytes).step_by(16) {
-                let end = (offset + 3).min(row_bytes);
-                mix(&row[offset..end]);
-            }
-        }
-
-        hash
-    }
-
-    pub fn should_send(&mut self, fingerprint: u64, now: Instant, force: bool) -> bool {
-        let changed = self.last_hash != Some(fingerprint);
-        let heartbeat_due = match self.last_sent_at {
-            None => true,
-            Some(prev) => now.saturating_duration_since(prev) >= self.heartbeat_interval,
-        };
-
-        if force || changed || heartbeat_due {
-            self.last_hash = Some(fingerprint);
-            self.last_sent_at = Some(now);
-            true
-        } else {
-            false
-        }
-    }
 }
 
 /// Draws a high-contrast cursor marker centered at `(cx, cy)` directly into `frame.data`.
@@ -454,27 +364,9 @@ mod tests {
             .expect("JPEG encoding should succeed");
 
         assert_eq!(encoded.mime_type, "image/jpeg");
-        assert_eq!((encoded.width, encoded.height), (1024, 576));
+        assert_eq!((encoded.width, encoded.height), (768, 432));
         assert!(encoded.data.len() <= MAX_VIDEO_FRAME_BYTES);
         assert!(encoded.data.starts_with(&[0xFF, 0xD8]));
-    }
-
-    #[test]
-    fn frame_deduplicator_handles_static_force_changed_and_heartbeat() {
-        let mut dedup = FrameDeduplicator::new(Duration::from_secs(10));
-        let frame_a = make_solid_frame(64, 64, PixelFormat::Rgba, [10, 20, 30, 255]);
-        let frame_b = make_solid_frame(64, 64, PixelFormat::Rgba, [200, 100, 50, 255]);
-        let hash_a = FrameDeduplicator::compute_fingerprint(&frame_a);
-        let hash_b = FrameDeduplicator::compute_fingerprint(&frame_b);
-        assert_ne!(hash_a, hash_b);
-
-        let t0 = Instant::now();
-        assert!(dedup.should_send(hash_a, t0, false));
-        assert!(!dedup.should_send(hash_a, t0 + Duration::from_secs(1), false));
-        assert!(dedup.should_send(hash_a, t0 + Duration::from_secs(2), true));
-        assert!(dedup.should_send(hash_b, t0 + Duration::from_secs(3), false));
-        assert!(!dedup.should_send(hash_b, t0 + Duration::from_secs(8), false));
-        assert!(dedup.should_send(hash_b, t0 + Duration::from_secs(13), false));
     }
 
     #[test]
