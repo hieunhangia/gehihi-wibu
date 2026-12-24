@@ -65,6 +65,15 @@ fn sanitize_env_label(raw: &str) -> Option<String> {
     }
 }
 
+pub const ANDROID_PLATFORM_CONTEXT: &str = "\
+Môi trường hệ thống: Android (thiết bị cảm ứng di động, không có phím tắt bàn phím máy tính). \
+Ưu tiên device_control cho điều hướng (back, home, recents, notifications, quick_settings, lock_screen), mở/liệt kê ứng dụng và mở bảng cài đặt; dùng system_control cho âm lượng, độ sáng, media và trạng thái hệ thống/kết nối; kết hợp các công cụ chạm màn hình (click_screen, scroll_screen, drag_screen, type_text) khi cần thao tác giao diện.";
+
+/// Return the standard Android platform prompt context string.
+pub fn platform_context_for_android() -> &'static str {
+    ANDROID_PLATFORM_CONTEXT
+}
+
 /// Detect a concise OS/desktop-environment description for system prompt context.
 pub fn detect_platform_context() -> String {
     #[cfg(target_os = "windows")]
@@ -86,7 +95,11 @@ pub fn detect_platform_context() -> String {
             (None, None) => "Môi trường hệ thống: Linux.".to_string(),
         }
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        ANDROID_PLATFORM_CONTEXT.to_string()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     {
         "Môi trường hệ thống: khác.".to_string()
     }
@@ -306,5 +319,26 @@ mod tests {
             Some("   "),
         );
         assert!(!without_ctx.contains("Môi trường hệ thống:"));
+    }
+
+    #[test]
+    fn prompt_includes_android_platform_context() {
+        let tools = ToolRegistry::new();
+        let now = Local.with_ymd_and_hms(2026, 12, 14, 11, 15, 0).unwrap();
+
+        let android_ctx = platform_context_for_android();
+        assert_eq!(android_ctx, ANDROID_PLATFORM_CONTEXT);
+        let prompt = build_effective_system_instruction_with_platform(
+            &tools,
+            now,
+            false,
+            true,
+            false,
+            Some(android_ctx),
+        );
+        assert!(prompt.contains(ANDROID_PLATFORM_CONTEXT));
+        assert!(prompt.contains("Android"));
+        assert!(prompt.contains("device_control"));
+        assert!(prompt.contains("system_control"));
     }
 }

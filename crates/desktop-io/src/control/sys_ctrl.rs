@@ -56,6 +56,15 @@ impl MediaAction {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectivityInfo {
+    pub wifi_enabled: Option<bool>,
+    pub wifi_ssid: Option<String>,
+    pub bluetooth_enabled: Option<bool>,
+    pub mobile_data_enabled: Option<bool>,
+    pub airplane_mode: Option<bool>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemStatus {
     pub os: String,
@@ -63,6 +72,8 @@ pub struct SystemStatus {
     pub brightness: Option<BrightnessInfo>,
     pub volume: Option<VolumeInfo>,
     pub battery: Option<BatteryInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connectivity: Option<ConnectivityInfo>,
 }
 
 /// Apply a signed delta to a `0..=100` percentage, clamping to `[0, 100]`.
@@ -475,6 +486,7 @@ mod linux_impl {
                 brightness: self.get_brightness().ok(),
                 volume: self.get_volume().ok(),
                 battery: read_battery(),
+                connectivity: None,
             })
         }
     }
@@ -1050,6 +1062,7 @@ mod windows_impl {
                 brightness: self.get_brightness().ok(),
                 volume: self.get_volume().ok(),
                 battery: read_battery(),
+                connectivity: None,
             })
         }
     }
@@ -1216,5 +1229,40 @@ mod tests {
         assert_eq!(percent_to_raw_range(50, 42, 42), Some(42));
         assert_eq!(percent_to_raw_range(50, 20, 80), Some(50));
         assert_eq!(percent_to_raw_range(150, 0, 100), Some(100));
+    }
+
+    #[test]
+    fn connectivity_info_serde_skips_when_none() {
+        let without = SystemStatus {
+            os: "linux".to_string(),
+            desktop: Some("Hyprland".to_string()),
+            brightness: None,
+            volume: None,
+            battery: None,
+            connectivity: None,
+        };
+        let json_without = serde_json::to_value(&without).unwrap();
+        assert!(json_without.get("connectivity").is_none());
+        let decoded_without: SystemStatus = serde_json::from_value(json_without).unwrap();
+        assert_eq!(decoded_without.connectivity, None);
+
+        let with = SystemStatus {
+            connectivity: Some(ConnectivityInfo {
+                wifi_enabled: Some(true),
+                wifi_ssid: Some("HomeWifi".to_string()),
+                bluetooth_enabled: Some(false),
+                mobile_data_enabled: Some(true),
+                airplane_mode: Some(false),
+            }),
+            ..without
+        };
+        let json_with = serde_json::to_value(&with).unwrap();
+        assert_eq!(json_with["connectivity"]["wifi_enabled"], true);
+        assert_eq!(json_with["connectivity"]["wifi_ssid"], "HomeWifi");
+        assert_eq!(json_with["connectivity"]["bluetooth_enabled"], false);
+        assert_eq!(json_with["connectivity"]["mobile_data_enabled"], true);
+        assert_eq!(json_with["connectivity"]["airplane_mode"], false);
+        let decoded_with: SystemStatus = serde_json::from_value(json_with).unwrap();
+        assert_eq!(decoded_with.connectivity, with.connectivity);
     }
 }

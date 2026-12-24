@@ -1,6 +1,7 @@
 pub mod avatar_state;
 pub mod click_screen;
 pub mod clipboard;
+pub mod device_control;
 pub mod drag_screen;
 pub mod grounding;
 pub mod policy;
@@ -23,6 +24,7 @@ use tokio::sync::broadcast;
 pub use avatar_state::{SET_AVATAR_STATE_TOOL_NAME, SetAvatarStateTool};
 pub use click_screen::{CLICK_SCREEN_TOOL_NAME, ClickScreenTool};
 pub use clipboard::{CLIPBOARD_TOOL_NAME, ClipboardTool};
+pub use device_control::{DEVICE_CONTROL_TOOL_NAME, DeviceControlTool};
 pub use drag_screen::{DRAG_SCREEN_TOOL_NAME, DragScreenTool};
 pub use grounding::{ScreenGrounder, VlmScreenGrounder};
 pub use policy::DesktopToolPolicy;
@@ -45,6 +47,7 @@ pub struct ToolEnableConfig {
     pub scroll_screen: bool,
     pub drag_screen: bool,
     pub system_control: bool,
+    pub device_control: bool,
 }
 
 impl Default for ToolEnableConfig {
@@ -60,8 +63,16 @@ impl Default for ToolEnableConfig {
             scroll_screen: true,
             drag_screen: true,
             system_control: true,
+            device_control: cfg!(target_os = "android"),
         }
     }
+}
+
+#[derive(Clone, Default)]
+pub struct PlatformToolPorts {
+    pub control: Option<desktop_io::control::DesktopControlPorts>,
+    pub system_control: Option<Arc<dyn desktop_io::control::SystemControlPort>>,
+    pub device_control: Option<Arc<dyn desktop_io::control::DeviceControlPort>>,
 }
 
 #[derive(Debug, Clone)]
@@ -97,8 +108,16 @@ impl BuiltinToolBundle {
     }
 }
 
-/// Build a `ToolRegistry` populated with all enabled built-in desktop agent tools.
+/// Build a `ToolRegistry` populated with all enabled built-in agent tools using default platform ports.
 pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBundle> {
+    build_builtin_tools_with_ports(config, PlatformToolPorts::default())
+}
+
+/// Build a `ToolRegistry` populated with all enabled built-in agent tools using injected OS ports where provided.
+pub fn build_builtin_tools_with_ports(
+    config: &BuiltinToolsConfig,
+    ports: PlatformToolPorts,
+) -> Result<BuiltinToolBundle> {
     let vlm_grounder: Option<Arc<dyn ScreenGrounder>> = match &config.vlm {
         Some(vlm_cfg) => {
             let client = vlm_client::VlmClient::new(vlm_cfg.clone())?;
@@ -133,8 +152,10 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
         || has_click
         || has_scroll
         || has_drag;
-    if needs_control {
-        let control_ports = desktop_io::control::create_platform_control_ports();
+    if needs_control || config.enabled_tools.device_control {
+        let control_ports = ports
+            .control
+            .unwrap_or_else(desktop_io::control::create_platform_control_ports);
 
         if config.enabled_tools.type_text {
             registry.register(
@@ -184,9 +205,21 @@ pub fn build_builtin_tools(config: &BuiltinToolsConfig) -> Result<BuiltinToolBun
                 Arc::clone(&input_lock),
             ))?;
         }
+        if config.enabled_tools.device_control {
+            let device_port = ports
+                .device_control
+                .unwrap_or_else(desktop_io::control::create_platform_device_control);
+            registry.register(
+                DeviceControlTool::with_exec_lock(device_port, Arc::clone(&input_lock))
+                    .with_snapshot(Arc::clone(&control_ports.snapshot)),
+            )?;
+        }
     }
     if config.enabled_tools.system_control {
-        registry.register(SystemControlTool::platform_default())?;
+        let sys_port = ports
+            .system_control
+            .unwrap_or_else(desktop_io::control::create_platform_system_control);
+        registry.register(SystemControlTool::new(sys_port))?;
     }
     if config.enabled_tools.wait {
         registry.register(WaitTool::new().with_exec_lock(Arc::clone(&input_lock)))?;
@@ -340,6 +373,7 @@ mod tests {
         assert!(cfg.scroll_screen);
         assert!(cfg.drag_screen);
         assert!(cfg.system_control);
+        assert_eq!(cfg.device_control, cfg!(target_os = "android"));
     }
 
     #[test]
@@ -357,6 +391,7 @@ mod tests {
                 scroll_screen: false,
                 drag_screen: false,
                 system_control: false,
+                device_control: false,
             },
             ..Default::default()
         };
@@ -588,5 +623,158 @@ mod tests {
                 decl.declaration.name
             );
         }
+    }
+
+    #[tokio::test]
+    async fn build_builtin_tools_with_ports_wires_device_and_system_control() {
+        use desktop_io::control::{
+            BatteryInfo, BrightnessInfo, ConnectivityInfo, DeviceControlPort, DeviceNavAction,
+            InstalledAppInfo, LaunchedAppInfo, SettingsTarget, SystemControlPort, SystemStatus,
+            VolumeInfo,
+        };
+        use serde_json::json;
+
+        struct StubDevice;
+        impl DeviceControlPort for StubDevice {
+            fn navigate(&self, _action: DeviceNavAction) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn open_app(&self, query: &str) -> anyhow::Result<LaunchedAppInfo> {
+                Ok(LaunchedAppInfo {
+                    package_name: "com.example.stub".to_string(),
+                    label: query.to_string(),
+                })
+            }
+            fn list_apps(
+                &self,
+                _filter: Option<&str>,
+                _limit: usize,
+            ) -> anyhow::Result<Vec<InstalledAppInfo>> {
+                Ok(vec![InstalledAppInfo {
+                    package_name: "com.example.stub".to_string(),
+                    label: "Stub".to_string(),
+                }])
+            }
+            fn open_settings(&self, _target: SettingsTarget) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct StubSystem;
+        impl SystemControlPort for StubSystem {
+            fn get_brightness(&self) -> anyhow::Result<BrightnessInfo> {
+                Ok(BrightnessInfo {
+                    percent: 55,
+                    backend: "stub".to_string(),
+                })
+            }
+            fn set_brightness(&self, percent: u8) -> anyhow::Result<BrightnessInfo> {
+                Ok(BrightnessInfo {
+                    percent,
+                    backend: "stub".to_string(),
+                })
+            }
+            fn get_volume(&self) -> anyhow::Result<VolumeInfo> {
+                Ok(VolumeInfo {
+                    percent: 40,
+                    muted: false,
+                    backend: "stub".to_string(),
+                })
+            }
+            fn set_volume(&self, percent: u8) -> anyhow::Result<VolumeInfo> {
+                Ok(VolumeInfo {
+                    percent,
+                    muted: false,
+                    backend: "stub".to_string(),
+                })
+            }
+            fn set_mute(&self, muted: Option<bool>) -> anyhow::Result<VolumeInfo> {
+                Ok(VolumeInfo {
+                    percent: 40,
+                    muted: muted.unwrap_or(true),
+                    backend: "stub".to_string(),
+                })
+            }
+            fn media_action(&self, _action: desktop_io::control::MediaAction) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn get_system_status(&self) -> anyhow::Result<SystemStatus> {
+                Ok(SystemStatus {
+                    os: "android".to_string(),
+                    desktop: None,
+                    brightness: Some(self.get_brightness()?),
+                    volume: Some(self.get_volume()?),
+                    battery: Some(BatteryInfo {
+                        percent: 90,
+                        status: "Charging".to_string(),
+                    }),
+                    connectivity: Some(ConnectivityInfo {
+                        wifi_enabled: Some(true),
+                        wifi_ssid: Some("StubWifi".to_string()),
+                        bluetooth_enabled: Some(true),
+                        mobile_data_enabled: Some(false),
+                        airplane_mode: Some(false),
+                    }),
+                })
+            }
+        }
+
+        let cfg = BuiltinToolsConfig {
+            enabled_tools: ToolEnableConfig {
+                web_search: false,
+                type_text: false,
+                set_avatar_state: false,
+                press_hotkey: false,
+                clipboard: false,
+                wait: false,
+                click_screen: false,
+                scroll_screen: false,
+                drag_screen: false,
+                system_control: true,
+                device_control: true,
+            },
+            ..Default::default()
+        };
+
+        let bundle = build_builtin_tools_with_ports(
+            &cfg,
+            PlatformToolPorts {
+                control: None,
+                system_control: Some(Arc::new(StubSystem)),
+                device_control: Some(Arc::new(StubDevice)),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            bundle.registry.names(),
+            vec![DEVICE_CONTROL_TOOL_NAME, SYSTEM_CONTROL_TOOL_NAME]
+        );
+
+        let dev_out = bundle
+            .registry
+            .execute(&gemini_live::protocol::FunctionCall {
+                id: Some("call-1".to_string()),
+                name: DEVICE_CONTROL_TOOL_NAME.to_string(),
+                args: json!({ "action": "list_apps" }),
+            })
+            .await;
+        assert!(!dev_out.failed);
+        assert_eq!(dev_out.response["count"], 1);
+
+        let sys_out = bundle
+            .registry
+            .execute(&gemini_live::protocol::FunctionCall {
+                id: Some("call-2".to_string()),
+                name: SYSTEM_CONTROL_TOOL_NAME.to_string(),
+                args: json!({ "action": "get_status" }),
+            })
+            .await;
+        assert!(!sys_out.failed);
+        assert_eq!(sys_out.response["status"]["os"], "android");
+        assert_eq!(
+            sys_out.response["status"]["connectivity"]["wifi_ssid"],
+            "StubWifi"
+        );
     }
 }

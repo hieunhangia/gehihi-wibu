@@ -12,7 +12,7 @@ pub const SYSTEM_CONTROL_ERROR_NOTICE_TEXT: &str =
     "Không thể điều chỉnh cài đặt hệ thống lúc này, trợ lý vẫn sẽ trả lời bạn.";
 
 const SYSTEM_CONTROL_SYSTEM_INSTRUCTION: &str = "\
-Prefer system_control for screen brightness, speaker volume, mute state, media playback controls, and quick system status/battery queries. \
+Prefer system_control for screen brightness, speaker volume, mute state, media playback controls, and quick system status/battery queries (get_status also reports connectivity state such as Wi-Fi/Bluetooth when available on the platform). \
 Use set_brightness / set_volume with integer value 0..=100 for exact targets (e.g. 50%), or adjust_brightness / adjust_volume with signed delta -100..=100. \
 If the platform backend reports no supported hardware control, briefly explain and fall back to opening settings or UI controls.";
 
@@ -88,7 +88,7 @@ impl Tool for SystemControlTool {
     fn declaration(&self) -> FunctionDeclaration {
         FunctionDeclaration {
             name: SYSTEM_CONTROL_TOOL_NAME.to_string(),
-            description: "Control screen brightness, audio volume/mute, media playback, and query system/battery status.".to_string(),
+            description: "Control screen brightness, audio volume/mute, media playback, and query system/battery/connectivity status (Wi-Fi/Bluetooth when available on the platform).".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -268,7 +268,9 @@ mod tests {
     use std::sync::Mutex;
 
     use anyhow::bail;
-    use desktop_io::control::{BatteryInfo, BrightnessInfo, SystemStatus, VolumeInfo};
+    use desktop_io::control::{
+        BatteryInfo, BrightnessInfo, ConnectivityInfo, SystemStatus, VolumeInfo,
+    };
 
     use super::*;
 
@@ -277,6 +279,7 @@ mod tests {
         volume: Mutex<u8>,
         muted: Mutex<bool>,
         last_media: Mutex<Option<MediaAction>>,
+        connectivity: Option<ConnectivityInfo>,
         fail: bool,
     }
 
@@ -287,6 +290,7 @@ mod tests {
                 volume: Mutex::new(40),
                 muted: Mutex::new(false),
                 last_media: Mutex::new(None),
+                connectivity: None,
                 fail: false,
             }
         }
@@ -371,6 +375,7 @@ mod tests {
                     percent: 82,
                     status: "Discharging".to_string(),
                 }),
+                connectivity: self.connectivity.clone(),
             })
         }
     }
@@ -469,6 +474,40 @@ mod tests {
                 .execute(&json!({ "action": "get_brightness" }))
                 .await
                 .failed
+        );
+    }
+
+    #[tokio::test]
+    async fn get_status_includes_connectivity_when_present() {
+        let mock = Arc::new(MockSystemControl {
+            connectivity: Some(ConnectivityInfo {
+                wifi_enabled: Some(true),
+                wifi_ssid: Some("OtakuNet".to_string()),
+                bluetooth_enabled: Some(false),
+                mobile_data_enabled: Some(true),
+                airplane_mode: Some(false),
+            }),
+            ..MockSystemControl::new()
+        });
+        let tool = SystemControlTool::new(mock);
+        let status = tool.execute(&json!({ "action": "get_status" })).await;
+        assert!(!status.failed);
+        assert_eq!(status.response["status"]["connectivity"]["wifi_enabled"], true);
+        assert_eq!(
+            status.response["status"]["connectivity"]["wifi_ssid"],
+            "OtakuNet"
+        );
+        assert_eq!(
+            status.response["status"]["connectivity"]["bluetooth_enabled"],
+            false
+        );
+        assert_eq!(
+            status.response["status"]["connectivity"]["mobile_data_enabled"],
+            true
+        );
+        assert_eq!(
+            status.response["status"]["connectivity"]["airplane_mode"],
+            false
         );
     }
 }

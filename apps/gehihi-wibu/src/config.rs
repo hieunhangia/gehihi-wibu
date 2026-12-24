@@ -154,6 +154,7 @@ impl AppConfig {
                 get_trimmed("TOOL_SYSTEM_CONTROL_ENABLED"),
                 true,
             )?,
+            device_control: ToolEnableConfig::default().device_control,
         };
 
         let vlm_profile_raw = get_trimmed("VLM_PROFILE");
@@ -535,6 +536,7 @@ mod tests {
                 scroll_screen: false,
                 drag_screen: false,
                 system_control: false,
+                device_control: ToolEnableConfig::default().device_control,
             }
         );
 

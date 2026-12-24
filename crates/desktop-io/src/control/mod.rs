@@ -1,5 +1,6 @@
 //! OS-independent pointer control, on-demand screen snapshots, and unified desktop control ports.
 
+pub mod device;
 pub mod sys_ctrl;
 pub mod verify;
 #[cfg(target_os = "linux")]
@@ -9,9 +10,13 @@ pub mod wayland_pw;
 #[cfg(target_os = "windows")]
 pub mod windows;
 
+pub use device::{
+    DeviceControlPort, DeviceNavAction, InstalledAppInfo, LaunchedAppInfo, SettingsTarget,
+    create_platform_device_control,
+};
 pub use sys_ctrl::{
-    BatteryInfo, BrightnessInfo, MediaAction, SystemControlPort, SystemStatus, VolumeInfo,
-    clamp_delta_percent, create_platform_system_control,
+    BatteryInfo, BrightnessInfo, ConnectivityInfo, MediaAction, SystemControlPort, SystemStatus,
+    VolumeInfo, clamp_delta_percent, create_platform_system_control,
 };
 pub use verify::{
     DEFAULT_GLOBAL_CHANGE_THRESHOLD, DEFAULT_LOCAL_CHANGE_THRESHOLD, DEFAULT_PIXEL_CHANNEL_DELTA,
