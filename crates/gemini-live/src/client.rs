@@ -18,6 +18,7 @@ use crate::protocol::{
     encode_realtime_audio_json, encode_realtime_video_json, parse_server_message,
 };
 
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-4-live";
 pub const DEFAULT_GEMINI_WS_URL: &str = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent";
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const SETUP_TIMEOUT: Duration = Duration::from_secs(15);

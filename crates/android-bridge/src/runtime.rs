@@ -19,7 +19,7 @@ use crate::ports::{HostBridge, build_platform_ports};
 use crate::protocol::{AndroidSessionConfig, BridgeEvent};
 
 const AUDIO_CHANNEL_CAPACITY: usize = 64;
-const STOP_TIMEOUT: Duration = Duration::from_secs(3);
+const STOP_TIMEOUT: Duration = Duration::from_millis(1500);
 
 static RUSTLS_INIT: Once = Once::new();
 
@@ -112,6 +112,7 @@ impl AndroidRuntime {
             }
             registry.register(tool)?;
         }
+        tracing::info!(tools = ?registry.names(), "Registered Android agent tools");
         let tools = Arc::new(registry);
 
         let opts = StartSessionOptions {
@@ -120,6 +121,7 @@ impl AndroidRuntime {
             greet_on_connect: config.greet_on_connect,
             guard_config,
             tool_policy: None,
+            platform_context: Some(live_session::platform_context_for_android().to_string()),
         };
 
         let _rt_guard = self.rt.enter();
@@ -273,20 +275,27 @@ impl AndroidRuntime {
         }
 
         let engine = session.audio.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(engine) = engine {
-            engine.stop();
-        }
 
         if tokio::runtime::Handle::try_current().is_err() {
             self.rt.block_on(async move {
-                let _ = tokio::time::timeout(STOP_TIMEOUT, &mut session.session_task).await;
+                let audio_stop = async move {
+                    if let Some(engine) = engine {
+                        let _ = tokio::task::spawn_blocking(move || engine.stop()).await;
+                    }
+                };
+                let _ = tokio::time::timeout(STOP_TIMEOUT, async {
+                    tokio::join!(audio_stop, &mut session.session_task, &mut session.pump_task)
+                })
+                .await;
                 session.session_task.abort();
-                let _ = tokio::time::timeout(STOP_TIMEOUT, &mut session.pump_task).await;
                 session.pump_task.abort();
             });
         } else {
             session.session_task.abort();
             session.pump_task.abort();
+            if let Some(engine) = engine {
+                drop(self.rt.spawn_blocking(move || engine.stop()));
+            }
         }
     }
 
@@ -433,11 +442,18 @@ mod tests {
     async fn spawn_mock_gemini_server(
         listener: TcpListener,
         expect_tools_and_io: bool,
-    ) -> (Arc<AtomicBool>, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
+    ) -> (
+        Arc<AtomicBool>,
+        Arc<AtomicBool>,
+        Arc<Mutex<Option<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let saw_text = Arc::new(AtomicBool::new(false));
         let saw_video = Arc::new(AtomicBool::new(false));
+        let setup_instruction = Arc::new(Mutex::new(None));
         let saw_text_c = Arc::clone(&saw_text);
         let saw_video_c = Arc::clone(&saw_video);
+        let setup_instruction_c = Arc::clone(&setup_instruction);
 
         let task = tokio::spawn(async move {
             let Ok((stream, _)) = listener.accept().await else {
@@ -449,7 +465,15 @@ mod tests {
             let (mut write, mut read) = ws_stream.split();
 
             // Receive setup
-            let _ = read.next().await;
+            if let Some(Ok(setup_frame)) = read.next().await
+                && let Ok(text) = setup_frame.to_text()
+                && let Ok(val) = serde_json::from_str::<Value>(text)
+                && let Some(instr) = val
+                    .pointer("/setup/systemInstruction/parts/0/text")
+                    .and_then(Value::as_str)
+            {
+                *setup_instruction_c.lock().unwrap() = Some(instr.to_string());
+            }
 
             // Send setupComplete
             let _ = write
@@ -519,7 +543,7 @@ mod tests {
             }
         });
 
-        (saw_text, saw_video, task)
+        (saw_text, saw_video, setup_instruction, task)
     }
 
     fn make_config(ws_url: String) -> AndroidSessionConfig {
@@ -548,7 +572,7 @@ mod tests {
         // Bind mock server #1
         let listener1 = rt.rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let addr1 = listener1.local_addr().unwrap();
-        let (saw_text, saw_video, server1) =
+        let (saw_text, saw_video, setup_instruction, server1) =
             rt.rt.block_on(spawn_mock_gemini_server(listener1, true));
 
         rt.start_session(make_config(format!("ws://{addr1}")))
@@ -590,6 +614,15 @@ mod tests {
 
         assert!(saw_text.load(Ordering::Acquire));
         assert!(saw_video.load(Ordering::Acquire));
+        let captured_instruction = setup_instruction
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("setup frame should include systemInstruction");
+        assert!(
+            captured_instruction.contains(live_session::ANDROID_PLATFORM_CONTEXT),
+            "expected Android platform context in setup systemInstruction"
+        );
 
         let reqs = host.requests();
         assert!(reqs.iter().any(|r| {
@@ -610,7 +643,7 @@ mod tests {
         // Restart works cleanly
         let listener2 = rt.rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let addr2 = listener2.local_addr().unwrap();
-        let (_t2, _v2, server2) = rt.rt.block_on(spawn_mock_gemini_server(listener2, false));
+        let (_t2, _v2, _si2, server2) = rt.rt.block_on(spawn_mock_gemini_server(listener2, false));
 
         rt.start_session(make_config(format!("ws://{addr2}")))
             .unwrap();

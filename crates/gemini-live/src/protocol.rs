@@ -76,6 +76,16 @@ impl MediaResolution {
             _ => None,
         }
     }
+
+    /// Parse a media resolution setting: `"auto"` -> `Some(None)`, valid resolution -> `Some(Some(res))`, invalid -> `None`.
+    pub fn parse_setting(raw: &str) -> Option<Option<Self>> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            Some(None)
+        } else {
+            Self::parse_resolution(trimmed).map(Some)
+        }
+    }
 }
 
 /// Pure function declaration schema shared across tool crates.
@@ -643,6 +653,23 @@ mod tests {
             Some(MediaResolution::High)
         );
         assert_eq!(MediaResolution::parse_resolution("ultra"), None);
+
+        assert_eq!(MediaResolution::parse_setting("auto"), Some(None));
+        assert_eq!(MediaResolution::parse_setting(" Auto "), Some(None));
+        assert_eq!(
+            MediaResolution::parse_setting("LOW"),
+            Some(Some(MediaResolution::Low))
+        );
+        assert_eq!(
+            MediaResolution::parse_setting("medium"),
+            Some(Some(MediaResolution::Medium))
+        );
+        assert_eq!(
+            MediaResolution::parse_setting("high"),
+            Some(Some(MediaResolution::High))
+        );
+        assert_eq!(MediaResolution::parse_setting(""), None);
+        assert_eq!(MediaResolution::parse_setting("4k"), None);
 
         assert_eq!(
             serde_json::to_value(MediaResolution::Low).unwrap(),

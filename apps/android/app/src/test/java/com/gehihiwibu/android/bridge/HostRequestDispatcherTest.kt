@@ -212,7 +212,7 @@ class HostRequestDispatcherTest {
         )).getBoolean("ok"))
 
         assertTrue(JSONObject(dispatcher.dispatchHostRequest(
-            """{"op":"drag","from_x":0.1,"from_y":0.2,"to_x":0.8,"to_y":0.9,"button":"left"}"""
+            """{"op":"drag","from_x":0.1,"from_y":0.2,"to_x":0.8,"to_y":0.9}"""
         )).getBoolean("ok"))
 
         val snap = JSONObject(dispatcher.dispatchHostRequest(
@@ -235,11 +235,12 @@ class HostRequestDispatcherTest {
             """{"op":"device_navigate","action":"home"}"""
         )).getBoolean("ok"))
 
-        // press_combo unsupported on Android
+        // press_combo removed; falls through to generic unsupported op error
         val combo = JSONObject(dispatcher.dispatchHostRequest(
             """{"op":"press_combo","keys":"Ctrl+V"}"""
         ))
         assertFalse(combo.getBoolean("ok"))
+        assertTrue(combo.getString("error").contains("không được hỗ trợ"))
         assertTrue(combo.getString("error").contains("press_combo"))
 
         // Clipboard ops
@@ -379,7 +380,7 @@ class HostRequestDispatcherTest {
         for (req in listOf(
             """{"op":"tap","x":0.5,"y":0.5,"button":"left","double_click":false}""",
             """{"op":"scroll","x":null,"y":null,"direction":"down","ticks":1}""",
-            """{"op":"drag","from_x":0.1,"from_y":0.1,"to_x":0.9,"to_y":0.9,"button":"left"}""",
+            """{"op":"drag","from_x":0.1,"from_y":0.1,"to_x":0.9,"to_y":0.9}""",
             """{"op":"capture_snapshot","max_dimension":1024,"jpeg_quality":80}""",
             """{"op":"type_text","text":"hi"}""",
             """{"op":"device_navigate","action":"back"}""",

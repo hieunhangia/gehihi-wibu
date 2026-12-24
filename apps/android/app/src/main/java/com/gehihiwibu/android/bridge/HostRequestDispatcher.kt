@@ -112,10 +112,6 @@ class HostRequestDispatcher(
                     JSONObject()
                 }
 
-                "press_combo" -> {
-                    return errorJson("press_combo không được hỗ trợ trên Android.")
-                }
-
                 "clipboard_get" -> {
                     val text = systemActions.clipboardGet()
                     JSONObject().put("text", text ?: JSONObject.NULL)

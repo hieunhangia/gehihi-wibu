@@ -990,6 +990,7 @@ async fn start_runtime(
             greet_on_connect: true,
             guard_config: app_cfg.session_guard,
             tool_policy: Some(tool_policy),
+            platform_context: None,
         },
     );
     tracing::debug!(run_id, "start_runtime: session spawned");

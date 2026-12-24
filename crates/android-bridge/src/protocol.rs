@@ -1,7 +1,7 @@
 use agent_tools::{CommonToolEnableConfig, CommonToolsConfig};
 use anyhow::{Result, bail};
 use platform_ports::InstalledAppInfo;
-use gemini_live::client::{DEFAULT_GEMINI_WS_URL, GeminiSessionConfig};
+use gemini_live::client::{DEFAULT_GEMINI_MODEL, DEFAULT_GEMINI_WS_URL, GeminiSessionConfig};
 use gemini_live::protocol::{MediaResolution, ThinkingLevel};
 use live_session::{
     DEFAULT_MAX_TOOL_CALLS_PER_TURN, MAX_MAX_TOOL_CALLS_PER_TURN, MIN_MAX_TOOL_CALLS_PER_TURN,
@@ -14,7 +14,6 @@ use voice_audio::voice_fx::{
     MIN_FORMANT_BRIGHTNESS, MIN_PITCH_SEMITONES, VoiceFxConfig, VoiceFxPreset, parse_preset,
 };
 
-pub const DEFAULT_ANDROID_GEMINI_MODEL: &str = "gemini-4-live";
 pub const DEFAULT_ANDROID_VOICE: &str = "ja-jp-assistant-7";
 
 fn default_true() -> bool {
@@ -216,19 +215,18 @@ impl AndroidSessionConfig {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(raw) if raw.eq_ignore_ascii_case("auto") => None,
-            Some(raw) => Some(MediaResolution::parse_resolution(raw).ok_or_else(|| {
+            Some(raw) => MediaResolution::parse_setting(raw).ok_or_else(|| {
                 anyhow::anyhow!(
                     "invalid media_resolution '{raw}': expected low, medium, high, or auto"
                 )
-            })?),
+            })?,
             None => Some(MediaResolution::Medium),
         };
 
         Ok(GeminiSessionConfig {
             ws_url,
             api_key: api_key.to_string(),
-            model: DEFAULT_ANDROID_GEMINI_MODEL.to_string(),
+            model: DEFAULT_GEMINI_MODEL.to_string(),
             voice,
             language_code: None,
             system_instruction: String::new(),
@@ -322,7 +320,6 @@ pub enum HostRequest {
         from_y: f64,
         to_x: f64,
         to_y: f64,
-        button: String,
     },
     CaptureSnapshot {
         max_dimension: u32,
@@ -338,9 +335,6 @@ pub enum HostRequest {
     },
     TypeText {
         text: String,
-    },
-    PressCombo {
-        keys: String,
     },
     ClipboardGet,
     ClipboardSet {
@@ -534,7 +528,7 @@ mod tests {
         let gemini = minimal.to_gemini_config().unwrap();
         assert_eq!(gemini.api_key, "secret-key");
         assert_eq!(gemini.ws_url, DEFAULT_GEMINI_WS_URL);
-        assert_eq!(gemini.model, DEFAULT_ANDROID_GEMINI_MODEL);
+        assert_eq!(gemini.model, DEFAULT_GEMINI_MODEL);
         assert_eq!(gemini.voice, "ja-jp-assistant-7");
         assert_eq!(gemini.language_code, None);
         assert_eq!(gemini.thinking_level, Some(ThinkingLevel::Minimal));
@@ -592,7 +586,7 @@ mod tests {
 
         let gemini_full = full.to_gemini_config().unwrap();
         assert_eq!(gemini_full.ws_url, "ws://127.0.0.1:9999");
-        assert_eq!(gemini_full.model, DEFAULT_ANDROID_GEMINI_MODEL);
+        assert_eq!(gemini_full.model, DEFAULT_GEMINI_MODEL);
         assert_eq!(gemini_full.voice, "Puck");
         assert_eq!(gemini_full.language_code, None);
         assert_eq!(gemini_full.thinking_level, Some(ThinkingLevel::High));
@@ -724,7 +718,6 @@ mod tests {
                 from_y: 0.2,
                 to_x: 0.8,
                 to_y: 0.9,
-                button: "left".to_string(),
             },
             HostRequest::CaptureSnapshot {
                 max_dimension: 1280,
@@ -740,9 +733,6 @@ mod tests {
             },
             HostRequest::TypeText {
                 text: "hello".to_string(),
-            },
-            HostRequest::PressCombo {
-                keys: "Ctrl+V".to_string(),
             },
             HostRequest::ClipboardGet,
             HostRequest::ClipboardSet {

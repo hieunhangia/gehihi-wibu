@@ -7,7 +7,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use platform_ports::{
     BrightnessInfo, ClickNodeResult, ClickNodeTarget, ClipboardPort, DeviceControlPort,
-    DeviceNavAction, InstalledAppInfo, KeyCombo, KeyboardPort, LaunchedAppInfo, MediaAction,
+    DeviceNavAction, InstalledAppInfo, LaunchedAppInfo, MediaAction,
     MouseButton, NormalizedPoint, PasteShortcut, PointerPort, ScreenSnapshot, ScreenSnapshotPort,
     ScrollDirection, SettingsTarget, SystemControlPort, SystemStatus, TextTyper, TypeTextResult,
     UiTreeSnapshot, VolumeInfo, validate_printable_text, validate_scroll_ticks,
@@ -26,6 +26,20 @@ pub trait HostBridge: Send + Sync {
     fn emit_event(&self, event_json: &str);
 }
 
+fn invoke_host_raw(host: &dyn HostBridge, req: &HostRequest) -> Result<serde_json::Value> {
+    let req_json =
+        serde_json::to_string(req).context("failed to serialize Android HostRequest")?;
+    let resp_json = host.invoke(&req_json)?;
+    let resp: HostResponse =
+        serde_json::from_str(&resp_json).context("malformed JSON from Android HostBridge")?;
+    resp.into_result()
+}
+
+fn invoke_host<T: DeserializeOwned>(host: &dyn HostBridge, req: &HostRequest) -> Result<T> {
+    let data = invoke_host_raw(host, req)?;
+    serde_json::from_value(data).context("failed to deserialize Android HostResponse data")
+}
+
 pub struct AndroidPlatformAdapter {
     host: Arc<dyn HostBridge>,
 }
@@ -36,17 +50,11 @@ impl AndroidPlatformAdapter {
     }
 
     fn call_raw(&self, req: &HostRequest) -> Result<serde_json::Value> {
-        let req_json =
-            serde_json::to_string(req).context("failed to serialize Android HostRequest")?;
-        let resp_json = self.host.invoke(&req_json)?;
-        let resp: HostResponse =
-            serde_json::from_str(&resp_json).context("malformed JSON from Android HostBridge")?;
-        resp.into_result()
+        invoke_host_raw(self.host.as_ref(), req)
     }
 
     fn call<T: DeserializeOwned>(&self, req: &HostRequest) -> Result<T> {
-        let data = self.call_raw(req)?;
-        serde_json::from_value(data).context("failed to deserialize Android HostResponse data")
+        invoke_host(self.host.as_ref(), req)
     }
 
     fn call_unit(&self, req: &HostRequest) -> Result<()> {
@@ -80,13 +88,12 @@ impl PointerPort for AndroidPlatformAdapter {
         })
     }
 
-    fn drag(&self, from: NormalizedPoint, to: NormalizedPoint, button: MouseButton) -> Result<()> {
+    fn drag(&self, from: NormalizedPoint, to: NormalizedPoint, _button: MouseButton) -> Result<()> {
         self.call_unit(&HostRequest::Drag {
             from_x: from.x,
             from_y: from.y,
             to_x: to.x,
             to_y: to.y,
-            button: button.canonical_name().to_string(),
         })
     }
 }
@@ -133,14 +140,6 @@ impl TextTyper for AndroidPlatformAdapter {
             text: text.to_string(),
         })?;
         Ok(TypeTextResult { chars_typed })
-    }
-}
-
-impl KeyboardPort for AndroidPlatformAdapter {
-    fn press_combo(&self, combo: &KeyCombo) -> Result<()> {
-        self.call_unit(&HostRequest::PressCombo {
-            keys: combo.canonical_string(),
-        })
     }
 }
 
@@ -271,11 +270,10 @@ impl ScreenGrounder for AndroidPlatformAdapter {
             };
 
             let host = Arc::clone(&self.host);
-            let resp: GroundScreenResponseData = tokio::task::spawn_blocking(move || {
-                AndroidPlatformAdapter::new(host).call(&req)
-            })
-            .await
-            .context("grounding task panicked or was cancelled")??;
+            let resp: GroundScreenResponseData =
+                tokio::task::spawn_blocking(move || invoke_host(host.as_ref(), &req))
+                    .await
+                    .context("grounding task panicked or was cancelled")??;
 
             let point = NormalizedPoint::new(resp.x, resp.y)?;
             Ok(GroundingResult {
@@ -375,7 +373,6 @@ mod tests {
             })
             .to_string()),
             Ok(r#"{"ok":true}"#.to_string()),
-            Ok(r#"{"ok":true}"#.to_string()),
             Ok(json!({ "ok": true, "data": { "text": "hello" } }).to_string()),
             Ok(r#"{"ok":true}"#.to_string()),
             Ok(r#"{"ok":true}"#.to_string()),
@@ -404,15 +401,12 @@ mod tests {
             .unwrap();
         assert_eq!(typed, TypeTextResult { chars_typed: 8 });
 
-        let combo = KeyCombo::parse("Ctrl+Shift+V").unwrap();
-        adapter.press_combo(&combo).unwrap();
-
         assert_eq!(adapter.get_text().unwrap(), Some("hello".to_string()));
         adapter.set_text("world").unwrap();
         adapter.clear().unwrap();
 
         let reqs = host.take_requests();
-        assert_eq!(reqs.len(), 9);
+        assert_eq!(reqs.len(), 8);
         assert_eq!(
             reqs[0],
             HostRequest::Tap {
@@ -438,7 +432,6 @@ mod tests {
                 from_y: 0.4,
                 to_x: 0.8,
                 to_y: 0.6,
-                button: "right".to_string(),
             }
         );
         assert_eq!(
@@ -454,20 +447,14 @@ mod tests {
                 text: "Xin chào".to_string(),
             }
         );
+        assert_eq!(reqs[5], HostRequest::ClipboardGet);
         assert_eq!(
-            reqs[5],
-            HostRequest::PressCombo {
-                keys: "Ctrl+Shift+V".to_string(),
-            }
-        );
-        assert_eq!(reqs[6], HostRequest::ClipboardGet);
-        assert_eq!(
-            reqs[7],
+            reqs[6],
             HostRequest::ClipboardSet {
                 text: "world".to_string(),
             }
         );
-        assert_eq!(reqs[8], HostRequest::ClipboardClear);
+        assert_eq!(reqs[7], HostRequest::ClipboardClear);
     }
 
     #[test]

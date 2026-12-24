@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use agent_tools::{CommonToolEnableConfig, CommonToolsConfig};
+use gemini_live::DEFAULT_GEMINI_MODEL;
 use gemini_live::client::GeminiSessionConfig;
 use gemini_live::protocol::{MediaResolution, ThinkingLevel};
 use live_session::{
@@ -16,8 +17,6 @@ use crate::tools::{DesktopToolEnableConfig, DesktopToolsConfig};
 
 pub use gemini_live::DEFAULT_GEMINI_WS_URL;
 pub use tavily_client::DEFAULT_TAVILY_API_URL;
-
-pub const DEFAULT_GEMINI_MODEL: &str = "gemini-4-live";
 
 #[derive(Clone)]
 pub struct AppConfig {
@@ -97,15 +96,11 @@ impl AppConfig {
         };
 
         let gemini_media_resolution = match get_trimmed("GEMINI_MEDIA_RESOLUTION") {
-            Some(raw) if raw.eq_ignore_ascii_case("auto") => None,
-            Some(raw) => {
-                let res = MediaResolution::parse_resolution(&raw).ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "invalid GEMINI_MEDIA_RESOLUTION value '{raw}': expected low, medium, high, or auto"
-                    )
-                })?;
-                Some(res)
-            }
+            Some(raw) => MediaResolution::parse_setting(&raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid GEMINI_MEDIA_RESOLUTION value '{raw}': expected low, medium, high, or auto"
+                )
+            })?,
             None => Some(MediaResolution::Medium),
         };
 

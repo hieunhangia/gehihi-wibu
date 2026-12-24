@@ -17,7 +17,10 @@ use crate::guard::{
     CallSignature, PreCallDecision, SessionGuard, SessionGuardConfig, inject_guardrail_warning,
 };
 use crate::policy::{PolicyDecision, ToolPolicy};
-use crate::prompt::{INITIAL_GREETING_TRIGGER, build_effective_system_instruction};
+use crate::prompt::{
+    INITIAL_GREETING_TRIGGER, build_effective_system_instruction_with_platform,
+    detect_platform_context,
+};
 use crate::state::{GoAwayDecision, ServerActivity, SessionState, ToolRunId};
 use crate::tool::{ToolObservation, ToolRegistry, ToolVisualFrame};
 
@@ -41,6 +44,7 @@ pub struct StartSessionOptions {
     pub greet_on_connect: bool,
     pub guard_config: SessionGuardConfig,
     pub tool_policy: Option<Arc<dyn ToolPolicy>>,
+    pub platform_context: Option<String>,
 }
 
 impl std::fmt::Debug for StartSessionOptions {
@@ -51,6 +55,7 @@ impl std::fmt::Debug for StartSessionOptions {
             .field("greet_on_connect", &self.greet_on_connect)
             .field("guard_config", &self.guard_config)
             .field("tool_policy", &self.tool_policy.as_ref().map(|_| "Some(ToolPolicy)"))
+            .field("platform_context", &self.platform_context)
             .finish()
     }
 }
@@ -63,6 +68,7 @@ impl Default for StartSessionOptions {
             greet_on_connect: true,
             guard_config: SessionGuardConfig::default(),
             tool_policy: None,
+            platform_context: None,
         }
     }
 }
@@ -470,6 +476,36 @@ async fn run_session(
     let _ = event_tx.send(SessionEvent::Stopped).await;
 }
 
+fn build_session_instruction(
+    tools: &ToolRegistry,
+    proactive_video: bool,
+    screen_active: bool,
+    non_blocking_tools: bool,
+    platform_context: Option<&str>,
+) -> String {
+    match platform_context {
+        Some(ctx) => build_effective_system_instruction_with_platform(
+            tools,
+            Local::now(),
+            proactive_video,
+            screen_active,
+            non_blocking_tools,
+            Some(ctx),
+        ),
+        None => {
+            let detected = detect_platform_context();
+            build_effective_system_instruction_with_platform(
+                tools,
+                Local::now(),
+                proactive_video,
+                screen_active,
+                non_blocking_tools,
+                Some(&detected),
+            )
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_session_inner(
     mut session_cfg: GeminiSessionConfig,
@@ -494,12 +530,12 @@ async fn run_session_inner(
         .thinking_level
         .is_some_and(ThinkingLevel::is_background_thinking);
     session_cfg.tool_declarations = tools.declarations_for(session_cfg.thinking_level);
-    session_cfg.system_instruction = build_effective_system_instruction(
+    session_cfg.system_instruction = build_session_instruction(
         tools,
-        Local::now(),
         session_cfg.proactive_video,
         opts.initial_screen_active,
         non_blocking_tools,
+        opts.platform_context.as_deref(),
     );
 
     let mut latest_screen_active = opts.initial_screen_active;
@@ -543,12 +579,12 @@ async fn run_session_inner(
     };
 
     if latest_screen_active != opts.initial_screen_active {
-        let updated = build_effective_system_instruction(
+        let updated = build_session_instruction(
             tools,
-            Local::now(),
             session_cfg.proactive_video,
             latest_screen_active,
             non_blocking_tools,
+            opts.platform_context.as_deref(),
         );
         session_cfg.system_instruction = updated.clone();
         if let Err(err) = send_with_timeout(tx.send_context_update(Some(&updated), None)).await {
@@ -756,6 +792,7 @@ async fn run_session_inner(
                     cmd,
                     tools,
                     &mut session_cfg,
+                    opts.platform_context.as_deref(),
                     &mut session_state,
                     &mut session_guard,
                     active_tx,
@@ -793,6 +830,7 @@ async fn run_session_inner(
                 match attempt_upstream_reconnect(
                     tools,
                     &mut session_cfg,
+                    opts.platform_context.as_deref(),
                     &mut session_state,
                     active_tx,
                     tool_handles,
@@ -821,6 +859,7 @@ async fn handle_command(
     cmd: Option<SessionCommand>,
     tools: &Arc<ToolRegistry>,
     session_cfg: &mut GeminiSessionConfig,
+    platform_context: Option<&str>,
     session_state: &mut SessionState,
     session_guard: &mut SessionGuard,
     active_tx: &mut Option<GeminiSender>,
@@ -889,12 +928,12 @@ async fn handle_command(
                 let non_blocking_tools = session_cfg
                     .thinking_level
                     .is_some_and(ThinkingLevel::is_background_thinking);
-                let new_instruction = build_effective_system_instruction(
+                let new_instruction = build_session_instruction(
                     tools,
-                    Local::now(),
                     session_cfg.proactive_video,
                     active,
                     non_blocking_tools,
+                    platform_context,
                 );
                 session_cfg.system_instruction = new_instruction.clone();
                 send_with_timeout(tx.send_context_update(Some(&new_instruction), None)).await
@@ -1152,6 +1191,7 @@ async fn handle_gemini_events(
 async fn attempt_upstream_reconnect(
     tools: &Arc<ToolRegistry>,
     session_cfg: &mut GeminiSessionConfig,
+    platform_context: Option<&str>,
     session_state: &mut SessionState,
     active_tx: &mut Option<GeminiSender>,
     tool_handles: &mut HashMap<ToolRunId, JoinHandle<()>>,
@@ -1202,12 +1242,12 @@ async fn attempt_upstream_reconnect(
             .is_some_and(ThinkingLevel::is_background_thinking);
         let mut reconnect_cfg = session_cfg.clone();
         reconnect_cfg.session_resumption_handle = Some(handle.clone());
-        reconnect_cfg.system_instruction = build_effective_system_instruction(
+        reconnect_cfg.system_instruction = build_session_instruction(
             tools,
-            Local::now(),
             reconnect_cfg.proactive_video,
             screen_at_connect,
             non_blocking_tools,
+            platform_context,
         );
 
         let connect_fut = client::connect_session(&reconnect_cfg);
@@ -1235,12 +1275,12 @@ async fn attempt_upstream_reconnect(
                 session_cfg.system_instruction = reconnect_cfg.system_instruction.clone();
                 let latest_screen = session_state.screen_active();
                 if latest_screen != screen_at_connect {
-                    let updated = build_effective_system_instruction(
+                    let updated = build_session_instruction(
                         tools,
-                        Local::now(),
                         session_cfg.proactive_video,
                         latest_screen,
                         non_blocking_tools,
+                        platform_context,
                     );
                     session_cfg.system_instruction = updated.clone();
                     if let Err(err) =
