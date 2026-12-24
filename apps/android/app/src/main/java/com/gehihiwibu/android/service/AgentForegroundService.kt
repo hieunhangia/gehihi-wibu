@@ -9,19 +9,24 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.gehihiwibu.android.R
+import com.gehihiwibu.android.accessibility.AgentAccessibilityService
 import com.gehihiwibu.android.config.AgentConfigStore
 import com.gehihiwibu.android.overlay.FloatingPillOverlay
 import com.gehihiwibu.android.ui.MainActivity
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 class AgentForegroundService : Service() {
@@ -31,11 +36,18 @@ class AgentForegroundService : Service() {
     private lateinit var notificationManager: NotificationManager
     private var pillOverlay: FloatingPillOverlay? = null
     private var stateObserverJob: Job? = null
+    private var screenStreamJob: Job? = null
     private var sessionActiveInService: Boolean = false
     private var sawActivePhase: Boolean = false
     private var shuttingDown: Boolean = false
 
     companion object {
+        private const val TAG = "AgentForegroundService"
+        private const val STREAM_INTERVAL_MS = 1500L
+        private const val STREAM_ERROR_BACKOFF_MS = 500L
+        private const val STREAM_MAX_DIMENSION = 1024
+        private const val STREAM_JPEG_QUALITY = 70
+
         const val CHANNEL_ID = "gehihi_wibu_agent"
         const val NOTIFICATION_ID = 1001
 
@@ -145,8 +157,12 @@ class AgentForegroundService : Service() {
             onStop = { shutdownService(resetToIdle = true) }
         ).also { pillOverlay = it }
         overlay.show()
+        AgentRuntimeHub.attachOverlayVisibilityHook { hidden ->
+            pillOverlay?.setTemporarilyHiddenSync(hidden)
+        }
 
         observeState()
+        startScreenStream()
 
         val config = configStore.load()
         serviceScope.launch(Dispatchers.IO) {
@@ -187,15 +203,51 @@ class AgentForegroundService : Service() {
         }
     }
 
+    private fun startScreenStream() {
+        screenStreamJob?.cancel()
+        screenStreamJob = serviceScope.launch(Dispatchers.IO) {
+            while (isActive && !shuttingDown) {
+                val tickStart = System.currentTimeMillis()
+                val current = AgentRuntimeHub.state.value
+                val acc = AgentAccessibilityService.instance
+                if (
+                    current.phase == SessionPhase.RUNNING &&
+                    current.screenActive &&
+                    current.activityState != "tool_running" &&
+                    acc != null
+                ) {
+                    try {
+                        val snap = acc.captureRawSnapshot(
+                            maxDimension = STREAM_MAX_DIMENSION,
+                            jpegQuality = STREAM_JPEG_QUALITY
+                        )
+                        AgentRuntimeHub.sendVideoFrame(snap.mimeType, snap.jpegBytes)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Bỏ qua khung hình stream do lỗi tạm thời: ${t.message}")
+                        delay(STREAM_ERROR_BACKOFF_MS)
+                    }
+                }
+                val elapsed = System.currentTimeMillis() - tickStart
+                val remaining = (STREAM_INTERVAL_MS - elapsed).coerceAtLeast(100L)
+                delay(remaining)
+            }
+        }
+    }
+
     private fun shutdownService(resetToIdle: Boolean) {
         if (shuttingDown) {
             return
         }
         shuttingDown = true
         sessionActiveInService = false
+        screenStreamJob?.cancel()
+        screenStreamJob = null
         stateObserverJob?.cancel()
         stateObserverJob = null
 
+        AgentRuntimeHub.attachOverlayVisibilityHook(null)
         pillOverlay?.hide()
         pillOverlay = null
 
@@ -210,6 +262,9 @@ class AgentForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        screenStreamJob?.cancel()
+        screenStreamJob = null
+        AgentRuntimeHub.attachOverlayVisibilityHook(null)
         pillOverlay?.hide()
         pillOverlay = null
         stateObserverJob?.cancel()

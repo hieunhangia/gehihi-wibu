@@ -15,11 +15,20 @@ object AgentRuntimeHub {
     private val _state = MutableStateFlow(AgentSessionUiState())
     val state: StateFlow<AgentSessionUiState> = _state.asStateFlow()
 
+    private val lifecycleLock = Any()
+
     @Volatile
     private var initialized: Boolean = false
 
     @Volatile
     private var dispatcher: HostRequestDispatcher? = null
+
+    @Volatile
+    private var overlayVisibilityHook: ((Boolean) -> Unit)? = null
+
+    fun attachOverlayVisibilityHook(hook: ((Boolean) -> Unit)?) {
+        overlayVisibilityHook = hook
+    }
 
     @Synchronized
     fun ensureInitialized(appContext: Context): Boolean {
@@ -34,6 +43,7 @@ object AgentRuntimeHub {
         val bridgeDispatcher = HostRequestDispatcher(
             accessibilityProvider = { AgentAccessibilityService.instance },
             systemActions = AndroidSystemController(ctx),
+            onSnapshotOverlayVisibility = { hidden -> overlayVisibilityHook?.invoke(hidden) },
             onEvent = { onNativeEvent(it) }
         )
 
@@ -45,42 +55,43 @@ object AgentRuntimeHub {
         return ok
     }
 
-    fun startSession(appContext: Context, config: AgentConfig): Result<Unit> {
-        val validationErrors = config.validate()
-        if (validationErrors.isNotEmpty()) {
-            val message = validationErrors.joinToString("\n")
-            reportError(message)
-            return Result.failure(IllegalArgumentException(message))
+    fun startSession(appContext: Context, config: AgentConfig): Result<Unit> =
+        synchronized(lifecycleLock) {
+            val validationErrors = config.validate()
+            if (validationErrors.isNotEmpty()) {
+                val message = validationErrors.joinToString("\n")
+                reportError(message)
+                return Result.failure(IllegalArgumentException(message))
+            }
+
+            if (!ensureInitialized(appContext.applicationContext)) {
+                val message = "Không thể khởi tạo cầu nối native (libandroid_bridge.so)."
+                reportError(message)
+                return Result.failure(IllegalStateException(message))
+            }
+
+            _state.update {
+                it.copy(
+                    phase = SessionPhase.STARTING,
+                    statusText = "Đang kết nối trợ lý...",
+                    activityState = "idle",
+                    activeTool = null,
+                    playing = false,
+                    micMuted = false,
+                    screenActive = true,
+                    lastError = null
+                )
+            }
+
+            val error = NativeBridge.nativeStartSession(config.toSessionConfigJson())
+            if (error.isNotEmpty()) {
+                reportError(error)
+                return Result.failure(IllegalStateException(error))
+            }
+            Result.success(Unit)
         }
 
-        if (!ensureInitialized(appContext.applicationContext)) {
-            val message = "Không thể khởi tạo cầu nối native (libandroid_bridge.so)."
-            reportError(message)
-            return Result.failure(IllegalStateException(message))
-        }
-
-        _state.update {
-            it.copy(
-                phase = SessionPhase.STARTING,
-                statusText = "Đang kết nối trợ lý...",
-                activityState = "idle",
-                activeTool = null,
-                playing = false,
-                micMuted = false,
-                screenActive = true,
-                lastError = null
-            )
-        }
-
-        val error = NativeBridge.nativeStartSession(config.toSessionConfigJson())
-        if (error.isNotEmpty()) {
-            reportError(error)
-            return Result.failure(IllegalStateException(error))
-        }
-        return Result.success(Unit)
-    }
-
-    fun stopSession() {
+    fun stopSession() = synchronized(lifecycleLock) {
         if (initialized) {
             NativeBridge.nativeStopSession()
         }

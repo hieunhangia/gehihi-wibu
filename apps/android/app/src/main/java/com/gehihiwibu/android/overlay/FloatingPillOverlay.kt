@@ -18,6 +18,9 @@ import android.widget.TextView
 import com.gehihiwibu.android.R
 import com.gehihiwibu.android.service.AgentSessionUiState
 import com.gehihiwibu.android.service.SessionPhase
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 class FloatingPillOverlay(
@@ -54,6 +57,35 @@ class FloatingPillOverlay(
         runOnMain {
             temporarilyHidden = hidden
             rootView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+        }
+    }
+
+    fun setTemporarilyHiddenSync(hidden: Boolean) {
+        val wasAttached = AtomicBoolean(false)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            temporarilyHidden = hidden
+            wasAttached.set(attached && rootView != null)
+            rootView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+            return
+        }
+
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                temporarilyHidden = hidden
+                wasAttached.set(attached && rootView != null)
+                rootView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(300L, TimeUnit.MILLISECONDS)
+        if (hidden && wasAttached.get()) {
+            try {
+                Thread.sleep(50L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
     }
 

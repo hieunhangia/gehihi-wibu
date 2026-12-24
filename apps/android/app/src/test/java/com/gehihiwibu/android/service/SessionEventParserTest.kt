@@ -159,6 +159,28 @@ class SessionEventParserTest {
     }
 
     @Test
+    fun reduceSessionState_toolErrorFollowedByCleanStopResetsToIdle() {
+        var state = AgentSessionUiState(
+            phase = SessionPhase.RUNNING,
+            statusText = "Đang lắng nghe...",
+            activityState = "tool_running",
+            activeTool = "tap"
+        )
+
+        state = reduceSessionState(state, AgentBridgeEvent.ToolError("tap", "Chưa bật trợ năng"))
+        assertEquals(SessionPhase.RUNNING, state.phase)
+        assertEquals("Chưa bật trợ năng", state.lastError)
+
+        val stopped = reduceSessionState(state, AgentBridgeEvent.Stopped)
+        assertEquals(SessionPhase.IDLE, stopped.phase)
+        assertEquals("idle", stopped.activityState)
+        assertNull(stopped.activeTool)
+        assertFalse(stopped.playing)
+        assertNull(stopped.lastError)
+        assertEquals("Đã dừng.", stopped.statusText)
+    }
+
+    @Test
     fun reduceSessionState_playbackDoesNotOverrideNonIdleStatus() {
         val toolRunning = AgentSessionUiState(
             phase = SessionPhase.RUNNING,

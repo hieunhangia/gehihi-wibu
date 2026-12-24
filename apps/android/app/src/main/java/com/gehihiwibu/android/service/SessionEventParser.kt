@@ -172,7 +172,12 @@ fun reduceSessionState(
                 activityState = "idle",
                 activeTool = null,
                 playing = false,
-                statusText = current.lastError ?: "Đã dừng."
+                lastError = if (nextPhase == SessionPhase.ERROR) current.lastError else null,
+                statusText = if (nextPhase == SessionPhase.ERROR) {
+                    current.lastError ?: "Đã dừng."
+                } else {
+                    "Đã dừng."
+                }
             )
         }
 

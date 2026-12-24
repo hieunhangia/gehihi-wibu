@@ -30,10 +30,29 @@ data class SnapshotPayload(
     val sourceHeight: Int
 )
 
+data class RawSnapshot(
+    val mimeType: String,
+    val jpegBytes: ByteArray,
+    val width: Int,
+    val height: Int,
+    val sourceWidth: Int,
+    val sourceHeight: Int
+) {
+    fun toPayload(): SnapshotPayload = SnapshotPayload(
+        mimeType = mimeType,
+        dataBase64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP),
+        width = width,
+        height = height,
+        sourceWidth = sourceWidth,
+        sourceHeight = sourceHeight
+    )
+}
+
 interface AccessibilityActions {
     fun tap(x: Double, y: Double, button: String, doubleClick: Boolean)
     fun scroll(x: Double?, y: Double?, direction: String, ticks: Int)
     fun drag(fromX: Double, fromY: Double, toX: Double, toY: Double)
+    fun captureRawSnapshot(maxDimension: Int, jpegQuality: Int): RawSnapshot
     fun captureSnapshot(maxDimension: Int, jpegQuality: Int): SnapshotPayload
     fun typeText(text: String)
     fun navigate(action: String)
@@ -42,6 +61,11 @@ interface AccessibilityActions {
 class AgentAccessibilityService : AccessibilityService(), AccessibilityActions {
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val screenshotLock = Any()
+    private val screenshotPacer = ScreenshotPacer(SCREENSHOT_MIN_INTERVAL_MS)
+
+    private class ScreenshotIntervalShortException(errorCode: Int) :
+        IllegalStateException("Chụp ảnh màn hình thất bại do giới hạn tần suất (mã lỗi: $errorCode).")
 
     companion object {
         @Volatile
@@ -49,6 +73,7 @@ class AgentAccessibilityService : AccessibilityService(), AccessibilityActions {
             private set
 
         private const val ACTION_TIMEOUT_SECONDS = 5L
+        private const val SCREENSHOT_MIN_INTERVAL_MS = 1050L
         private const val TAP_DURATION_MS = 50L
         private const val DOUBLE_TAP_GAP_MS = 80L
         private const val LONG_PRESS_DURATION_MS = 600L
@@ -179,14 +204,34 @@ class AgentAccessibilityService : AccessibilityService(), AccessibilityActions {
         dispatchGestureAndWait(gesture, "drag")
     }
 
-    override fun captureSnapshot(maxDimension: Int, jpegQuality: Int): SnapshotPayload {
-        val latch = CountDownLatch(1)
-        val resultRef = AtomicReference<SnapshotPayload?>(null)
-        val errorRef = AtomicReference<Throwable?>(null)
+    override fun captureSnapshot(maxDimension: Int, jpegQuality: Int): SnapshotPayload =
+        captureRawSnapshot(maxDimension, jpegQuality).toPayload()
 
+    override fun captureRawSnapshot(maxDimension: Int, jpegQuality: Int): RawSnapshot {
         val quality = jpegQuality.coerceIn(10, 100)
         val targetMaxDim = maxDimension.coerceAtLeast(1)
 
+        synchronized(screenshotLock) {
+            val cooldownMs = screenshotPacer.remainingCooldownMs()
+            if (cooldownMs > 0L) {
+                Thread.sleep(cooldownMs)
+            }
+
+            return try {
+                takeScreenshotOnce(targetMaxDim, quality)
+            } catch (_: ScreenshotIntervalShortException) {
+                Thread.sleep(SCREENSHOT_MIN_INTERVAL_MS)
+                takeScreenshotOnce(targetMaxDim, quality)
+            }
+        }
+    }
+
+    private fun takeScreenshotOnce(targetMaxDim: Int, quality: Int): RawSnapshot {
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<RawSnapshot?>(null)
+        val errorRef = AtomicReference<Throwable?>(null)
+
+        screenshotPacer.recordAttempt()
         takeScreenshot(
             Display.DEFAULT_DISPLAY,
             mainExecutor,
@@ -221,11 +266,11 @@ class AgentAccessibilityService : AccessibilityService(), AccessibilityActions {
                             throw IllegalStateException("Không thể nén ảnh màn hình sang JPEG.")
                         }
 
-                        val encoded = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+                        screenshotPacer.recordSuccess()
                         resultRef.set(
-                            SnapshotPayload(
+                            RawSnapshot(
                                 mimeType = "image/jpeg",
-                                dataBase64 = encoded,
+                                jpegBytes = output.toByteArray(),
                                 width = dstW,
                                 height = dstH,
                                 sourceWidth = srcW,
@@ -250,9 +295,12 @@ class AgentAccessibilityService : AccessibilityService(), AccessibilityActions {
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    errorRef.set(
+                    val error = if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                        ScreenshotIntervalShortException(errorCode)
+                    } else {
                         IllegalStateException("Chụp ảnh màn hình thất bại (mã lỗi: $errorCode).")
-                    )
+                    }
+                    errorRef.set(error)
                     latch.countDown()
                 }
             }

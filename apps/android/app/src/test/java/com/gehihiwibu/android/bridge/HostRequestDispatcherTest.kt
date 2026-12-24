@@ -1,6 +1,7 @@
 package com.gehihiwibu.android.bridge
 
 import com.gehihiwibu.android.accessibility.AccessibilityActions
+import com.gehihiwibu.android.accessibility.RawSnapshot
 import com.gehihiwibu.android.accessibility.SnapshotPayload
 import com.gehihiwibu.android.system.AppEntry
 import com.gehihiwibu.android.system.BatteryData
@@ -17,7 +18,9 @@ import org.junit.Test
 
 class HostRequestDispatcherTest {
 
-    private class FakeAccessibility : AccessibilityActions {
+    private class FakeAccessibility(
+        private val snapshotError: Throwable? = null
+    ) : AccessibilityActions {
         val calls = mutableListOf<String>()
 
         override fun tap(x: Double, y: Double, button: String, doubleClick: Boolean) {
@@ -32,8 +35,22 @@ class HostRequestDispatcherTest {
             calls.add("drag:$fromX,$fromY->$toX,$toY")
         }
 
+        override fun captureRawSnapshot(maxDimension: Int, jpegQuality: Int): RawSnapshot {
+            calls.add("raw_snapshot:$maxDimension,$jpegQuality")
+            snapshotError?.let { throw it }
+            return RawSnapshot(
+                mimeType = "image/jpeg",
+                jpegBytes = byteArrayOf(1, 2, 3),
+                width = 540,
+                height = 1200,
+                sourceWidth = 1080,
+                sourceHeight = 2400
+            )
+        }
+
         override fun captureSnapshot(maxDimension: Int, jpegQuality: Int): SnapshotPayload {
             calls.add("snapshot:$maxDimension,$jpegQuality")
+            snapshotError?.let { throw it }
             return SnapshotPayload(
                 mimeType = "image/jpeg",
                 dataBase64 = "abc123",
@@ -273,6 +290,42 @@ class HostRequestDispatcherTest {
             assertFalse(resp.getBoolean("ok"))
             assertTrue(resp.getString("error").contains("AccessibilityService"))
         }
+    }
+
+    @Test
+    fun captureSnapshotTogglesOverlayVisibilityOnSuccessAndFailure() {
+        val visibilityEventsSuccess = mutableListOf<Boolean>()
+        val okDispatcher = HostRequestDispatcher(
+            accessibilityProvider = { FakeAccessibility() },
+            systemActions = FakeSystem(),
+            onSnapshotOverlayVisibility = { visibilityEventsSuccess.add(it) },
+            onEvent = {}
+        )
+
+        val okResp = JSONObject(
+            okDispatcher.dispatchHostRequest(
+                """{"op":"capture_snapshot","max_dimension":1024,"jpeg_quality":80}"""
+            )
+        )
+        assertTrue(okResp.getBoolean("ok"))
+        assertEquals(listOf(true, false), visibilityEventsSuccess)
+
+        val visibilityEventsFailure = mutableListOf<Boolean>()
+        val failDispatcher = HostRequestDispatcher(
+            accessibilityProvider = { FakeAccessibility(IllegalStateException("capture boom")) },
+            systemActions = FakeSystem(),
+            onSnapshotOverlayVisibility = { visibilityEventsFailure.add(it) },
+            onEvent = {}
+        )
+
+        val failResp = JSONObject(
+            failDispatcher.dispatchHostRequest(
+                """{"op":"capture_snapshot","max_dimension":1024,"jpeg_quality":80}"""
+            )
+        )
+        assertFalse(failResp.getBoolean("ok"))
+        assertTrue(failResp.getString("error").contains("capture boom"))
+        assertEquals(listOf(true, false), visibilityEventsFailure)
     }
 
     @Test

@@ -13,6 +13,7 @@ import org.json.JSONObject
 class HostRequestDispatcher(
     private val accessibilityProvider: () -> AccessibilityActions?,
     private val systemActions: SystemActions,
+    private val onSnapshotOverlayVisibility: ((Boolean) -> Unit)? = null,
     private val onEvent: (String) -> Unit
 ) : HostBridgeCallback {
 
@@ -65,10 +66,15 @@ class HostRequestDispatcher(
 
                 "capture_snapshot" -> {
                     val acc = requireAccessibility()
-                    val snapshot = acc.captureSnapshot(
-                        maxDimension = req.getInt("max_dimension"),
-                        jpegQuality = req.getInt("jpeg_quality")
-                    )
+                    onSnapshotOverlayVisibility?.invoke(true)
+                    val snapshot = try {
+                        acc.captureSnapshot(
+                            maxDimension = req.getInt("max_dimension"),
+                            jpegQuality = req.getInt("jpeg_quality")
+                        )
+                    } finally {
+                        onSnapshotOverlayVisibility?.invoke(false)
+                    }
                     JSONObject()
                         .put("mime_type", snapshot.mimeType)
                         .put("data_base64", snapshot.dataBase64)

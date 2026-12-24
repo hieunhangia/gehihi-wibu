@@ -1,0 +1,81 @@
+# Hướng dẫn Build & Sử dụng Android (`gehihi-wibu`)
+
+Ứng dụng Android cho phép chạy trợ lý giọng nói Gemini Live trực tiếp trên điện thoại, kết nối với lõi Rust qua `android-bridge` (JNI) và điều khiển thiết bị thông qua Dịch vụ trợ năng (AccessibilityService).
+
+## Yêu cầu hệ thống
+
+- Thiết bị/máy ảo: **Android 11 trở lên (API 30+)**
+- Môi trường build:
+  - **JDK 17**
+  - **Android SDK 36** (`compileSdk = 36`, `minSdk = 30`)
+  - **Android NDK `28.2.13676358`**
+  - **Rust** + **`cargo-ndk`** (`cargo install cargo-ndk`)
+  - Targets Rust tương ứng (`aarch64-linux-android`, và `x86_64-linux-android` nếu dùng `--all-abis`)
+
+## Build APK
+
+Chạy script một lệnh từ thư mục gốc repository:
+
+```bash
+# Build debug (mặc định, ABI arm64-v8a)
+bash scripts/build-android-apk.sh
+
+# Build release
+bash scripts/build-android-apk.sh --release
+
+# Build kèm ABI x86_64 cho máy ảo
+bash scripts/build-android-apk.sh --all-abis
+
+# Build lại nhanh phần Kotlin (bỏ qua compile Rust)
+bash scripts/build-android-apk.sh --skip-rust
+```
+
+Script tự động nhận diện `ANDROID_HOME` (`${ANDROID_HOME:-$HOME/Android/Sdk}`), gọi `scripts/build-android-rust.sh` (trừ khi truyền `--skip-rust`), chạy Gradle `assembleDebug`/`assembleRelease`, và in ra đường dẫn APK.
+
+## Cài đặt sideload qua `adb`
+
+```bash
+adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+(Nếu build `--release`, thay đường dẫn bằng APK trong `apps/android/app/build/outputs/apk/release/`.)
+
+## Hướng dẫn cấp 5 quyền
+
+Sau khi mở ứng dụng, cấp đủ 5 quyền để trợ lý hoạt động đầy đủ:
+
+1. **Microphone (`RECORD_AUDIO`)**: Thu âm giọng nói gửi lên Gemini Live.
+2. **Thông báo (`POST_NOTIFICATIONS`, Android 13+)**: Hiển thị thông báo foreground service và nút điều khiển nhanh (tắt/bật mic, dừng).
+3. **Hiển thị trên ứng dụng khác (`SYSTEM_ALERT_WINDOW`)**: Hiển thị nút nổi (floating pill) khi trợ lý đang chạy. Nút nổi tự ẩn tạm thời khi chụp ảnh màn hình xác minh theo yêu cầu tool, và không nhấp nháy trong lúc stream màn hình định kỳ.
+4. **Sửa đổi cài đặt hệ thống (`WRITE_SETTINGS`)**: Cho phép điều chỉnh độ sáng màn hình.
+5. **Dịch vụ trợ năng (`AccessibilityService`)**: Cho phép chạm, cuộn, kéo, nhập văn bản, điều hướng hệ thống và chụp ảnh màn hình (`takeScreenshot`).
+
+> **Lưu ý Android 13+ (APK sideload):** Khi bật Dịch vụ trợ năng cho ứng dụng cài ngoài Play Store, hệ thống sẽ khóa tùy chọn theo mặc định. Hãy vào **Cài đặt → Ứng dụng → gehihi-wibu → biểu tượng ⋮ (góc trên phải) → "Cho phép cài đặt bị hạn chế" (Allow restricted settings)**, xác thực sinh trắc học/mã PIN, sau đó quay lại bật Dịch vụ trợ năng.
+
+## Các công cụ hoạt động trên Android
+
+- **Điều khiển màn hình (qua AccessibilityService)**:
+  - `tap` (chạm, nhấn đúp, nhấn giữ)
+  - `scroll` (cuộn theo hướng)
+  - `drag` (kéo thả)
+  - `capture_snapshot` (chụp ảnh màn hình phục vụ VLM/xác minh)
+  - `type_text` (nhập văn bản; tự fallback qua clipboard + dán nếu cần)
+  - `device_navigate` (`back`, `home`, `recents`, `notifications`, `quick_settings`, `lock_screen`)
+- **Stream màn hình định kỳ**: Gửi khung hình JPEG mỗi ~1.5s khi phiên đang chạy và không bận thực thi tool.
+- **Hệ thống & Tiện ích**:
+  - Đọc/ghi/xóa clipboard (`clipboard_get`, `clipboard_set`, `clipboard_clear`)
+  - Đọc/chỉnh độ sáng (`get_brightness`, `set_brightness`)
+  - Đọc/chỉnh âm lượng & tắt tiếng (`get_volume`, `set_volume`, `set_mute`)
+  - Điều khiển phát nhạc/media (`media_action`)
+  - Xem trạng thái thiết bị (`get_system_status`: pin, âm lượng, độ sáng, kết nối)
+  - Liệt kê & mở ứng dụng (`device_list_apps`, `device_open_app`)
+  - **Kết nối Wi-Fi / Bluetooth / Cài đặt (`device_open_settings`)**: Mở trực tiếp Settings Panel của Android (không cần Shizuku hay root) để người dùng bật/tắt nhanh.
+- **Không hỗ trợ trên Android**: `press_combo` (tổ hợp phím desktop).
+
+## Xử lý sự cố thường gặp
+
+- **Không bật được Dịch vụ trợ năng**: Trên Android 13+, kiểm tra đã bật **"Cho phép cài đặt bị hạn chế" / Allow restricted settings** trong thông tin ứng dụng chưa.
+- **Không tìm thấy `libandroid_bridge.so`**: Chạy `bash scripts/build-android-apk.sh` (không dùng `--skip-rust`) và đảm bảo đúng ABI của thiết bị (`arm64-v8a` hoặc `--all-abis` cho máy ảo `x86_64`).
+- **Lỗi `ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT` trên Android 11–13**: Hệ thống giới hạn tần suất `takeScreenshot` khoảng ~1s/lần. Ứng dụng đã tự đồng bộ hóa và chờ cooldown (`ScreenshotPacer` 1050ms) kèm 1 lần retry.
+- **Không thể chỉnh độ sáng**: Cấp lại quyền **Sửa đổi cài đặt hệ thống** (`WRITE_SETTINGS`).
+- **Nút nổi không hiện hoặc bị ẩn sau khi chụp ảnh**: Kiểm tra quyền **Hiển thị trên ứng dụng khác**; nếu hệ thống thu hồi quyền giữa chừng, mở lại app để cấp quyền.
