@@ -21,9 +21,14 @@ use anyhow::{Result, bail};
 use tokio::sync::{mpsc, watch};
 
 use crate::cursor::GlobalCursorSample;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 use crate::screen::frame::{
     DEFAULT_CAPTURE_INTERVAL, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_DIMENSION, EncodedFrame, RawFrame,
     encode_frame_jpeg,
+};
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+use crate::screen::frame::{
+    DEFAULT_CAPTURE_INTERVAL, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_DIMENSION, EncodedFrame,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,6 +126,7 @@ pub fn format_screen_error_vietnamese(err: &str) -> String {
     "Đã xảy ra sự cố khi chụp màn hình. Bạn vui lòng thử bật lại chia sẻ màn hình nhé.".to_string()
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 enum BackendHandle {
     #[cfg(target_os = "linux")]
     Wayland(linux_wayland::WaylandCaptureHandle),
@@ -131,6 +137,7 @@ enum BackendHandle {
 pub struct ScreenCaptureEngine {
     running: Arc<AtomicBool>,
     event_tx: mpsc::Sender<ScreenEvent>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     backend: Option<BackendHandle>,
 }
 
@@ -139,6 +146,7 @@ impl ScreenCaptureEngine {
         Self::start_cancellable(config, event_tx, None)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn start_cancellable(
         config: ScreenCaptureConfig,
         event_tx: mpsc::Sender<ScreenEvent>,
@@ -186,12 +194,25 @@ impl ScreenCaptureEngine {
         })
     }
 
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    pub fn start_cancellable(
+        _config: ScreenCaptureConfig,
+        _event_tx: mpsc::Sender<ScreenEvent>,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> Result<Self> {
+        if cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            bail!("screen capture startup cancelled");
+        }
+        bail!("{}", format_screen_error_vietnamese("unsupported display server"))
+    }
+
     pub fn stop(mut self) {
         self.shutdown_inner();
     }
 
     fn shutdown_inner(&mut self) {
         self.running.store(false, Ordering::Release);
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
         if let Some(mut backend) = self.backend.take() {
             match &mut backend {
                 #[cfg(target_os = "linux")]
@@ -210,6 +231,7 @@ impl Drop for ScreenCaptureEngine {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn encode_and_emit_frame(
     frame: &RawFrame,
     config: &ScreenCaptureConfig,

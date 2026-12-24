@@ -1,0 +1,536 @@
+use std::sync::Arc;
+
+use agent_tools::PlatformToolPorts;
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use bytes::Bytes;
+use desktop_io::control::{
+    BrightnessInfo, DesktopControlPorts, DeviceControlPort, DeviceNavAction, InstalledAppInfo,
+    LaunchedAppInfo, MediaAction, MouseButton, NormalizedPoint, PointerPort, ScreenSnapshot,
+    ScreenSnapshotPort, ScrollDirection, SettingsTarget, SystemControlPort, SystemStatus,
+    VolumeInfo, validate_scroll_ticks,
+};
+use desktop_io::typing::{
+    ClipboardPort, KeyCombo, KeyboardPort, PasteShortcut, TextTyper, TypeTextResult,
+    validate_printable_text,
+};
+use live_session::normalize_video_mime_type;
+use serde::de::DeserializeOwned;
+
+use crate::protocol::{
+    ClipboardGetData, HostRequest, HostResponse, ListAppsData, SnapshotResponseData,
+};
+
+pub trait HostBridge: Send + Sync {
+    fn invoke(&self, request_json: &str) -> Result<String>;
+    fn emit_event(&self, event_json: &str);
+}
+
+pub struct AndroidPlatformAdapter {
+    host: Arc<dyn HostBridge>,
+}
+
+impl AndroidPlatformAdapter {
+    pub fn new(host: Arc<dyn HostBridge>) -> Self {
+        Self { host }
+    }
+
+    fn call_raw(&self, req: &HostRequest) -> Result<serde_json::Value> {
+        let req_json =
+            serde_json::to_string(req).context("failed to serialize Android HostRequest")?;
+        let resp_json = self.host.invoke(&req_json)?;
+        let resp: HostResponse =
+            serde_json::from_str(&resp_json).context("malformed JSON from Android HostBridge")?;
+        resp.into_result()
+    }
+
+    fn call<T: DeserializeOwned>(&self, req: &HostRequest) -> Result<T> {
+        let data = self.call_raw(req)?;
+        serde_json::from_value(data).context("failed to deserialize Android HostResponse data")
+    }
+
+    fn call_unit(&self, req: &HostRequest) -> Result<()> {
+        let _ = self.call_raw(req)?;
+        Ok(())
+    }
+}
+
+impl PointerPort for AndroidPlatformAdapter {
+    fn click(&self, point: NormalizedPoint, button: MouseButton, double_click: bool) -> Result<()> {
+        self.call_unit(&HostRequest::Tap {
+            x: point.x,
+            y: point.y,
+            button: button.canonical_name().to_string(),
+            double_click,
+        })
+    }
+
+    fn scroll(
+        &self,
+        point: Option<NormalizedPoint>,
+        direction: ScrollDirection,
+        ticks: u32,
+    ) -> Result<()> {
+        let ticks = validate_scroll_ticks(ticks)?;
+        self.call_unit(&HostRequest::Scroll {
+            x: point.map(|p| p.x),
+            y: point.map(|p| p.y),
+            direction: direction.canonical_name().to_string(),
+            ticks,
+        })
+    }
+
+    fn drag(&self, from: NormalizedPoint, to: NormalizedPoint, button: MouseButton) -> Result<()> {
+        self.call_unit(&HostRequest::Drag {
+            from_x: from.x,
+            from_y: from.y,
+            to_x: to.x,
+            to_y: to.y,
+            button: button.canonical_name().to_string(),
+        })
+    }
+}
+
+impl ScreenSnapshotPort for AndroidPlatformAdapter {
+    fn capture_snapshot(&self, max_dimension: u32, jpeg_quality: u8) -> Result<ScreenSnapshot> {
+        if max_dimension == 0 {
+            bail!("max_dimension must be greater than zero");
+        }
+        let resp: SnapshotResponseData = self.call(&HostRequest::CaptureSnapshot {
+            max_dimension,
+            jpeg_quality,
+        })?;
+        let mime_type = normalize_video_mime_type(&resp.mime_type)
+            .ok_or_else(|| anyhow::anyhow!("unsupported snapshot mime type: {}", resp.mime_type))?;
+        let data = BASE64_STANDARD
+            .decode(resp.data_base64.as_bytes())
+            .context("invalid base64 in snapshot response")?;
+        if data.is_empty() {
+            bail!("snapshot image data must not be empty");
+        }
+        if resp.width == 0 || resp.height == 0 {
+            bail!(
+                "snapshot dimensions must be non-zero (got {}x{})",
+                resp.width,
+                resp.height
+            );
+        }
+        Ok(ScreenSnapshot {
+            mime_type,
+            data: Bytes::from(data),
+            width: resp.width,
+            height: resp.height,
+            source_width: resp.source_width,
+            source_height: resp.source_height,
+        })
+    }
+}
+
+impl TextTyper for AndroidPlatformAdapter {
+    fn type_text(&self, text: &str, _paste_shortcut: PasteShortcut) -> Result<TypeTextResult> {
+        let chars_typed = validate_printable_text(text)?;
+        self.call_unit(&HostRequest::TypeText {
+            text: text.to_string(),
+        })?;
+        Ok(TypeTextResult { chars_typed })
+    }
+}
+
+impl KeyboardPort for AndroidPlatformAdapter {
+    fn press_combo(&self, combo: &KeyCombo) -> Result<()> {
+        self.call_unit(&HostRequest::PressCombo {
+            keys: combo.canonical_string(),
+        })
+    }
+}
+
+impl ClipboardPort for AndroidPlatformAdapter {
+    fn get_text(&self) -> Result<Option<String>> {
+        let data: ClipboardGetData = self.call(&HostRequest::ClipboardGet)?;
+        Ok(data.text)
+    }
+
+    fn set_text(&self, text: &str) -> Result<()> {
+        self.call_unit(&HostRequest::ClipboardSet {
+            text: text.to_string(),
+        })
+    }
+
+    fn clear(&self) -> Result<()> {
+        self.call_unit(&HostRequest::ClipboardClear)
+    }
+}
+
+impl SystemControlPort for AndroidPlatformAdapter {
+    fn get_brightness(&self) -> Result<BrightnessInfo> {
+        self.call(&HostRequest::GetBrightness)
+    }
+
+    fn set_brightness(&self, percent: u8) -> Result<BrightnessInfo> {
+        self.call(&HostRequest::SetBrightness {
+            percent: percent.min(100),
+        })
+    }
+
+    fn get_volume(&self) -> Result<VolumeInfo> {
+        self.call(&HostRequest::GetVolume)
+    }
+
+    fn set_volume(&self, percent: u8) -> Result<VolumeInfo> {
+        self.call(&HostRequest::SetVolume {
+            percent: percent.min(100),
+        })
+    }
+
+    fn set_mute(&self, muted: Option<bool>) -> Result<VolumeInfo> {
+        self.call(&HostRequest::SetMute { muted })
+    }
+
+    fn media_action(&self, action: MediaAction) -> Result<()> {
+        self.call_unit(&HostRequest::MediaAction {
+            action: action.canonical_name().to_string(),
+        })
+    }
+
+    fn get_system_status(&self) -> Result<SystemStatus> {
+        self.call(&HostRequest::GetSystemStatus)
+    }
+}
+
+impl DeviceControlPort for AndroidPlatformAdapter {
+    fn navigate(&self, action: DeviceNavAction) -> Result<()> {
+        self.call_unit(&HostRequest::DeviceNavigate {
+            action: action.canonical_name().to_string(),
+        })
+    }
+
+    fn open_app(&self, query: &str) -> Result<LaunchedAppInfo> {
+        self.call(&HostRequest::DeviceOpenApp {
+            query: query.to_string(),
+        })
+    }
+
+    fn list_apps(&self, filter: Option<&str>, limit: usize) -> Result<Vec<InstalledAppInfo>> {
+        let data: ListAppsData = self.call(&HostRequest::DeviceListApps {
+            filter: filter.map(str::to_string),
+            limit,
+        })?;
+        Ok(data.apps)
+    }
+
+    fn open_settings(&self, target: SettingsTarget) -> Result<()> {
+        self.call_unit(&HostRequest::DeviceOpenSettings {
+            target: target.canonical_name().to_string(),
+        })
+    }
+}
+
+pub fn build_platform_ports(host: Arc<dyn HostBridge>) -> PlatformToolPorts {
+    let adapter = Arc::new(AndroidPlatformAdapter::new(host));
+    PlatformToolPorts {
+        control: Some(DesktopControlPorts {
+            typer: Arc::clone(&adapter) as Arc<dyn TextTyper>,
+            keyboard: Arc::clone(&adapter) as Arc<dyn KeyboardPort>,
+            clipboard: Arc::clone(&adapter) as Arc<dyn ClipboardPort>,
+            pointer: Arc::clone(&adapter) as Arc<dyn PointerPort>,
+            snapshot: Arc::clone(&adapter) as Arc<dyn ScreenSnapshotPort>,
+        }),
+        system_control: Some(Arc::clone(&adapter) as Arc<dyn SystemControlPort>),
+        device_control: Some(adapter as Arc<dyn DeviceControlPort>),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use serde_json::json;
+
+    use super::*;
+
+    struct MockHost {
+        requests: Mutex<Vec<HostRequest>>,
+        responses: Mutex<VecDeque<Result<String>>>,
+    }
+
+    impl MockHost {
+        fn new(responses: Vec<Result<String>>) -> Self {
+            Self {
+                requests: Mutex::new(Vec::new()),
+                responses: Mutex::new(VecDeque::from(responses)),
+            }
+        }
+
+        fn take_requests(&self) -> Vec<HostRequest> {
+            std::mem::take(&mut *self.requests.lock().unwrap())
+        }
+    }
+
+    impl HostBridge for MockHost {
+        fn invoke(&self, request_json: &str) -> Result<String> {
+            let req: HostRequest = serde_json::from_str(request_json)?;
+            self.requests.lock().unwrap().push(req);
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Ok(r#"{"ok":true,"data":{}}"#.to_string()))
+        }
+
+        fn emit_event(&self, _event_json: &str) {}
+    }
+
+    #[test]
+    fn pointer_snapshot_typing_keyboard_and_clipboard_ports() {
+        let img_b64 = BASE64_STANDARD.encode(b"jpeg-bytes");
+        let host = Arc::new(MockHost::new(vec![
+            Ok(r#"{"ok":true}"#.to_string()),
+            Ok(r#"{"ok":true}"#.to_string()),
+            Ok(r#"{"ok":true}"#.to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": {
+                    "mime_type": " IMAGE/JPEG ",
+                    "data_base64": img_b64,
+                    "width": 640,
+                    "height": 1280,
+                    "source_width": 1080,
+                    "source_height": 2160
+                }
+            })
+            .to_string()),
+            Ok(r#"{"ok":true}"#.to_string()),
+            Ok(r#"{"ok":true}"#.to_string()),
+            Ok(json!({ "ok": true, "data": { "text": "hello" } }).to_string()),
+            Ok(r#"{"ok":true}"#.to_string()),
+            Ok(r#"{"ok":true}"#.to_string()),
+        ]));
+
+        let adapter = AndroidPlatformAdapter::new(Arc::clone(&host) as Arc<dyn HostBridge>);
+
+        let p1 = NormalizedPoint::new(0.2, 0.4).unwrap();
+        let p2 = NormalizedPoint::new(0.8, 0.6).unwrap();
+        adapter.click(p1, MouseButton::Left, true).unwrap();
+        adapter
+            .scroll(Some(p1), ScrollDirection::Down, 3)
+            .unwrap();
+        adapter.drag(p1, p2, MouseButton::Right).unwrap();
+
+        let snap = adapter.capture_snapshot(1280, 85).unwrap();
+        assert_eq!(snap.mime_type, "image/jpeg");
+        assert_eq!(snap.data.as_ref(), b"jpeg-bytes");
+        assert_eq!(snap.width, 640);
+        assert_eq!(snap.height, 1280);
+        assert_eq!(snap.source_width, 1080);
+        assert_eq!(snap.source_height, 2160);
+
+        let typed = adapter
+            .type_text("Xin chào", PasteShortcut::CtrlV)
+            .unwrap();
+        assert_eq!(typed, TypeTextResult { chars_typed: 8 });
+
+        let combo = KeyCombo::parse("Ctrl+Shift+V").unwrap();
+        adapter.press_combo(&combo).unwrap();
+
+        assert_eq!(adapter.get_text().unwrap(), Some("hello".to_string()));
+        adapter.set_text("world").unwrap();
+        adapter.clear().unwrap();
+
+        let reqs = host.take_requests();
+        assert_eq!(reqs.len(), 9);
+        assert_eq!(
+            reqs[0],
+            HostRequest::Tap {
+                x: 0.2,
+                y: 0.4,
+                button: "left".to_string(),
+                double_click: true,
+            }
+        );
+        assert_eq!(
+            reqs[1],
+            HostRequest::Scroll {
+                x: Some(0.2),
+                y: Some(0.4),
+                direction: "down".to_string(),
+                ticks: 3,
+            }
+        );
+        assert_eq!(
+            reqs[2],
+            HostRequest::Drag {
+                from_x: 0.2,
+                from_y: 0.4,
+                to_x: 0.8,
+                to_y: 0.6,
+                button: "right".to_string(),
+            }
+        );
+        assert_eq!(
+            reqs[3],
+            HostRequest::CaptureSnapshot {
+                max_dimension: 1280,
+                jpeg_quality: 85,
+            }
+        );
+        assert_eq!(
+            reqs[4],
+            HostRequest::TypeText {
+                text: "Xin chào".to_string(),
+            }
+        );
+        assert_eq!(
+            reqs[5],
+            HostRequest::PressCombo {
+                keys: "Ctrl+Shift+V".to_string(),
+            }
+        );
+        assert_eq!(reqs[6], HostRequest::ClipboardGet);
+        assert_eq!(
+            reqs[7],
+            HostRequest::ClipboardSet {
+                text: "world".to_string(),
+            }
+        );
+        assert_eq!(reqs[8], HostRequest::ClipboardClear);
+    }
+
+    #[test]
+    fn system_and_device_control_ports() {
+        let host = Arc::new(MockHost::new(vec![
+            Ok(json!({ "ok": true, "data": { "percent": 50, "backend": "android" } }).to_string()),
+            Ok(json!({ "ok": true, "data": { "percent": 100, "backend": "android" } }).to_string()),
+            Ok(json!({ "ok": true, "data": { "percent": 30, "muted": false, "backend": "android" } }).to_string()),
+            Ok(json!({ "ok": true, "data": { "percent": 100, "muted": false, "backend": "android" } }).to_string()),
+            Ok(json!({ "ok": true, "data": { "percent": 30, "muted": true, "backend": "android" } }).to_string()),
+            Ok(r#"{"ok":true}"#.to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": {
+                    "os": "android",
+                    "desktop": null,
+                    "brightness": { "percent": 50, "backend": "android" },
+                    "volume": { "percent": 30, "muted": false, "backend": "android" },
+                    "battery": { "percent": 80, "status": "Charging" },
+                    "connectivity": null
+                }
+            })
+            .to_string()),
+            Ok(r#"{"ok":true}"#.to_string()),
+            Ok(json!({ "ok": true, "data": { "package_name": "com.android.settings", "label": "Settings" } }).to_string()),
+            Ok(json!({ "ok": true, "data": { "apps": [{ "package_name": "com.android.settings", "label": "Settings" }] } }).to_string()),
+            Ok(r#"{"ok":true}"#.to_string()),
+        ]));
+
+        let adapter = AndroidPlatformAdapter::new(Arc::clone(&host) as Arc<dyn HostBridge>);
+
+        assert_eq!(adapter.get_brightness().unwrap().percent, 50);
+        assert_eq!(adapter.set_brightness(150).unwrap().percent, 100);
+        assert_eq!(adapter.get_volume().unwrap().percent, 30);
+        assert_eq!(adapter.set_volume(200).unwrap().percent, 100);
+        assert!(adapter.set_mute(Some(true)).unwrap().muted);
+        adapter.media_action(MediaAction::Next).unwrap();
+        assert_eq!(adapter.get_system_status().unwrap().os, "android");
+
+        adapter.navigate(DeviceNavAction::Home).unwrap();
+        assert_eq!(
+            adapter.open_app("Settings").unwrap().package_name,
+            "com.android.settings"
+        );
+        assert_eq!(adapter.list_apps(Some("set"), 5).unwrap().len(), 1);
+        adapter.open_settings(SettingsTarget::Wifi).unwrap();
+
+        let reqs = host.take_requests();
+        assert_eq!(reqs[1], HostRequest::SetBrightness { percent: 100 });
+        assert_eq!(reqs[3], HostRequest::SetVolume { percent: 100 });
+        assert_eq!(
+            reqs[10],
+            HostRequest::DeviceOpenSettings {
+                target: "wifi".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn validation_skips_invoke_and_bad_responses_error() {
+        let host = Arc::new(MockHost::new(vec![
+            Ok("not json".to_string()),
+            Ok(r#"{"ok":false,"error":"denied"}"#.to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": {
+                    "mime_type": "image/gif",
+                    "data_base64": BASE64_STANDARD.encode(b"x"),
+                    "width": 10,
+                    "height": 10,
+                    "source_width": 10,
+                    "source_height": 10
+                }
+            })
+            .to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": {
+                    "mime_type": "image/png",
+                    "data_base64": "!!!not-base64!!!",
+                    "width": 10,
+                    "height": 10,
+                    "source_width": 10,
+                    "source_height": 10
+                }
+            })
+            .to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": {
+                    "mime_type": "image/png",
+                    "data_base64": "",
+                    "width": 10,
+                    "height": 10,
+                    "source_width": 10,
+                    "source_height": 10
+                }
+            })
+            .to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": {
+                    "mime_type": "image/png",
+                    "data_base64": BASE64_STANDARD.encode(b"x"),
+                    "width": 0,
+                    "height": 10,
+                    "source_width": 10,
+                    "source_height": 10
+                }
+            })
+            .to_string()),
+        ]));
+
+        let adapter = AndroidPlatformAdapter::new(Arc::clone(&host) as Arc<dyn HostBridge>);
+
+        // Local validation errors must NOT call host.invoke
+        assert!(adapter.scroll(None, ScrollDirection::Up, 0).is_err());
+        assert!(adapter.type_text("", PasteShortcut::CtrlV).is_err());
+        assert!(adapter.type_text("a\nb", PasteShortcut::CtrlV).is_err());
+        assert!(adapter.capture_snapshot(0, 80).is_err());
+        assert!(host.take_requests().is_empty());
+
+        // Malformed JSON and ok:false
+        assert!(adapter.get_brightness().is_err());
+        assert!(
+            adapter
+                .get_brightness()
+                .unwrap_err()
+                .to_string()
+                .contains("denied")
+        );
+
+        // Snapshot rejections: unsupported MIME, bad base64, empty bytes, zero dimension
+        assert!(adapter.capture_snapshot(1280, 80).is_err());
+        assert!(adapter.capture_snapshot(1280, 80).is_err());
+        assert!(adapter.capture_snapshot(1280, 80).is_err());
+        assert!(adapter.capture_snapshot(1280, 80).is_err());
+    }
+}

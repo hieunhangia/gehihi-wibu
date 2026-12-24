@@ -2,6 +2,7 @@
 members = [
     "apps/gehihi-wibu",
     "crates/agent-tools",
+    "crates/android-bridge",
     "crates/avatar-core",
     "crates/avatar-wgpu",
     "crates/desktop-io",
@@ -47,6 +48,8 @@ futures-util = "0.3"
 glam = "0.29"
 gltf = { version = "1.4", default-features = false, features = ["extras", "names", "utils"] }
 image = { version = "0.25", default-features = false }
+jni = "0.21"
+ndk-context = "0.1"
 pipewire = "0.10"
 raw-window-handle = "0.6"
 reis = { version = "0.7", features = ["tokio"] }
@@ -61,6 +64,7 @@ sonora = "0.3"
 tokio = "1.50"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
+tracing-android = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
