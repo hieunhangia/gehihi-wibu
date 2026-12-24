@@ -83,9 +83,7 @@ pub fn parse_avatar_state_args(args: &Value) -> Result<AvatarStateCommand, Strin
         None | Some(Value::Null) => None,
         Some(v) => {
             let Some(raw) = v.as_str() else {
-                return Err(
-                    "Invalid 'animation_clip' argument: expected a string.".to_string()
-                );
+                return Err("Invalid 'animation_clip' argument: expected a string.".to_string());
             };
             let trimmed = raw.trim();
             if trimmed.is_empty() {
@@ -318,7 +316,8 @@ mod tests {
 
     #[tokio::test]
     async fn valid_call_broadcasts_command_and_returns_ok() {
-        let (tool, mut rx) = SetAvatarStateTool::with_channel_and_clips(4, vec!["wave".to_string()]);
+        let (tool, mut rx) =
+            SetAvatarStateTool::with_channel_and_clips(4, vec!["wave".to_string()]);
         let outcome = tool
             .execute(&json!({
                 "emotion": "Happy",
@@ -519,7 +518,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             gesture_enum_no_clips,
-            &vec![json!("none"), json!("nod"), json!("shake_head"), json!("tilt_head")]
+            &vec![
+                json!("none"),
+                json!("nod"),
+                json!("shake_head"),
+                json!("tilt_head")
+            ]
         );
 
         let outcome = tool_no_clips

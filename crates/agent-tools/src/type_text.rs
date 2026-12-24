@@ -71,11 +71,6 @@ impl TypeTextTool {
         self.settle_delay = delay;
         self
     }
-
-    /// Create a `TypeTextTool` using the default platform [`TextTyper`].
-    pub fn platform_default() -> Self {
-        Self::new(desktop_io::typing::create_platform_typer())
-    }
 }
 
 impl Tool for TypeTextTool {

@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use desktop_io::control::create_platform_system_control;
 use platform_ports::{MediaAction, SystemControlPort};
 use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolOutcome};
@@ -54,10 +53,6 @@ pub struct SystemControlTool {
 impl SystemControlTool {
     pub fn new(port: Arc<dyn SystemControlPort>) -> Self {
         Self { port }
-    }
-
-    pub fn platform_default() -> Self {
-        Self::new(create_platform_system_control())
     }
 }
 

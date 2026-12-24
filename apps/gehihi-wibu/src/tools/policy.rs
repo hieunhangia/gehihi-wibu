@@ -2,7 +2,7 @@ use serde_json::Value;
 
 use live_session::{PolicyDecision, PolicyDenial, ToolPolicy};
 
-use crate::PRESS_HOTKEY_TOOL_NAME;
+use crate::tools::PRESS_HOTKEY_TOOL_NAME;
 
 #[derive(Debug, Clone, Default)]
 pub struct DesktopToolPolicy;
@@ -43,17 +43,19 @@ impl ToolPolicy for DesktopToolPolicy {
 
 #[cfg(test)]
 mod tests {
+    use agent_tools::{CLICK_SCREEN_TOOL_NAME, DRAG_SCREEN_TOOL_NAME, SYSTEM_CONTROL_TOOL_NAME};
     use serde_json::json;
 
     use super::*;
-    use crate::{CLICK_SCREEN_TOOL_NAME, DRAG_SCREEN_TOOL_NAME, SYSTEM_CONTROL_TOOL_NAME};
 
     #[test]
     fn hotkey_and_fallthrough_tools() {
         let p = DesktopToolPolicy::new();
 
-        let hotkey_deny =
-            p.evaluate(PRESS_HOTKEY_TOOL_NAME, &json!({ "keys": " Ctrl + Alt + Delete " }));
+        let hotkey_deny = p.evaluate(
+            PRESS_HOTKEY_TOOL_NAME,
+            &json!({ "keys": " Ctrl + Alt + Delete " }),
+        );
         assert!(
             matches!(hotkey_deny, PolicyDecision::Deny(ref d) if d.code == "system_disruption"),
             "got {hotkey_deny:?}"

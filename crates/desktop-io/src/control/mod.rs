@@ -1,7 +1,6 @@
 //! OS-independent pointer control, on-demand screen snapshots, and unified desktop control ports.
 
 pub mod sys_ctrl;
-pub mod verify;
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland_ext_capture;
 #[cfg(target_os = "linux")]
@@ -10,10 +9,6 @@ pub mod wayland_pw;
 pub mod windows;
 
 pub use sys_ctrl::create_platform_system_control;
-pub use verify::{
-    DEFAULT_GLOBAL_CHANGE_THRESHOLD, DEFAULT_LOCAL_CHANGE_THRESHOLD, DEFAULT_PIXEL_CHANNEL_DELTA,
-    DEFAULT_ROI_HALF_EXTENT, VisualDiff, compare_snapshots, compute_snapshot_fingerprint,
-};
 
 use std::sync::Arc;
 use std::time::Duration;

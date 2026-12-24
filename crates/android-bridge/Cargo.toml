@@ -29,5 +29,6 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
+image = { workspace = true, features = ["jpeg"] }
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time", "macros"] }
 tokio-tungstenite.workspace = true

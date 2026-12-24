@@ -1,10 +1,9 @@
-//! Model-agnostic local visual verification primitives for desktop snapshots.
+//! Model-agnostic local visual verification primitives for screen snapshots.
 
 use anyhow::{Context, Result, bail};
 use image::RgbImage;
 use image::imageops::{FilterType, resize};
 
-use crate::screen::frame::compute_scaled_dimensions;
 use platform_ports::{NormalizedPoint, ScreenSnapshot};
 
 pub const DEFAULT_PIXEL_CHANNEL_DELTA: u8 = 20;
@@ -23,6 +22,31 @@ pub struct VisualDiff {
     pub global_diff_ratio: f64,
     pub local_diff_ratio: Option<f64>,
     pub after_fingerprint: u64,
+}
+
+/// Computes target `(width, height)` scaled down so `max(out_w, out_h) == max_dim`
+/// while preserving aspect ratio. Never upscales; clamps zero inputs cleanly.
+fn compute_scaled_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    if width == 0 || height == 0 || max_dim == 0 {
+        return (0, 0);
+    }
+    if width <= max_dim && height <= max_dim {
+        return (width, height);
+    }
+
+    if width >= height {
+        let out_w = max_dim;
+        let scaled =
+            (u64::from(height) * u64::from(max_dim) + u64::from(width) / 2) / u64::from(width);
+        let out_h = scaled.clamp(1, u64::from(max_dim)) as u32;
+        (out_w, out_h)
+    } else {
+        let out_h = max_dim;
+        let scaled =
+            (u64::from(width) * u64::from(max_dim) + u64::from(height) / 2) / u64::from(height);
+        let out_w = scaled.clamp(1, u64::from(max_dim)) as u32;
+        (out_w, out_h)
+    }
 }
 
 fn decode_snapshot_rgb(snapshot: &ScreenSnapshot) -> Result<RgbImage> {
@@ -46,7 +70,12 @@ fn decode_snapshot_rgb(snapshot: &ScreenSnapshot) -> Result<RgbImage> {
 }
 
 fn compute_rgb_fingerprint(img: &RgbImage) -> u64 {
-    let thumb = resize(img, FINGERPRINT_SIDE, FINGERPRINT_SIDE, FilterType::Triangle);
+    let thumb = resize(
+        img,
+        FINGERPRINT_SIDE,
+        FINGERPRINT_SIDE,
+        FilterType::Triangle,
+    );
     let mut hash = FNV_OFFSET_BASIS;
 
     for px in thumb.pixels() {
@@ -60,7 +89,11 @@ fn compute_rgb_fingerprint(img: &RgbImage) -> u64 {
     hash
 }
 
-fn resize_if_needed(img: &RgbImage, target_w: u32, target_h: u32) -> std::borrow::Cow<'_, RgbImage> {
+fn resize_if_needed(
+    img: &RgbImage,
+    target_w: u32,
+    target_h: u32,
+) -> std::borrow::Cow<'_, RgbImage> {
     if img.width() == target_w && img.height() == target_h {
         std::borrow::Cow::Borrowed(img)
     } else {
@@ -84,7 +117,8 @@ pub fn compare_snapshots(
     let after_img = decode_snapshot_rgb(after)?;
     let after_fingerprint = compute_rgb_fingerprint(&after_img);
 
-    let (w, h) = compute_scaled_dimensions(before_img.width(), before_img.height(), WORKING_MAX_DIM);
+    let (w, h) =
+        compute_scaled_dimensions(before_img.width(), before_img.height(), WORKING_MAX_DIM);
     if w == 0 || h == 0 {
         bail!("working comparison dimensions must be non-zero (got {w}x{h})");
     }
@@ -95,7 +129,11 @@ pub fn compare_snapshots(
     let roi = match focus_point {
         Some(pt) => {
             if !pt.x.is_finite() || !pt.y.is_finite() {
-                bail!("focus_point coordinates must be finite (got x={}, y={})", pt.x, pt.y);
+                bail!(
+                    "focus_point coordinates must be finite (got x={}, y={})",
+                    pt.x,
+                    pt.y
+                );
             }
             let x = pt.x.clamp(0.0, 1.0);
             let y = pt.y.clamp(0.0, 1.0);
@@ -163,7 +201,6 @@ pub fn compare_snapshots(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
     use image::codecs::jpeg::JpegEncoder;
     use image::codecs::png::PngEncoder;
     use image::{ColorType, ImageEncoder, Rgb};
@@ -180,11 +217,16 @@ mod tests {
     fn snapshot_png(img: &RgbImage) -> ScreenSnapshot {
         let mut buf = Vec::new();
         PngEncoder::new(&mut buf)
-            .write_image(img.as_raw(), img.width(), img.height(), ColorType::Rgb8.into())
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                ColorType::Rgb8.into(),
+            )
             .expect("encode PNG");
         ScreenSnapshot {
             mime_type: "image/png",
-            data: Bytes::from(buf),
+            data: buf.into(),
             width: img.width(),
             height: img.height(),
             source_width: img.width(),
@@ -198,7 +240,7 @@ mod tests {
         enc.encode_image(img).expect("encode JPEG");
         ScreenSnapshot {
             mime_type: "image/jpeg",
-            data: Bytes::from(buf),
+            data: buf.into(),
             width: img.width(),
             height: img.height(),
             source_width: img.width(),
@@ -269,7 +311,8 @@ mod tests {
         let local = focused.local_diff_ratio.unwrap();
         assert!(local >= DEFAULT_LOCAL_CHANGE_THRESHOLD);
 
-        let distant = compare_snapshots(&before, &after, Some(NormalizedPoint { x: 0.05, y: 0.05 })).unwrap();
+        let distant =
+            compare_snapshots(&before, &after, Some(NormalizedPoint { x: 0.05, y: 0.05 })).unwrap();
         assert!(!distant.screen_changed);
         assert_eq!(distant.local_diff_ratio, Some(0.0));
     }
@@ -336,7 +379,7 @@ mod tests {
         let valid = snapshot_png(&RgbImage::from_pixel(16, 16, Rgb([10, 20, 30])));
         let empty = ScreenSnapshot {
             mime_type: "image/png",
-            data: Bytes::new(),
+            data: Vec::new().into(),
             width: 0,
             height: 0,
             source_width: 0,
@@ -344,7 +387,7 @@ mod tests {
         };
         let corrupted = ScreenSnapshot {
             mime_type: "image/png",
-            data: Bytes::from_static(b"not an image"),
+            data: b"not an image".as_slice().into(),
             width: 16,
             height: 16,
             source_width: 16,
@@ -357,9 +400,18 @@ mod tests {
         assert!(compare_snapshots(&valid, &corrupted, None).is_err());
 
         for bad in [
-            NormalizedPoint { x: f64::NAN, y: 0.5 },
-            NormalizedPoint { x: 0.5, y: f64::INFINITY },
-            NormalizedPoint { x: f64::NEG_INFINITY, y: 0.5 },
+            NormalizedPoint {
+                x: f64::NAN,
+                y: 0.5,
+            },
+            NormalizedPoint {
+                x: 0.5,
+                y: f64::INFINITY,
+            },
+            NormalizedPoint {
+                x: f64::NEG_INFINITY,
+                y: 0.5,
+            },
         ] {
             assert!(compare_snapshots(&valid, &valid, Some(bad)).is_err());
         }

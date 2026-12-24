@@ -29,10 +29,9 @@ name = "agent-tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "avatar-core",
  "chrono",
- "desktop-io",
  "gemini-live",
+ "image",
  "live-session",
  "platform-ports",
  "serde_json",
@@ -116,6 +115,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "gemini-live",
+ "image",
  "jni 0.21.1",
  "live-session",
  "ndk-context",
@@ -1266,6 +1266,7 @@ dependencies = [
  "gemini-live",
  "image",
  "live-session",
+ "platform-ports",
  "raw-window-handle",
  "serde_json",
  "smithay-client-toolkit 0.21.1",

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use agent_tools::{GroundingPoint, GroundingResult, PlatformToolPorts, ScreenGrounder};
+use agent_tools::{CommonToolPorts, GroundingPoint, GroundingResult, ScreenGrounder};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -290,21 +290,27 @@ impl ScreenGrounder for AndroidPlatformAdapter {
     }
 }
 
-pub fn build_platform_ports(host: Arc<dyn HostBridge>, enable_local_vlm: bool) -> PlatformToolPorts {
+pub struct AndroidPorts {
+    pub common: CommonToolPorts,
+    pub device_control: Arc<dyn DeviceControlPort>,
+}
+
+pub fn build_platform_ports(host: Arc<dyn HostBridge>, enable_local_vlm: bool) -> AndroidPorts {
     let adapter = Arc::new(AndroidPlatformAdapter::new(host));
-    PlatformToolPorts {
-        typer: Some(Arc::clone(&adapter) as Arc<dyn TextTyper>),
-        keyboard: Some(Arc::clone(&adapter) as Arc<dyn KeyboardPort>),
-        clipboard: Some(Arc::clone(&adapter) as Arc<dyn ClipboardPort>),
-        pointer: Some(Arc::clone(&adapter) as Arc<dyn PointerPort>),
-        snapshot: Some(Arc::clone(&adapter) as Arc<dyn ScreenSnapshotPort>),
-        system_control: Some(Arc::clone(&adapter) as Arc<dyn SystemControlPort>),
-        device_control: Some(Arc::clone(&adapter) as Arc<dyn DeviceControlPort>),
-        grounder: if enable_local_vlm {
-            Some(adapter as Arc<dyn ScreenGrounder>)
-        } else {
-            None
+    AndroidPorts {
+        common: CommonToolPorts {
+            typer: Some(Arc::clone(&adapter) as Arc<dyn TextTyper>),
+            clipboard: Some(Arc::clone(&adapter) as Arc<dyn ClipboardPort>),
+            pointer: Some(Arc::clone(&adapter) as Arc<dyn PointerPort>),
+            snapshot: Some(Arc::clone(&adapter) as Arc<dyn ScreenSnapshotPort>),
+            system_control: Some(Arc::clone(&adapter) as Arc<dyn SystemControlPort>),
+            grounder: if enable_local_vlm {
+                Some(Arc::clone(&adapter) as Arc<dyn ScreenGrounder>)
+            } else {
+                None
+            },
         },
+        device_control: adapter as Arc<dyn DeviceControlPort>,
     }
 }
 
@@ -747,9 +753,9 @@ mod tests {
     fn build_platform_ports_toggles_grounder_presence() {
         let host = Arc::new(MockHost::new(vec![])) as Arc<dyn HostBridge>;
         let without_vlm = build_platform_ports(Arc::clone(&host), false);
-        assert!(without_vlm.grounder.is_none());
+        assert!(without_vlm.common.grounder.is_none());
 
         let with_vlm = build_platform_ports(host, true);
-        assert!(with_vlm.grounder.is_some());
+        assert!(with_vlm.common.grounder.is_some());
     }
 }

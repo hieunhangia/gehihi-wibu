@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use agent_tools::ToolEnableConfig;
+use agent_tools::{CommonToolEnableConfig, CommonToolsConfig};
 use gemini_live::client::GeminiSessionConfig;
 use gemini_live::protocol::{MediaResolution, ThinkingLevel};
 use live_session::{
@@ -11,6 +11,8 @@ use live_session::{
     SessionGuardConfig,
 };
 use vlm_client::{DEFAULT_VLM_TIMEOUT, GroundingProfile, VlmClient, VlmClientConfig};
+
+use crate::tools::{DesktopToolEnableConfig, DesktopToolsConfig};
 
 pub use gemini_live::DEFAULT_GEMINI_WS_URL;
 pub use tavily_client::DEFAULT_TAVILY_API_URL;
@@ -26,7 +28,7 @@ pub struct AppConfig {
     pub gemini_thinking_level: Option<ThinkingLevel>,
     pub gemini_media_resolution: Option<MediaResolution>,
     pub vlm: Option<VlmClientConfig>,
-    pub enabled_tools: ToolEnableConfig,
+    pub enabled_tools: DesktopToolEnableConfig,
     pub session_guard: SessionGuardConfig,
 }
 
@@ -107,15 +109,48 @@ impl AppConfig {
             None => Some(MediaResolution::Medium),
         };
 
-        let enabled_tools = ToolEnableConfig {
-            web_search: parse_bool_var(
-                "TOOL_WEB_SEARCH_ENABLED",
-                get_trimmed("TOOL_WEB_SEARCH_ENABLED"),
-                true,
-            )?,
-            type_text: parse_bool_var(
-                "TOOL_TYPE_TEXT_ENABLED",
-                get_trimmed("TOOL_TYPE_TEXT_ENABLED"),
+        let enabled_tools = DesktopToolEnableConfig {
+            common: CommonToolEnableConfig {
+                web_search: parse_bool_var(
+                    "TOOL_WEB_SEARCH_ENABLED",
+                    get_trimmed("TOOL_WEB_SEARCH_ENABLED"),
+                    true,
+                )?,
+                type_text: parse_bool_var(
+                    "TOOL_TYPE_TEXT_ENABLED",
+                    get_trimmed("TOOL_TYPE_TEXT_ENABLED"),
+                    true,
+                )?,
+                clipboard: parse_bool_var(
+                    "TOOL_CLIPBOARD_ENABLED",
+                    get_trimmed("TOOL_CLIPBOARD_ENABLED"),
+                    true,
+                )?,
+                wait: parse_bool_var("TOOL_WAIT_ENABLED", get_trimmed("TOOL_WAIT_ENABLED"), true)?,
+                click_screen: parse_bool_var(
+                    "TOOL_CLICK_SCREEN_ENABLED",
+                    get_trimmed("TOOL_CLICK_SCREEN_ENABLED"),
+                    true,
+                )?,
+                scroll_screen: parse_bool_var(
+                    "TOOL_SCROLL_SCREEN_ENABLED",
+                    get_trimmed("TOOL_SCROLL_SCREEN_ENABLED"),
+                    true,
+                )?,
+                drag_screen: parse_bool_var(
+                    "TOOL_DRAG_SCREEN_ENABLED",
+                    get_trimmed("TOOL_DRAG_SCREEN_ENABLED"),
+                    true,
+                )?,
+                system_control: parse_bool_var(
+                    "TOOL_SYSTEM_CONTROL_ENABLED",
+                    get_trimmed("TOOL_SYSTEM_CONTROL_ENABLED"),
+                    true,
+                )?,
+            },
+            press_hotkey: parse_bool_var(
+                "TOOL_PRESS_HOTKEY_ENABLED",
+                get_trimmed("TOOL_PRESS_HOTKEY_ENABLED"),
                 true,
             )?,
             set_avatar_state: parse_bool_var(
@@ -123,38 +158,6 @@ impl AppConfig {
                 get_trimmed("TOOL_SET_AVATAR_STATE_ENABLED"),
                 true,
             )?,
-            press_hotkey: parse_bool_var(
-                "TOOL_PRESS_HOTKEY_ENABLED",
-                get_trimmed("TOOL_PRESS_HOTKEY_ENABLED"),
-                true,
-            )?,
-            clipboard: parse_bool_var(
-                "TOOL_CLIPBOARD_ENABLED",
-                get_trimmed("TOOL_CLIPBOARD_ENABLED"),
-                true,
-            )?,
-            wait: parse_bool_var("TOOL_WAIT_ENABLED", get_trimmed("TOOL_WAIT_ENABLED"), true)?,
-            click_screen: parse_bool_var(
-                "TOOL_CLICK_SCREEN_ENABLED",
-                get_trimmed("TOOL_CLICK_SCREEN_ENABLED"),
-                true,
-            )?,
-            scroll_screen: parse_bool_var(
-                "TOOL_SCROLL_SCREEN_ENABLED",
-                get_trimmed("TOOL_SCROLL_SCREEN_ENABLED"),
-                true,
-            )?,
-            drag_screen: parse_bool_var(
-                "TOOL_DRAG_SCREEN_ENABLED",
-                get_trimmed("TOOL_DRAG_SCREEN_ENABLED"),
-                true,
-            )?,
-            system_control: parse_bool_var(
-                "TOOL_SYSTEM_CONTROL_ENABLED",
-                get_trimmed("TOOL_SYSTEM_CONTROL_ENABLED"),
-                true,
-            )?,
-            device_control: ToolEnableConfig::default().device_control,
         };
 
         let vlm_profile_raw = get_trimmed("VLM_PROFILE");
@@ -241,17 +244,21 @@ impl AppConfig {
         })
     }
 
-    /// Build a `BuiltinToolsConfig` from this application configuration and discovered animation clips.
-    pub fn to_builtin_tools_config(
+    /// Build a `DesktopToolsConfig` from this application configuration and discovered animation clips.
+    pub fn to_desktop_tools_config(
         &self,
         available_animation_clips: Vec<String>,
-    ) -> agent_tools::BuiltinToolsConfig {
-        agent_tools::BuiltinToolsConfig {
-            tavily_api_key: self.tavily_api_key.clone(),
-            tavily_api_url: self.tavily_api_url.clone(),
+    ) -> DesktopToolsConfig {
+        DesktopToolsConfig {
+            common: CommonToolsConfig {
+                tavily_api_key: self.tavily_api_key.clone(),
+                tavily_api_url: self.tavily_api_url.clone(),
+                vlm: self.vlm.clone(),
+                enabled_tools: self.enabled_tools.common.clone(),
+            },
+            press_hotkey: self.enabled_tools.press_hotkey,
+            set_avatar_state: self.enabled_tools.set_avatar_state,
             available_animation_clips,
-            vlm: self.vlm.clone(),
-            enabled_tools: self.enabled_tools.clone(),
         }
     }
 }
@@ -497,12 +504,14 @@ mod tests {
         .unwrap();
 
         assert!(cfg.vlm.is_none());
-        assert_eq!(cfg.enabled_tools, ToolEnableConfig::default());
+        assert_eq!(cfg.enabled_tools, DesktopToolEnableConfig::default());
 
-        let builtin = cfg.to_builtin_tools_config(vec!["wave".to_string()]);
-        assert!(builtin.vlm.is_none());
-        assert_eq!(builtin.enabled_tools, ToolEnableConfig::default());
-        assert_eq!(builtin.available_animation_clips, vec!["wave"]);
+        let desktop = cfg.to_desktop_tools_config(vec!["wave".to_string()]);
+        assert!(desktop.common.vlm.is_none());
+        assert_eq!(desktop.common.enabled_tools, CommonToolEnableConfig::default());
+        assert!(desktop.press_hotkey);
+        assert!(desktop.set_avatar_state);
+        assert_eq!(desktop.available_animation_clips, vec!["wave"]);
     }
 
     #[test]
@@ -525,18 +534,19 @@ mod tests {
 
         assert_eq!(
             cfg.enabled_tools,
-            ToolEnableConfig {
-                web_search: false,
-                type_text: false,
-                set_avatar_state: false,
+            DesktopToolEnableConfig {
+                common: CommonToolEnableConfig {
+                    web_search: false,
+                    type_text: false,
+                    clipboard: false,
+                    wait: false,
+                    click_screen: false,
+                    scroll_screen: false,
+                    drag_screen: false,
+                    system_control: false,
+                },
                 press_hotkey: false,
-                clipboard: false,
-                wait: false,
-                click_screen: false,
-                scroll_screen: false,
-                drag_screen: false,
-                system_control: false,
-                device_control: ToolEnableConfig::default().device_control,
+                set_avatar_state: false,
             }
         );
 
@@ -587,9 +597,9 @@ mod tests {
         assert_eq!(vlm.api_key.as_deref(), Some("holo-key"));
         assert_eq!(vlm.timeout, Duration::from_millis(2500));
 
-        let builtin = cfg.to_builtin_tools_config(Vec::new());
+        let desktop = cfg.to_desktop_tools_config(Vec::new());
         assert_eq!(
-            builtin.vlm.as_ref().and_then(|v| v.model.as_deref()),
+            desktop.common.vlm.as_ref().and_then(|v| v.model.as_deref()),
             Some("my-local-holo3.1")
         );
     }
@@ -744,6 +754,6 @@ mod tests {
             ("GEMINI_VOICE", "v"),
         ]))
         .unwrap();
-        assert!(defaults.enabled_tools.system_control);
+        assert!(defaults.enabled_tools.common.system_control);
     }
 }

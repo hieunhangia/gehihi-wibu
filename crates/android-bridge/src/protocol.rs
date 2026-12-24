@@ -1,4 +1,4 @@
-use agent_tools::{BuiltinToolsConfig, ToolEnableConfig};
+use agent_tools::{CommonToolEnableConfig, CommonToolsConfig};
 use anyhow::{Result, bail};
 use platform_ports::InstalledAppInfo;
 use gemini_live::client::{DEFAULT_GEMINI_WS_URL, GeminiSessionConfig};
@@ -266,8 +266,8 @@ impl AndroidSessionConfig {
         })
     }
 
-    pub fn to_builtin_tools_config(&self) -> Result<BuiltinToolsConfig> {
-        let defaults = BuiltinToolsConfig::default();
+    pub fn to_common_tools_config(&self) -> Result<CommonToolsConfig> {
+        let defaults = CommonToolsConfig::default();
 
         let tavily_api_key = self
             .tavily_api_key
@@ -284,24 +284,20 @@ impl AndroidSessionConfig {
             .map(str::to_string)
             .unwrap_or(defaults.tavily_api_url);
 
-        Ok(BuiltinToolsConfig {
+        Ok(CommonToolsConfig {
             tavily_api_key,
             tavily_api_url,
             vlm: None,
-            enabled_tools: ToolEnableConfig {
+            enabled_tools: CommonToolEnableConfig {
                 web_search: self.enabled_tools.web_search,
                 type_text: self.enabled_tools.type_text,
-                set_avatar_state: false,
-                press_hotkey: false,
                 clipboard: self.enabled_tools.clipboard,
                 wait: self.enabled_tools.wait,
                 click_screen: self.enabled_tools.click_screen,
                 scroll_screen: self.enabled_tools.scroll_screen,
                 drag_screen: self.enabled_tools.drag_screen,
                 system_control: self.enabled_tools.system_control,
-                device_control: self.enabled_tools.device_control,
             },
-            ..defaults
         })
     }
 }
@@ -554,10 +550,8 @@ mod tests {
         let guard = minimal.to_session_guard_config().unwrap();
         assert_eq!(guard.max_tool_calls_per_turn, DEFAULT_MAX_TOOL_CALLS_PER_TURN);
 
-        let tools = minimal.to_builtin_tools_config().unwrap();
-        assert!(tools.enabled_tools.device_control);
-        assert!(!tools.enabled_tools.press_hotkey);
-        assert!(!tools.enabled_tools.set_avatar_state);
+        let tools = minimal.to_common_tools_config().unwrap();
+        assert!(minimal.enabled_tools.device_control);
         assert!(tools.enabled_tools.web_search);
         assert!(tools.enabled_tools.type_text);
         assert!(tools.enabled_tools.clipboard);
@@ -616,11 +610,11 @@ mod tests {
         let guard_full = full.to_session_guard_config().unwrap();
         assert_eq!(guard_full.max_tool_calls_per_turn, 120);
 
-        let tools_full = full.to_builtin_tools_config().unwrap();
+        let tools_full = full.to_common_tools_config().unwrap();
         assert_eq!(tools_full.tavily_api_key.as_deref(), Some("tvly-123"));
         assert_eq!(tools_full.tavily_api_url, "https://tavily.example/search");
         assert!(!tools_full.enabled_tools.web_search);
-        assert!(!tools_full.enabled_tools.device_control);
+        assert!(!full.enabled_tools.device_control);
         assert!(tools_full.enabled_tools.type_text);
         assert!(full.enable_local_vlm);
         assert!(tools_full.vlm.is_none());

@@ -3,13 +3,13 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::verification::{
+use agent_tools::verification::{
     DEFAULT_INPUT_SETTLE_DELAY, POST_ACTION_FRAME_JPEG_QUALITY, POST_ACTION_FRAME_MAX_DIMENSION,
     apply_verification, capture_snapshot_best_effort, verify_post_action,
 };
-use platform_ports::{KeyCombo, KeyboardPort, ScreenSnapshotPort};
 use gemini_live::protocol::FunctionDeclaration;
 use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
+use platform_ports::{KeyCombo, KeyboardPort, ScreenSnapshotPort};
 
 pub const PRESS_HOTKEY_TOOL_NAME: &str = "press_hotkey";
 pub const PRESS_HOTKEY_BUSY_STATUS_TEXT: &str = "Đang nhấn phím tắt...";
@@ -223,6 +223,28 @@ mod tests {
 
     use super::*;
 
+    fn make_test_jpeg_snapshot(
+        width: u32,
+        height: u32,
+        bg_rgb: [u8; 3],
+    ) -> platform_ports::ScreenSnapshot {
+        use image::codecs::jpeg::JpegEncoder;
+        use image::{Rgb, RgbImage};
+
+        let img = RgbImage::from_pixel(width, height, Rgb(bg_rgb));
+        let mut buf = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut buf, 90);
+        enc.encode_image(&img).expect("encode test JPEG");
+        platform_ports::ScreenSnapshot {
+            mime_type: "image/jpeg",
+            data: buf.into(),
+            width,
+            height,
+            source_width: width,
+            source_height: height,
+        }
+    }
+
     struct MockKeyboard {
         calls: Mutex<Vec<String>>,
         fail_with: Option<String>,
@@ -356,7 +378,13 @@ mod tests {
 
         assert_eq!(
             kb.calls(),
-            vec!["Enter", "Ctrl+Shift+V", "Ctrl+Shift+V", "Ctrl+Shift+V", "Tab"]
+            vec![
+                "Enter",
+                "Ctrl+Shift+V",
+                "Ctrl+Shift+V",
+                "Ctrl+Shift+V",
+                "Tab"
+            ]
         );
     }
 
@@ -490,10 +518,8 @@ mod tests {
 
     #[tokio::test]
     async fn verification_reports_changed_and_unchanged() {
-        use crate::verification::make_test_jpeg_snapshot;
-
-        let before = make_test_jpeg_snapshot(160, 90, [20, 30, 40], None);
-        let after_changed = make_test_jpeg_snapshot(160, 90, [210, 190, 170], None);
+        let before = make_test_jpeg_snapshot(160, 90, [20, 30, 40]);
+        let after_changed = make_test_jpeg_snapshot(160, 90, [210, 190, 170]);
         let snap_changed = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(after_changed)]);
         let tool_changed = PressHotkeyTool::new(Arc::new(MockKeyboard::ok()))
             .with_snapshot(Arc::clone(&snap_changed) as Arc<dyn ScreenSnapshotPort>)
@@ -529,8 +555,6 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_failure_resilient_and_backend_error_skips_after() {
-        use crate::verification::make_test_jpeg_snapshot;
-
         let snap_fail = SequenceSnapshot::new(vec![
             Err("before failed".to_string()),
             Err("after failed".to_string()),
@@ -546,7 +570,7 @@ mod tests {
         assert!(obs.mutates_desktop);
         assert_eq!(obs.screen_changed, None);
 
-        let before = make_test_jpeg_snapshot(64, 64, [10, 20, 30], None);
+        let before = make_test_jpeg_snapshot(64, 64, [10, 20, 30]);
         let snap_err = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(before)]);
         let tool_err = PressHotkeyTool::new(Arc::new(MockKeyboard::failing("boom")))
             .with_snapshot(Arc::clone(&snap_err) as Arc<dyn ScreenSnapshotPort>)

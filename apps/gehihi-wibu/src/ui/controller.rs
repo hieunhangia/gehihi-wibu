@@ -980,7 +980,7 @@ async fn start_runtime(
     tracing::debug!(run_id, initial_screen_active, "start_runtime: screen ready");
 
     let tool_policy: Arc<dyn live_session::ToolPolicy> =
-        Arc::new(agent_tools::DesktopToolPolicy::new());
+        Arc::new(crate::tools::policy::DesktopToolPolicy::new());
     let (session, session_rx, session_join) = spawn_session(
         gemini_live::client::GeminiSessionConfig::from(app_cfg),
         Arc::clone(&runtime_cfg.tools),

@@ -34,8 +34,8 @@ fn main() -> anyhow::Result<()> {
 
     let runtime_cfg = match AppConfig::from_env() {
         Ok(cfg) => {
-            let builtin_cfg = cfg.to_builtin_tools_config(action_clips);
-            match agent_tools::build_builtin_tools(&builtin_cfg) {
+            let desktop_cfg = cfg.to_desktop_tools_config(action_clips);
+            match gehihi_wibu::tools::build_desktop_tools(&desktop_cfg) {
                 Ok(bundle) => RuntimeConfig {
                     app_config: Some(cfg),
                     avatar_config,

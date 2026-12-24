@@ -3,15 +3,15 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::verification::{
+use agent_tools::verification::{
     DEFAULT_INPUT_SETTLE_DELAY, POST_ACTION_FRAME_JPEG_QUALITY, POST_ACTION_FRAME_MAX_DIMENSION,
     apply_verification, capture_snapshot_best_effort, verify_post_action,
 };
+use gemini_live::protocol::FunctionDeclaration;
+use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
 use platform_ports::{
     ClickNodeTarget, DeviceControlPort, DeviceNavAction, ScreenSnapshotPort, SettingsTarget,
 };
-use gemini_live::protocol::FunctionDeclaration;
-use live_session::tool::{BoxFuture, Tool, ToolObservation, ToolOutcome};
 
 pub const DEVICE_CONTROL_TOOL_NAME: &str = "device_control";
 pub const DEVICE_CONTROL_BUSY_STATUS_TEXT: &str = "Đang thao tác thiết bị...";
@@ -217,7 +217,7 @@ fn parse_args(args: &Value) -> Result<ParsedArgs, String> {
                     Some(n) if (1..=u64::from(u32::MAX)).contains(&n) => Some(n as u32),
                     _ => {
                         return Err(
-                            "Invalid 'node_id' argument: expected an integer >= 1.".to_string(),
+                            "Invalid 'node_id' argument: expected an integer >= 1.".to_string()
                         );
                     }
                 },
@@ -229,7 +229,7 @@ fn parse_args(args: &Value) -> Result<ParsedArgs, String> {
                     Some(n) if n >= 1 => Some(n),
                     _ => {
                         return Err(
-                            "Invalid 'snapshot_id' argument: expected an integer >= 1.".to_string(),
+                            "Invalid 'snapshot_id' argument: expected an integer >= 1.".to_string()
                         );
                     }
                 },
@@ -241,9 +241,7 @@ fn parse_args(args: &Value) -> Result<ParsedArgs, String> {
                 None | Some(Value::Null) => false,
                 Some(Value::Bool(b)) => *b,
                 Some(_) => {
-                    return Err(
-                        "Invalid 'long_click' argument: expected a boolean.".to_string(),
-                    );
+                    return Err("Invalid 'long_click' argument: expected a boolean.".to_string());
                 }
             };
 
@@ -525,14 +523,32 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use anyhow::bail;
+    use gemini_live::protocol::FunctionBehavior;
+    use live_session::tool::ToolRegistry;
     use platform_ports::{
         ClickNodeResult, InstalledAppInfo, LaunchedAppInfo, ScreenSnapshot, UiBounds, UiNodeInfo,
         UiTreeSnapshot,
     };
-    use gemini_live::protocol::FunctionBehavior;
-    use live_session::tool::ToolRegistry;
 
     use super::*;
+
+    fn make_test_jpeg_snapshot(width: u32, height: u32, bg_rgb: [u8; 3]) -> ScreenSnapshot {
+        use image::codecs::jpeg::JpegEncoder;
+        use image::{Rgb, RgbImage};
+
+        let img = RgbImage::from_pixel(width, height, Rgb(bg_rgb));
+        let mut buf = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut buf, 90);
+        enc.encode_image(&img).expect("encode test JPEG");
+        ScreenSnapshot {
+            mime_type: "image/jpeg",
+            data: buf.into(),
+            width,
+            height,
+            source_width: width,
+            source_height: height,
+        }
+    }
 
     struct MockDeviceControl {
         nav_calls: Mutex<Vec<DeviceNavAction>>,
@@ -918,7 +934,10 @@ mod tests {
             .await;
         assert!(!app_res.failed);
         assert_eq!(app_res.response["action"], "open_app");
-        assert_eq!(app_res.response["app"]["package_name"], "com.example.chrome");
+        assert_eq!(
+            app_res.response["app"]["package_name"],
+            "com.example.chrome"
+        );
         assert_eq!(app_res.response["app"]["label"], "Chrome");
 
         let settings_res = tool_no_snap
@@ -1062,8 +1081,6 @@ mod tests {
 
     #[tokio::test]
     async fn click_node_executes_and_verifies() {
-        use crate::verification::make_test_jpeg_snapshot;
-
         let mock = Arc::new(MockDeviceControl::ok());
         let tool_no_snap = DeviceControlTool::new(Arc::clone(&mock) as Arc<dyn DeviceControlPort>);
 
@@ -1110,8 +1127,8 @@ mod tests {
             ]
         );
 
-        let before = make_test_jpeg_snapshot(160, 90, [20, 30, 40], None);
-        let after_changed = make_test_jpeg_snapshot(160, 90, [220, 180, 160], None);
+        let before = make_test_jpeg_snapshot(160, 90, [20, 30, 40]);
+        let after_changed = make_test_jpeg_snapshot(160, 90, [220, 180, 160]);
 
         // Verification changed
         let snap_changed = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(after_changed)]);
@@ -1142,18 +1159,21 @@ mod tests {
 
         // Backend error skips after snapshot and preserves error message
         let snap_err = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(before)]);
-        let tool_err =
-            DeviceControlTool::new(Arc::new(MockDeviceControl::failing("node not found in tree")))
-                .with_snapshot(Arc::clone(&snap_err) as Arc<dyn ScreenSnapshotPort>)
-                .with_settle_delay(Duration::ZERO);
+        let tool_err = DeviceControlTool::new(Arc::new(MockDeviceControl::failing(
+            "node not found in tree",
+        )))
+        .with_snapshot(Arc::clone(&snap_err) as Arc<dyn ScreenSnapshotPort>)
+        .with_settle_delay(Duration::ZERO);
         let r_err = tool_err
             .execute(&json!({ "action": "click_node", "node_id": 99 }))
             .await;
         assert!(r_err.failed);
-        assert!(r_err.response["error"]
-            .as_str()
-            .unwrap()
-            .contains("node not found in tree"));
+        assert!(
+            r_err.response["error"]
+                .as_str()
+                .unwrap()
+                .contains("node not found in tree")
+        );
         assert_eq!(snap_err.call_count(), 1);
         assert!(r_err.post_action_frame.is_none());
         assert!(r_err.observation.is_none());
@@ -1188,10 +1208,8 @@ mod tests {
 
     #[tokio::test]
     async fn verification_changed_unchanged_unavailable_and_backend_error() {
-        use crate::verification::make_test_jpeg_snapshot;
-
-        let before = make_test_jpeg_snapshot(160, 90, [20, 30, 40], None);
-        let after_changed = make_test_jpeg_snapshot(160, 90, [220, 180, 160], None);
+        let before = make_test_jpeg_snapshot(160, 90, [20, 30, 40]);
+        let after_changed = make_test_jpeg_snapshot(160, 90, [220, 180, 160]);
 
         let snap_changed = SequenceSnapshot::new(vec![Ok(before.clone()), Ok(after_changed)]);
         let tool_changed = DeviceControlTool::new(Arc::new(MockDeviceControl::ok()))

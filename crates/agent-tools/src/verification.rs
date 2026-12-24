@@ -3,13 +3,13 @@ use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
-use desktop_io::control::{compare_snapshots, compute_snapshot_fingerprint};
+use crate::visual_diff::{compare_snapshots, compute_snapshot_fingerprint};
 use platform_ports::{NormalizedPoint, ScreenSnapshot, ScreenSnapshotPort};
 use live_session::tool::{ToolObservation, ToolOutcome, ToolVisualFrame};
 
 pub const DEFAULT_INPUT_SETTLE_DELAY: Duration = Duration::from_millis(450);
-pub const POST_ACTION_FRAME_MAX_DIMENSION: u32 = desktop_io::screen::frame::DEFAULT_MAX_DIMENSION;
-pub const POST_ACTION_FRAME_JPEG_QUALITY: u8 = desktop_io::screen::frame::DEFAULT_JPEG_QUALITY;
+pub const POST_ACTION_FRAME_MAX_DIMENSION: u32 = 768;
+pub const POST_ACTION_FRAME_JPEG_QUALITY: u8 = 78;
 
 const HINT_UNAVAILABLE: &str =
     "Post-action snapshot unavailable; inspect the latest screen frame before confirming completion.";
@@ -213,47 +213,28 @@ pub(crate) fn make_test_jpeg_snapshot(
     bg_rgb: [u8; 3],
     patch: Option<(u32, u32, u32, u32, [u8; 3])>,
 ) -> ScreenSnapshot {
-    use desktop_io::screen::frame::{PixelFormat, RawFrame, encode_frame_jpeg};
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{Rgb, RgbImage};
 
-    let stride = (width as usize) * 4;
-    let mut data = vec![255u8; stride * (height as usize)];
-    for y in 0..height {
-        for x in 0..width {
-            let idx = (y as usize) * stride + (x as usize) * 4;
-            data[idx] = bg_rgb[0];
-            data[idx + 1] = bg_rgb[1];
-            data[idx + 2] = bg_rgb[2];
-            data[idx + 3] = 255;
-        }
-    }
-
+    let mut img = RgbImage::from_pixel(width, height, Rgb(bg_rgb));
     if let Some((px, py, pw, ph, rgb)) = patch {
         let x_end = px.saturating_add(pw).min(width);
         let y_end = py.saturating_add(ph).min(height);
         for y in py.min(height)..y_end {
             for x in px.min(width)..x_end {
-                let idx = (y as usize) * stride + (x as usize) * 4;
-                data[idx] = rgb[0];
-                data[idx + 1] = rgb[1];
-                data[idx + 2] = rgb[2];
-                data[idx + 3] = 255;
+                img.put_pixel(x, y, Rgb(rgb));
             }
         }
     }
 
-    let raw = RawFrame {
+    let mut buf = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut buf, 90);
+    enc.encode_image(&img).expect("encode test JPEG");
+    ScreenSnapshot {
+        mime_type: "image/jpeg",
+        data: buf.into(),
         width,
         height,
-        stride,
-        format: PixelFormat::Rgba,
-        data,
-    };
-    let encoded = encode_frame_jpeg(&raw, width.max(height), 90).expect("encode test JPEG");
-    ScreenSnapshot {
-        mime_type: encoded.mime_type,
-        data: encoded.data,
-        width: encoded.width,
-        height: encoded.height,
         source_width: width,
         source_height: height,
     }

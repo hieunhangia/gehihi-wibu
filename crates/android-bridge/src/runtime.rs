@@ -2,11 +2,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
-use agent_tools::{DesktopToolPolicy, build_builtin_tools_with_ports};
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
 use live_session::{
-    SessionEvent, SessionHandle, StartSessionOptions, spawn_session, validate_video_frame_bytes,
+    SessionEvent, SessionHandle, StartSessionOptions, ToolRegistry, spawn_session,
+    validate_video_frame_bytes,
 };
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc;
@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 use voice_audio::engine::CaptureEvent;
 use voice_audio::{AudioEvent, VoiceAudioEngine};
 
+use crate::device_control::DeviceControlTool;
 use crate::ports::{HostBridge, build_platform_ports};
 use crate::protocol::{AndroidSessionConfig, BridgeEvent};
 
@@ -82,7 +83,7 @@ impl AndroidRuntime {
 
     pub fn start_session(&self, config: AndroidSessionConfig) -> Result<()> {
         let gemini_cfg = config.to_gemini_config()?;
-        let tools_cfg = config.to_builtin_tools_config()?;
+        let tools_cfg = config.to_common_tools_config()?;
         let audio_cfg = config.to_audio_engine_config()?;
         let guard_config = config.to_session_guard_config()?;
 
@@ -94,16 +95,31 @@ impl AndroidRuntime {
             bail!("Session is already running");
         }
 
-        let ports = build_platform_ports(Arc::clone(&self.host), config.enable_local_vlm);
-        let tool_bundle = build_builtin_tools_with_ports(&tools_cfg, ports)?;
-        let tools = Arc::new(tool_bundle.registry);
+        let android_ports = build_platform_ports(Arc::clone(&self.host), config.enable_local_vlm);
+        let mut registry = ToolRegistry::new();
+        let input_lock = Arc::new(tokio::sync::Mutex::new(()));
+        agent_tools::register_common_tools(
+            &mut registry,
+            Arc::clone(&input_lock),
+            &tools_cfg,
+            &android_ports.common,
+        )?;
+        if config.enabled_tools.device_control {
+            let mut tool =
+                DeviceControlTool::with_exec_lock(android_ports.device_control, input_lock);
+            if let Some(snapshot) = android_ports.common.snapshot.clone() {
+                tool = tool.with_snapshot(snapshot);
+            }
+            registry.register(tool)?;
+        }
+        let tools = Arc::new(registry);
 
         let opts = StartSessionOptions {
             voice_override: None,
             initial_screen_active: config.initial_screen_active,
             greet_on_connect: config.greet_on_connect,
             guard_config,
-            tool_policy: Some(Arc::new(DesktopToolPolicy)),
+            tool_policy: None,
         };
 
         let _rt_guard = self.rt.enter();
