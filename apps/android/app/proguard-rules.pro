@@ -13,5 +13,6 @@
     public void onSessionEvent(java.lang.String);
 }
 
-# Preserve LiteRT-LM JNI bindings under R8
+# Preserve LiteRT-LM and LiteRT runtime JNI bindings under R8
 -keep class com.google.ai.edge.litertlm.** { *; }
+-keep class com.google.ai.edge.litert.** { *; }

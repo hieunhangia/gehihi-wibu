@@ -62,14 +62,15 @@ class VlmModelsActivity : AppCompatActivity() {
 
     private fun bindBackendSelector() {
         when (modelManager.getPreferredBackend()) {
-            LocalVlmBackend.CPU -> binding.radioBackendCpu.isChecked = true
+            LocalVlmBackend.AUTO -> binding.radioBackendAuto.isChecked = true
             LocalVlmBackend.GPU -> binding.radioBackendGpu.isChecked = true
+            LocalVlmBackend.CPU -> binding.radioBackendCpu.isChecked = true
         }
         binding.radioGroupBackend.setOnCheckedChangeListener { _, checkedId ->
-            val selected = if (checkedId == R.id.radioBackendGpu) {
-                LocalVlmBackend.GPU
-            } else {
-                LocalVlmBackend.CPU
+            val selected = when (checkedId) {
+                R.id.radioBackendGpu -> LocalVlmBackend.GPU
+                R.id.radioBackendCpu -> LocalVlmBackend.CPU
+                else -> LocalVlmBackend.AUTO
             }
             modelManager.setPreferredBackend(selected)
         }

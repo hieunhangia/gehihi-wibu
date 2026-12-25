@@ -35,7 +35,7 @@ if ! command -v cargo-ndk >/dev/null 2>&1; then
     exit 1
 fi
 
-NDK_VERSION="28.2.13676358"
+NDK_VERSION="30.0.16248370"
 if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
     if [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}/ndk/${NDK_VERSION}" ]]; then
         export ANDROID_NDK_HOME="${ANDROID_HOME}/ndk/${NDK_VERSION}"

@@ -54,16 +54,22 @@
                     android:orientation="vertical">
 
                     <RadioButton
-                        android:id="@+id/radioBackendCpu"
+                        android:id="@+id/radioBackendAuto"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="@string/vlm_backend_cpu" />
+                        android:text="@string/vlm_backend_auto" />
 
                     <RadioButton
                         android:id="@+id/radioBackendGpu"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="@string/vlm_backend_gpu" />
+
+                    <RadioButton
+                        android:id="@+id/radioBackendCpu"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="@string/vlm_backend_cpu" />
                 </RadioGroup>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>

@@ -68,8 +68,9 @@
     <string name="title_vlm_models">Quản lý model VLM on-device</string>
     <string name="subtitle_vlm_models">Tải xuống hoặc nhập file Gemma 4 (.litertlm) để chạy grounding trực tiếp trên thiết bị.</string>
     <string name="section_vlm_backend">Backend suy luận</string>
-    <string name="vlm_backend_cpu">CPU (Mặc định, ổn định)</string>
-    <string name="vlm_backend_gpu">GPU (Thử nghiệm)</string>
+    <string name="vlm_backend_auto">Tự động — Hybrid CPU + GPU Vision (Khuyên dùng)</string>
+    <string name="vlm_backend_gpu">GPU (Toàn bộ trên GPU)</string>
+    <string name="vlm_backend_cpu">CPU (Dự phòng tương thích cao)</string>
     <string name="hint_hf_token">Hugging Face Token (tuỳ chọn)</string>
     <string name="btn_import_vlm_model">Nhập file .litertlm từ máy</string>
     <string name="section_vlm_presets">Model đề xuất</string>

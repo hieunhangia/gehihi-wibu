@@ -106,6 +106,7 @@ object AgentRuntimeHub {
         }
 
     fun stopSession() = synchronized(lifecycleLock) {
+        vlmGrounder?.cancelActiveInference()
         if (initialized) {
             NativeBridge.nativeStopSession()
         }
@@ -150,6 +151,7 @@ object AgentRuntimeHub {
         if (!initialized) {
             return Result.failure(IllegalStateException("Trợ lý chưa được khởi tạo."))
         }
+        vlmGrounder?.cancelActiveInference()
         val error = NativeBridge.nativeCancelActiveTools()
         if (error.isNotEmpty()) {
             return Result.failure(IllegalStateException(error))

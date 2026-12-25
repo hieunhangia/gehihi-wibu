@@ -3,13 +3,14 @@ package com.gehihiwibu.android.vlm
 import java.util.Locale
 
 enum class LocalVlmBackend(val wireName: String) {
-    CPU("cpu"),
-    GPU("gpu");
+    AUTO("auto"),
+    GPU("gpu"),
+    CPU("cpu");
 
     companion object {
         fun parse(raw: String?): LocalVlmBackend {
             val normalized = raw?.trim()?.lowercase(Locale.ROOT)
-            return entries.firstOrNull { it.wireName == normalized } ?: CPU
+            return entries.firstOrNull { it.wireName == normalized } ?: AUTO
         }
     }
 }
@@ -66,18 +67,18 @@ object VlmModelCatalog {
             displayName = "Gemma 4 E2B (Khuyên dùng)",
             filename = "gemma-4-E2B-it.litertlm",
             downloadUrl = "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm",
-            estimatedSizeBytes = 2_500_000_000L,
+            estimatedSizeBytes = 2_770_000_000L,
             minRamGb = 6,
-            description = "Nhẹ (~2.4 GB), phù hợp đa số điện thoại RAM >= 6 GB"
+            description = "Nhẹ (~2.6 GB), phù hợp đa số điện thoại RAM >= 6 GB"
         ),
         VlmModelSpec(
             id = "gemma-4-e4b",
             displayName = "Gemma 4 E4B (Chính xác hơn)",
             filename = "gemma-4-E4B-it.litertlm",
             downloadUrl = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm",
-            estimatedSizeBytes = 3_600_000_000L,
+            estimatedSizeBytes = 3_930_000_000L,
             minRamGb = 8,
-            description = "Độ chính xác cao hơn (~3.4 GB), khuyên dùng máy RAM >= 8 GB"
+            description = "Độ chính xác cao hơn (~3.7 GB), khuyên dùng máy RAM >= 8 GB"
         )
     )
 

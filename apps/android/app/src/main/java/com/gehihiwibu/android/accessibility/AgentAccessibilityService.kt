@@ -13,7 +13,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
-import android.util.Base64
 import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -27,15 +26,6 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 
-data class SnapshotPayload(
-    val mimeType: String,
-    val dataBase64: String,
-    val width: Int,
-    val height: Int,
-    val sourceWidth: Int,
-    val sourceHeight: Int
-)
-
 data class RawSnapshot(
     val mimeType: String,
     val jpegBytes: ByteArray,
@@ -43,23 +33,13 @@ data class RawSnapshot(
     val height: Int,
     val sourceWidth: Int,
     val sourceHeight: Int
-) {
-    fun toPayload(): SnapshotPayload = SnapshotPayload(
-        mimeType = mimeType,
-        dataBase64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP),
-        width = width,
-        height = height,
-        sourceWidth = sourceWidth,
-        sourceHeight = sourceHeight
-    )
-}
+)
 
 interface AccessibilityActions {
     fun tap(x: Double, y: Double, button: String, doubleClick: Boolean)
     fun scroll(x: Double?, y: Double?, direction: String, ticks: Int)
     fun drag(fromX: Double, fromY: Double, toX: Double, toY: Double)
     fun captureRawSnapshot(maxDimension: Int, jpegQuality: Int): RawSnapshot
-    fun captureSnapshot(maxDimension: Int, jpegQuality: Int): SnapshotPayload
     fun typeText(text: String)
     fun navigate(action: String)
     fun inspectUi(query: String?, maxNodes: Int): UiTreeSnapshotData
@@ -227,9 +207,6 @@ class AgentAccessibilityService : AccessibilityService(), AccessibilityActions {
             .build()
         dispatchGestureAndWait(gesture, "drag")
     }
-
-    override fun captureSnapshot(maxDimension: Int, jpegQuality: Int): SnapshotPayload =
-        captureRawSnapshot(maxDimension, jpegQuality).toPayload()
 
     override fun captureRawSnapshot(maxDimension: Int, jpegQuality: Int): RawSnapshot {
         val quality = jpegQuality.coerceIn(10, 100)

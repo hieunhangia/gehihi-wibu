@@ -53,13 +53,6 @@ class FloatingPillOverlay(
         runOnMain { hideInternal() }
     }
 
-    fun setTemporarilyHidden(hidden: Boolean) {
-        runOnMain {
-            temporarilyHidden = hidden
-            rootView?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
-        }
-    }
-
     fun setTemporarilyHiddenSync(hidden: Boolean) {
         val wasAttached = AtomicBoolean(false)
         if (Looper.myLooper() == Looper.getMainLooper()) {

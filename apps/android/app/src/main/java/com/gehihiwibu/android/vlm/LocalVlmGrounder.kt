@@ -1,5 +1,17 @@
 package com.gehihiwibu.android.vlm
 
+sealed interface VlmGroundingResult {
+    data class Found(
+        val x: Double,
+        val y: Double,
+        val rawResponse: String
+    ) : VlmGroundingResult
+
+    data class NotFound(
+        val rawResponse: String
+    ) : VlmGroundingResult
+}
+
 interface LocalVlmGrounder {
     fun groundScreen(
         target: String,
@@ -8,7 +20,9 @@ interface LocalVlmGrounder {
         mimeType: String,
         width: Int,
         height: Int
-    ): GroundedPoint
+    ): VlmGroundingResult
+
+    fun cancelActiveInference()
 
     fun unload()
 }

@@ -310,7 +310,18 @@ impl ScreenGrounder for AndroidPlatformAdapter {
                     .await
                     .context("grounding task panicked or was cancelled")??;
 
-            let point = NormalizedPoint::new(resp.x, resp.y)?;
+            if !resp.found {
+                return Ok(GroundingResult {
+                    found: false,
+                    point: None,
+                    reason: resp.raw_response,
+                });
+            }
+
+            let (Some(x), Some(y)) = (resp.x, resp.y) else {
+                bail!("ground_screen returned found=true without coordinates");
+            };
+            let point = NormalizedPoint::new(x, y)?;
             Ok(GroundingResult {
                 found: true,
                 point: Some(GroundingPoint {
@@ -718,11 +729,17 @@ mod tests {
         let host = Arc::new(MockHost::new(vec![
             Ok(json!({
                 "ok": true,
-                "data": { "x": 0.25, "y": 0.75, "raw_response": "<point>250 750</point>" }
+                "data": { "found": true, "x": 0.25, "y": 0.75, "raw_response": "<point>250 750</point>" }
             })
             .to_string()),
-            Ok(json!({ "ok": true, "data": { "x": 1.2, "y": 0.5 } }).to_string()),
-            Ok(json!({ "ok": true, "data": { "x": 0.5, "y": -0.1 } }).to_string()),
+            Ok(json!({
+                "ok": true,
+                "data": { "found": false, "raw_response": "[]" }
+            })
+            .to_string()),
+            Ok(json!({ "ok": true, "data": { "found": true } }).to_string()),
+            Ok(json!({ "ok": true, "data": { "found": true, "x": 1.2, "y": 0.5 } }).to_string()),
+            Ok(json!({ "ok": true, "data": { "found": true, "x": 0.5, "y": -0.1 } }).to_string()),
             Ok(json!({ "ok": false, "error": "model not downloaded" }).to_string()),
         ]));
         let adapter = AndroidPlatformAdapter::new(Arc::clone(&host) as Arc<dyn HostBridge>);
@@ -760,6 +777,20 @@ mod tests {
             }]
         );
 
+        // Valid not-found grounding response
+        let not_found_res = adapter.locate("Missing", None, &valid_snap).await.unwrap();
+        assert_eq!(
+            not_found_res,
+            GroundingResult {
+                found: false,
+                point: None,
+                reason: Some("[]".to_string()),
+            }
+        );
+
+        // found=true without coordinates rejected
+        assert!(adapter.locate("btn", None, &valid_snap).await.is_err());
+
         // Out-of-range coordinates rejected
         assert!(adapter.locate("btn", None, &valid_snap).await.is_err());
         assert!(adapter.locate("btn", None, &valid_snap).await.is_err());
@@ -791,12 +822,12 @@ mod tests {
             .to_string()),
             Ok(json!({
                 "ok": true,
-                "data": { "x": 0.5, "y": 0.5, "raw_response": "[]" }
+                "data": { "found": true, "x": 0.5, "y": 0.5, "raw_response": "[]" }
             })
             .to_string()),
             Ok(json!({
                 "ok": true,
-                "data": { "x": 0.3, "y": 0.4, "raw_response": "[]" }
+                "data": { "found": true, "x": 0.3, "y": 0.4, "raw_response": "[]" }
             })
             .to_string()),
             Ok(json!({
@@ -813,7 +844,7 @@ mod tests {
             .to_string()),
             Ok(json!({
                 "ok": true,
-                "data": { "x": 0.2, "y": 0.8, "raw_response": "[]" }
+                "data": { "found": true, "x": 0.2, "y": 0.8, "raw_response": "[]" }
             })
             .to_string()),
         ]));

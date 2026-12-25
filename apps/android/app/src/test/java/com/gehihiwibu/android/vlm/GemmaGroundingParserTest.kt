@@ -1,193 +1,162 @@
 package com.gehihiwibu.android.vlm
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GemmaGroundingParserTest {
 
     @Test
-    fun buildGroundingPrompt_usesNativeGemma4BoundingBoxFormat() {
-        val withoutContext = GemmaGroundingParser.buildGroundingPrompt("Save button", null)
-        assertTrue(withoutContext.contains("""What's the bounding box for the "Save button" element in the image?"""))
-        assertTrue(withoutContext.contains("box_2d"))
-        assertTrue(withoutContext.contains(""""label": "Save button""""))
-        assertTrue(withoutContext.contains("[]"))
+    fun buildGroundingPrompt_escapesTargetAndIncludesContext() {
+        val prompt = GemmaGroundingParser.buildGroundingPrompt("Say \"Hi\"\nNow", "top bar")
+        assertTrue(prompt.contains("box_2d"))
+        assertTrue(prompt.contains("Context: top bar."))
+        assertTrue(prompt.contains("""{"box_2d": [ymin, xmin, ymax, xmax], "label": "Say \"Hi\"\nNow"}"""))
+        assertTrue(prompt.contains("[]"))
 
-        val withContext = GemmaGroundingParser.buildGroundingPrompt("Search", "top app bar")
-        assertTrue(withContext.contains("""What's the bounding box for the "Search" element in the image?"""))
-        assertTrue(withContext.contains("Context: top app bar."))
+        val withoutContext = GemmaGroundingParser.buildGroundingPrompt("Save", null)
+        assertTrue(withoutContext.contains("\"Save\""))
+        assertTrue(!withoutContext.contains("Context:"))
     }
 
     @Test
-    fun parseGroundingResponse_parsesSingleItemJsonArray() {
-        val raw = """[{"box_2d": [100, 200, 300, 600], "label": "Save"}]"""
-        val pt = GemmaGroundingParser.parseGroundingResponse(raw, "Save")
-        assertNotNull(pt)
-        assertEquals(0.4, pt!!.x, 1e-6)
-        assertEquals(0.2, pt.y, 1e-6)
-        assertEquals(raw, pt.rawResponse)
+    fun groundingJsonSchema_isValidJsonObject() {
+        val schema = JSONObject(GemmaGroundingParser.GROUNDING_JSON_SCHEMA)
+        assertEquals("array", schema.getString("type"))
+        assertTrue(schema.has("items"))
     }
 
     @Test
-    fun parseGroundingResponse_selectsMatchingLabelFromMultiItemArrayOrFirstValid() {
-        val raw = """[{"box_2d":[100,200,150,300],"label":"Cancel"},{"box_2d":[500,600,560,750],"label":"Save"}]"""
+    fun parseGroundingResponse_parsesSingleItemAndMultiItemArrays() {
+        val single = GemmaGroundingParser.parseGroundingResponse(
+            """[{"box_2d": [100, 200, 300, 600], "label": "Save"}]""",
+            target = "Save"
+        )
+        assertFound(0.4, 0.2, single)
 
-        val matched = GemmaGroundingParser.parseGroundingResponse(raw, "Save")
-        assertNotNull(matched)
-        assertEquals(0.675, matched!!.x, 1e-6)
-        assertEquals(0.53, matched.y, 1e-6)
-
-        val matchedSubstring = GemmaGroundingParser.parseGroundingResponse(raw, "sav")
-        assertNotNull(matchedSubstring)
-        assertEquals(0.675, matchedSubstring!!.x, 1e-6)
-        assertEquals(0.53, matchedSubstring.y, 1e-6)
-
-        val fallbackFirst = GemmaGroundingParser.parseGroundingResponse(raw, "Other")
-        assertNotNull(fallbackFirst)
-        assertEquals(0.25, fallbackFirst!!.x, 1e-6)
-        assertEquals(0.125, fallbackFirst.y, 1e-6)
-
-        val noTarget = GemmaGroundingParser.parseGroundingResponse(raw)
-        assertNotNull(noTarget)
-        assertEquals(0.25, noTarget!!.x, 1e-6)
-        assertEquals(0.125, noTarget.y, 1e-6)
+        val multi = """[{"box_2d":[100,200,150,300],"label":"Cancel"},{"box_2d":[500,600,560,750],"label":"Save"}]"""
+        assertFound(0.675, 0.53, GemmaGroundingParser.parseGroundingResponse(multi, "Save"))
+        assertFound(0.675, 0.53, GemmaGroundingParser.parseGroundingResponse(multi, "sav"))
+        assertFound(0.25, 0.125, GemmaGroundingParser.parseGroundingResponse(multi, "Other"))
+        assertFound(0.25, 0.125, GemmaGroundingParser.parseGroundingResponse(multi))
     }
 
     @Test
-    fun parseGroundingResponse_handlesEmptyArray() {
-        assertNull(GemmaGroundingParser.parseGroundingResponse("[]"))
-        assertNull(GemmaGroundingParser.parseGroundingResponse("```json\n[]\n```"))
-        assertNull(GemmaGroundingParser.parseGroundingResponse("No match found: []", "Save"))
+    fun parseGroundingResponse_parsesBareAndNestedFourNumberArrays() {
+        assertFound(0.4, 0.2, GemmaGroundingParser.parseGroundingResponse("[100, 200, 300, 600]"))
+        assertFound(0.4, 0.2, GemmaGroundingParser.parseGroundingResponse("[[100, 200, 300, 600]]"))
+        assertFound(0.6, 0.4, GemmaGroundingParser.parseGroundingResponse("[0.2, 0.4, 0.6, 0.8]"))
     }
 
     @Test
-    fun parseGroundingResponse_stripsLeakedThoughtAndChannelPrefixes() {
-        val withChannel = "thinking trace here<channel|>[{\"box_2d\": [200, 400, 400, 600], \"label\": \"OK\"}]"
-        val ptChannel = GemmaGroundingParser.parseGroundingResponse(withChannel, "OK")
-        assertNotNull(ptChannel)
-        assertEquals(0.5, ptChannel!!.x, 1e-6)
-        assertEquals(0.3, ptChannel.y, 1e-6)
+    fun parseGroundingResponse_supportsAlternativeBboxKeysAndNestedCoordObjects() {
+        for (key in listOf("box_2d", "bbox_2d", "bbox", "bounding_box", "box")) {
+            val raw = """{"$key": [400, 100, 600, 300]}"""
+            assertFound(0.2, 0.5, GemmaGroundingParser.parseGroundingResponse(raw))
+        }
 
-        val withThought = "<|thought|>let me inspect the image...<thought|>[{\"box_2d\": [600, 100, 800, 300]}]"
-        val ptThought = GemmaGroundingParser.parseGroundingResponse(withThought)
-        assertNotNull(ptThought)
-        assertEquals(0.2, ptThought!!.x, 1e-6)
-        assertEquals(0.7, ptThought.y, 1e-6)
+        val nested = """[{"box_2d": {"ymin": 100, "xmin": 200, "ymax": 300, "xmax": 600}}]"""
+        assertFound(0.4, 0.2, GemmaGroundingParser.parseGroundingResponse(nested))
+
+        val topLevelCoords = """{"y1": 200, "x1": 400, "y2": 600, "x2": 800}"""
+        assertFound(0.6, 0.4, GemmaGroundingParser.parseGroundingResponse(topLevelCoords))
     }
 
     @Test
-    fun parseGroundingResponse_parsesCodeFencedJsonArray() {
-        val raw = """
+    fun parseGroundingResponse_supportsPixelCoordFallbackWhenDimensionsProvided() {
+        val raw = """[{"box_2d": [1200, 270, 1400, 810]}]"""
+        val withDims = GemmaGroundingParser.parseGroundingResponse(raw, imageWidth = 1080, imageHeight = 2400)
+        assertFound(0.5, 1300.0 / 2400.0, withDims)
+
+        assertEquals(
+            GroundingParseOutcome.Unparseable,
+            GemmaGroundingParser.parseGroundingResponse(raw, imageWidth = 0, imageHeight = 0)
+        )
+        assertEquals(
+            GroundingParseOutcome.Unparseable,
+            GemmaGroundingParser.parseGroundingResponse(raw, imageWidth = 1080, imageHeight = 1300)
+        )
+    }
+
+    @Test
+    fun parseGroundingResponse_stripsGemma4ThinkingChannelsAndCodeFences() {
+        val gemmaThought = """<|channel>thought
+            Looking for the OK button near bottom right.
+            <channel|>[{"box_2d": [200, 400, 400, 600], "label": "OK"}]"""
+        assertFound(0.5, 0.3, GemmaGroundingParser.parseGroundingResponse(gemmaThought, "OK"))
+
+        val orphanChannel = """some trace<channel|>[{"box_2d": [600, 100, 800, 300]}]"""
+        assertFound(0.2, 0.7, GemmaGroundingParser.parseGroundingResponse(orphanChannel))
+
+        val fenced = """
             ```json
             [{"box_2d": [500, 250, 700, 750], "label": "Next"}]
             ```
         """.trimIndent()
-        val pt = GemmaGroundingParser.parseGroundingResponse(raw, "Next")
-        assertNotNull(pt)
-        assertEquals(0.5, pt!!.x, 1e-6)
-        assertEquals(0.6, pt.y, 1e-6)
+        assertFound(0.5, 0.6, GemmaGroundingParser.parseGroundingResponse(fenced, "Next"))
     }
 
     @Test
-    fun parseGroundingResponse_handlesMultiObjectProseAndSwappedBox() {
-        val multiObj = """First note {"meta": "ignored"} then result {"box_2d": [400, 100, 600, 300]}."""
-        val ptMulti = GemmaGroundingParser.parseGroundingResponse(multiObj)
-        assertNotNull(ptMulti)
-        assertEquals(0.2, ptMulti!!.x, 1e-6)
-        assertEquals(0.5, ptMulti.y, 1e-6)
+    fun parseGroundingResponse_handlesIncidentalEmptyArraySwappedBoxAndProse() {
+        val leadingEmpty = """Note: [] is empty, actual result is [{"box_2d": [400, 100, 600, 300]}]."""
+        assertFound(0.2, 0.5, GemmaGroundingParser.parseGroundingResponse(leadingEmpty))
+
+        val multiObj = """First note {"meta": "ignored"} then {"box_2d": [400, 100, 600, 300]}."""
+        assertFound(0.2, 0.5, GemmaGroundingParser.parseGroundingResponse(multiObj))
 
         val swapped = """[{"box_2d": [600, 750, 500, 600]}]"""
-        val ptSwapped = GemmaGroundingParser.parseGroundingResponse(swapped)
-        assertNotNull(ptSwapped)
-        assertEquals(0.675, ptSwapped!!.x, 1e-6)
-        assertEquals(0.55, ptSwapped.y, 1e-6)
+        assertFound(0.675, 0.55, GemmaGroundingParser.parseGroundingResponse(swapped))
+
+        val prose = """The button is at bbox_2d: [400, 100, 600, 300] on the screen."""
+        assertFound(0.2, 0.5, GemmaGroundingParser.parseGroundingResponse(prose))
     }
 
     @Test
-    fun parseGroundingResponse_parsesPointProseFallback() {
-        val raw = """The icon is at "point": [300, 700] near the corner."""
-        val pt = GemmaGroundingParser.parseGroundingResponse(raw)
-        assertNotNull(pt)
-        assertEquals(0.7, pt!!.x, 1e-6)
-        assertEquals(0.3, pt.y, 1e-6)
+    fun parseGroundingResponse_returnsNotFoundForEmptyArrayOnly() {
+        assertEquals(GroundingParseOutcome.NotFound, GemmaGroundingParser.parseGroundingResponse("[]"))
+        assertEquals(
+            GroundingParseOutcome.NotFound,
+            GemmaGroundingParser.parseGroundingResponse("```json\n[]\n```")
+        )
+        assertEquals(
+            GroundingParseOutcome.NotFound,
+            GemmaGroundingParser.parseGroundingResponse("<|channel>thought\nnot visible<channel|>[]")
+        )
+        assertEquals(
+            GroundingParseOutcome.NotFound,
+            GemmaGroundingParser.parseGroundingResponse("No match found: []", "Save")
+        )
     }
 
     @Test
-    fun parseGroundingResponse_parsesBox2dNormalized1000() {
-        val raw = """{"box_2d":[100, 200, 300, 600]}"""
-        val pt = GemmaGroundingParser.parseGroundingResponse(raw)
-        assertNotNull(pt)
-        assertEquals(0.4, pt!!.x, 1e-6)
-        assertEquals(0.2, pt.y, 1e-6)
-        assertEquals(raw, pt.rawResponse)
-    }
-
-    @Test
-    fun parseGroundingResponse_parsesBox2dNormalizedUnit() {
-        val raw = """{"box_2d":[0.2, 0.4, 0.6, 0.8]}"""
-        val pt = GemmaGroundingParser.parseGroundingResponse(raw)
-        assertNotNull(pt)
-        assertEquals(0.6, pt!!.x, 1e-6)
-        assertEquals(0.4, pt.y, 1e-6)
-    }
-
-    @Test
-    fun parseGroundingResponse_parsesMarkdownFencedJson() {
-        val raw = """
-            ```json
-            {"box_2d": [500, 250, 700, 750]}
-            ```
-        """.trimIndent()
-        val pt = GemmaGroundingParser.parseGroundingResponse(raw)
-        assertNotNull(pt)
-        assertEquals(0.5, pt!!.x, 1e-6)
-        assertEquals(0.6, pt.y, 1e-6)
-    }
-
-    @Test
-    fun parseGroundingResponse_parsesProseWrappedBox2d() {
-        val raw = "The button is located at box_2d: [400, 100, 600, 300] on the screen."
-        val pt = GemmaGroundingParser.parseGroundingResponse(raw)
-        assertNotNull(pt)
-        assertEquals(0.2, pt!!.x, 1e-6)
-        assertEquals(0.5, pt.y, 1e-6)
-    }
-
-    @Test
-    fun parseGroundingResponse_parsesPointAndXyFallbacks() {
-        val point1000 = GemmaGroundingParser.parseGroundingResponse("""{"point":[250, 750]}""")
-        assertNotNull(point1000)
-        assertEquals(0.75, point1000!!.x, 1e-6)
-        assertEquals(0.25, point1000.y, 1e-6)
-
-        val pointUnit = GemmaGroundingParser.parseGroundingResponse("""{"point":[0.25, 0.75]}""")
-        assertNotNull(pointUnit)
-        assertEquals(0.75, pointUnit!!.x, 1e-6)
-        assertEquals(0.25, pointUnit.y, 1e-6)
-
-        val xy1000 = GemmaGroundingParser.parseGroundingResponse("""{"x":800,"y":200}""")
-        assertNotNull(xy1000)
-        assertEquals(0.8, xy1000!!.x, 1e-6)
-        assertEquals(0.2, xy1000.y, 1e-6)
-
-        val xyUnit = GemmaGroundingParser.parseGroundingResponse("""{"x":0.3,"y":0.7}""")
-        assertNotNull(xyUnit)
-        assertEquals(0.3, xyUnit!!.x, 1e-6)
-        assertEquals(0.7, xyUnit.y, 1e-6)
-    }
-
-    @Test
-    fun parseGroundingResponse_returnsNullForNotFoundOutOfRangeAndGarbage() {
-        assertNull(GemmaGroundingParser.parseGroundingResponse("""{"not_found":true}"""))
-        assertNull(GemmaGroundingParser.parseGroundingResponse("""```json{"not_found": true}```"""))
-        assertNull(GemmaGroundingParser.parseGroundingResponse("""{"box_2d":[0, 0, 1200, 500]}"""))
-        assertNull(GemmaGroundingParser.parseGroundingResponse("""{"box_2d":[-10, 0, 100, 100]}"""))
-        assertNull(GemmaGroundingParser.parseGroundingResponse("""{"x":1500,"y":500}"""))
-        assertNull(GemmaGroundingParser.parseGroundingResponse("I cannot see that element."))
-        assertNull(GemmaGroundingParser.parseGroundingResponse("   "))
+    fun parseGroundingResponse_returnsUnparseableForLegacyGarbageAndUnclosedThought() {
+        assertEquals(GroundingParseOutcome.Unparseable, GemmaGroundingParser.parseGroundingResponse("   "))
+        assertEquals(
+            GroundingParseOutcome.Unparseable,
+            GemmaGroundingParser.parseGroundingResponse("<|channel>thought\nstill thinking")
+        )
+        assertEquals(
+            GroundingParseOutcome.Unparseable,
+            GemmaGroundingParser.parseGroundingResponse("I cannot see that element.")
+        )
+        assertEquals(
+            GroundingParseOutcome.Unparseable,
+            GemmaGroundingParser.parseGroundingResponse("""{"box_2d":[-10, 0, 100, 100]}""")
+        )
+        // Legacy formats intentionally removed
+        assertEquals(
+            GroundingParseOutcome.Unparseable,
+            GemmaGroundingParser.parseGroundingResponse("""{"not_found":true}""")
+        )
+        assertEquals(
+            GroundingParseOutcome.Unparseable,
+            GemmaGroundingParser.parseGroundingResponse("""{"point":[250, 750]}""")
+        )
+        assertEquals(
+            GroundingParseOutcome.Unparseable,
+            GemmaGroundingParser.parseGroundingResponse("""{"x":800,"y":200}""")
+        )
     }
 
     @Test
@@ -199,9 +168,15 @@ class GemmaGroundingParserTest {
         for (field in regexFields) {
             field.isAccessible = true
             val regex = field.get(GemmaGroundingParser) as Regex
-            val pattern = regex.pattern
-            assertNoUnescapedIcuMetacharacters(field.name, pattern)
+            assertNoUnescapedIcuMetacharacters(field.name, regex.pattern)
         }
+    }
+
+    private fun assertFound(expectedX: Double, expectedY: Double, actual: GroundingParseOutcome) {
+        assertTrue("Expected Found($expectedX, $expectedY) but got $actual", actual is GroundingParseOutcome.Found)
+        val found = actual as GroundingParseOutcome.Found
+        assertEquals(expectedX, found.x, 1e-6)
+        assertEquals(expectedY, found.y, 1e-6)
     }
 
     private fun assertNoUnescapedIcuMetacharacters(name: String, pattern: String) {

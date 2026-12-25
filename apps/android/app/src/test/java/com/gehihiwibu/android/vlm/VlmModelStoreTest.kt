@@ -105,10 +105,12 @@ class VlmModelStoreTest {
     }
 
     @Test
-    fun `preferred backend persists and defaults to CPU`() {
-        assertEquals(LocalVlmBackend.CPU, store.getPreferredBackend())
+    fun `preferred backend persists and defaults to AUTO`() {
+        assertEquals(LocalVlmBackend.AUTO, store.getPreferredBackend())
         store.setPreferredBackend(LocalVlmBackend.GPU)
         assertEquals(LocalVlmBackend.GPU, store.getPreferredBackend())
+        store.setPreferredBackend(LocalVlmBackend.CPU)
+        assertEquals(LocalVlmBackend.CPU, store.getPreferredBackend())
     }
 
     private class InMemoryPrefs : VlmModelPrefs {

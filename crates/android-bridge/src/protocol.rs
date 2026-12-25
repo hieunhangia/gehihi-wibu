@@ -421,8 +421,11 @@ pub struct SnapshotResponseData {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroundScreenResponseData {
-    pub x: f64,
-    pub y: f64,
+    pub found: bool,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
     #[serde(default)]
     pub raw_response: Option<String>,
 }

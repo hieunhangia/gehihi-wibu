@@ -7,8 +7,9 @@
 - Thiết bị/máy ảo: **Android 11 trở lên (API 30+)**
 - Môi trường build:
   - **JDK 17**
-  - **Android SDK 36** (`compileSdk = 36`, `minSdk = 30`)
-  - **Android NDK `28.2.13676358`**
+  - **Android SDK 37** (`compileSdk = 37`, `targetSdk = 37`, `minSdk = 30`)
+  - **Android NDK `30.0.16248370`**
+  - **Gradle `9.9.4`**, **AGP `9.5.3`**, **Kotlin `2.5.0`**, **`litertlm-android:0.21.0`**
   - **Rust** + **`cargo-ndk`** (`cargo install cargo-ndk`)
   - Targets Rust tương ứng (`aarch64-linux-android`, và `x86_64-linux-android` nếu dùng `--all-abis`)
 
@@ -70,11 +71,11 @@ Sau khi mở ứng dụng, cấp đủ 5 quyền để trợ lý hoạt động 
 - **Điều khiển màn hình (qua AccessibilityService — ưu tiên cây UI, fallback VLM)**:
   - `inspect_ui` (`device_inspect_ui`): Đọc cây Accessibility UI đa cửa sổ theo thứ tự Z-order (`layer` giảm dần), tự gộp nhãn Jetpack Compose/Material 3, lọc bỏ nút ẩn (`visibleToUser = false`) để chống prompt injection, làm sạch nhãn điều khiển và trả về `snapshot_id`/`node_id` tạm thời.
   - `click_node` (`device_click_node`): Nhấn phần tử theo `node_id` (từ `snapshot_id` hiện tại) hoặc `query` với cơ chế 2 lớp: thử `performAction(ACTION_CLICK/ACTION_LONG_CLICK)` trước, tự fallback sang `dispatchGesture` tap tại tâm nút nếu wrapper Compose/WebView từ chối action.
-  - `tap` / `click_screen` (fallback VLM on-device qua `LiteRT-LM`): Khi phần tử là hình ảnh, Canvas hoặc WebView không xuất hiện trong cây UI, chuyển sang nhấn theo tọa độ từ `capture_snapshot` + `ground_screen` chạy trực tiếp trên thiết bị bằng model Gemma 4 (`.litertlm`). `AndroidPlatformAdapter` giữ cache `snapshot_id` 1 phần tử giúp tránh roundtrip Base64 kép giữa `capture_snapshot` và `ground_screen` local (vẫn fallback `image_base64` nếu cache hết hạn). Grounding sử dụng định dạng gốc `box_2d` của Gemma 4 (`maxNumTokens = 4096`, `maxNumImages = 1`, greedy sampling, tắt chế độ thinking). Các ứng dụng Android chuẩn và bảng Cài đặt (`Settings`) hoạt động nhanh và chính xác mà **không cần bật VLM**.
+  - `tap` / `click_screen` (fallback VLM on-device qua `LiteRT-LM 0.21.0`): Khi phần tử là hình ảnh, Canvas hoặc WebView không xuất hiện trong cây UI, chuyển sang nhấn theo tọa độ từ `capture_snapshot` + `ground_screen` chạy trực tiếp trên thiết bị bằng model Gemma 4 (`.litertlm`). `AndroidPlatformAdapter` giữ cache `snapshot_id` 1 phần tử giúp tránh roundtrip Base64 kép giữa `capture_snapshot` và `ground_screen` local (vẫn fallback `image_base64` nếu cache hết hạn). Grounding gửi trực tiếp JPEG (không convert PNG), kiểm tra khả năng vision qua `ModelInfo`, cấu hình `maxNumTokens = 4096`, `maxNumImages = 1`, `maxOutputToken = 256`, `SpeculativeDecodingMode.OFF`, greedy sampling, tắt chế độ thinking (`ThinkingConfig(enableThinking = false, thinkingTokenBudget = 0)` + `extraContext`), và ép cấu trúc JSON qua `ResponseFormat.json` (tự fallback 1 lần sang unconstrained nếu backend từ chối). Giao thức `ground_screen` trả về `found: true/false` tường minh (không coi `NotFound` là lỗi cứng) và hỗ trợ hủy ngay qua `Conversation.cancelProcess()` khi dừng phiên hoặc hủy tool. Các ứng dụng Android chuẩn và bảng Cài đặt (`Settings`) hoạt động nhanh và chính xác mà **không cần bật VLM**.
   - **Quản lý model VLM on-device (`VlmModelsActivity`)**:
-    - Vào **Cài đặt (⚙) → Quản lý model VLM** để tải preset **Gemma 4 E2B** (~2.4 GB, khuyên dùng RAM >= 6 GB) hoặc **Gemma 4 E4B** (~3.4 GB, RAM >= 8 GB), có hỗ trợ tùy chọn Hugging Face token nếu cần.
+    - Vào **Cài đặt (⚙) → Quản lý model VLM** để tải preset **Gemma 4 E2B** (~2.6 GB, khuyên dùng RAM >= 6 GB) hoặc **Gemma 4 E4B** (~3.7 GB, RAM >= 8 GB), có hỗ trợ tùy chọn Hugging Face token nếu cần.
     - Hoặc chọn **Nhập file `.litertlm` từ máy** qua Android SAF (`OpenDocument`) để dùng file model đã tải sẵn.
-    - Hỗ trợ chọn backend **CPU (mặc định, ổn định)** hoặc **GPU (thử nghiệm)** (manifest khai báo tùy chọn `libOpenCL.so` và `libvndksupport.so` cho tăng tốc GPU); nếu GPU khởi tạo lỗi trên thiết bị, app tự ghi log cảnh báo và fallback về CPU. Theo dõi chẩn đoán qua logcat tag `LiteRtVlmGrounder`.
+    - Hỗ trợ chọn 3 chế độ backend: **Tự động — Hybrid CPU + GPU Vision (mặc định, khuyên dùng)**, **GPU (toàn bộ trên GPU)**, hoặc **CPU (dự phòng tương thích cao)**. Khi khởi tạo lỗi, app tự fallback theo chuỗi `AUTO: CPU+GPU-vision → CPU+CPU` và `GPU: GPU+GPU → CPU+GPU-vision → CPU+CPU` (manifest khai báo tùy chọn `libOpenCL.so` và `libvndksupport.so` cho tăng tốc GPU). Theo dõi chẩn đoán qua logcat tag `LiteRtVlmGrounder`.
     - **Quản lý RAM**: Engine `LiteRT-LM` chỉ **lazy load** khi thực sự cần gọi `ground_screen`, tự động **unload sau 90 giây nhàn rỗi**, và được giải phóng ngay khi dừng phiên trợ lý.
   - `scroll` (cuộn theo hướng)
   - `drag` (kéo thả)

@@ -3,7 +3,6 @@ package com.gehihiwibu.android.bridge
 import com.gehihiwibu.android.accessibility.AccessibilityActions
 import com.gehihiwibu.android.accessibility.ClickNodeResultData
 import com.gehihiwibu.android.accessibility.RawSnapshot
-import com.gehihiwibu.android.accessibility.SnapshotPayload
 import com.gehihiwibu.android.accessibility.UiBoundsData
 import com.gehihiwibu.android.accessibility.UiNodeData
 import com.gehihiwibu.android.accessibility.UiTreeSnapshotData
@@ -14,8 +13,8 @@ import com.gehihiwibu.android.system.ConnectivityData
 import com.gehihiwibu.android.system.SystemActions
 import com.gehihiwibu.android.system.SystemStatusData
 import com.gehihiwibu.android.system.VolumeData
-import com.gehihiwibu.android.vlm.GroundedPoint
 import com.gehihiwibu.android.vlm.LocalVlmGrounder
+import com.gehihiwibu.android.vlm.VlmGroundingResult
 import java.util.Base64
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
@@ -48,19 +47,6 @@ class HostRequestDispatcherTest {
             return RawSnapshot(
                 mimeType = "image/jpeg",
                 jpegBytes = byteArrayOf(1, 2, 3),
-                width = 540,
-                height = 1200,
-                sourceWidth = 1080,
-                sourceHeight = 2400
-            )
-        }
-
-        override fun captureSnapshot(maxDimension: Int, jpegQuality: Int): SnapshotPayload {
-            calls.add("snapshot:$maxDimension,$jpegQuality")
-            snapshotError?.let { throw it }
-            return SnapshotPayload(
-                mimeType = "image/jpeg",
-                dataBase64 = "abc123",
                 width = 540,
                 height = 1200,
                 sourceWidth = 1080,
@@ -468,14 +454,16 @@ class HostRequestDispatcherTest {
                 mimeType: String,
                 width: Int,
                 height: Int
-            ): GroundedPoint {
+            ): VlmGroundingResult {
                 capturedTarget = target
                 capturedContext = context
                 capturedMime = mimeType
                 capturedBytes = imageBytes
                 capturedSize = Pair(width, height)
-                return GroundedPoint(x = 0.42, y = 0.73, rawResponse = """{"box_2d":[700,400,760,440]}""")
+                return VlmGroundingResult.Found(x = 0.42, y = 0.73, rawResponse = """{"box_2d":[700,400,760,440]}""")
             }
+
+            override fun cancelActiveInference() {}
 
             override fun unload() {}
         }
@@ -493,6 +481,7 @@ class HostRequestDispatcherTest {
         )
         assertTrue(okResp.getBoolean("ok"))
         val data = okResp.getJSONObject("data")
+        assertTrue(data.getBoolean("found"))
         assertEquals(0.42, data.getDouble("x"), 1e-6)
         assertEquals(0.73, data.getDouble("y"), 1e-6)
         assertEquals("""{"box_2d":[700,400,760,440]}""", data.getString("raw_response"))
@@ -523,6 +512,36 @@ class HostRequestDispatcherTest {
         assertFalse(noGrounderResp.getBoolean("ok"))
         assertTrue(noGrounderResp.getString("error").contains("VLM"))
 
+        val notFoundGrounder = object : LocalVlmGrounder {
+            override fun groundScreen(
+                target: String,
+                context: String?,
+                imageBytes: ByteArray,
+                mimeType: String,
+                width: Int,
+                height: Int
+            ): VlmGroundingResult = VlmGroundingResult.NotFound("[]")
+
+            override fun cancelActiveInference() {}
+
+            override fun unload() {}
+        }
+        val notFoundDispatcher = HostRequestDispatcher(
+            accessibilityProvider = { null },
+            systemActions = FakeSystem(),
+            localVlmGrounder = notFoundGrounder,
+            onEvent = {}
+        )
+        val notFoundResp = JSONObject(
+            notFoundDispatcher.dispatchHostRequest(
+                """{"op":"ground_screen","target":"Nút ẩn","mime_type":"image/jpeg","image_base64":"$encoded","width":100,"height":100}"""
+            )
+        )
+        assertTrue(notFoundResp.getBoolean("ok"))
+        val notFoundData = notFoundResp.getJSONObject("data")
+        assertFalse(notFoundData.getBoolean("found"))
+        assertEquals("[]", notFoundData.getString("raw_response"))
+
         val failingGrounder = object : LocalVlmGrounder {
             override fun groundScreen(
                 target: String,
@@ -531,9 +550,11 @@ class HostRequestDispatcherTest {
                 mimeType: String,
                 width: Int,
                 height: Int
-            ): GroundedPoint {
+            ): VlmGroundingResult {
                 throw IllegalStateException("VLM không tìm thấy '$target' trên màn hình.")
             }
+
+            override fun cancelActiveInference() {}
 
             override fun unload() {}
         }
@@ -567,12 +588,14 @@ class HostRequestDispatcherTest {
                 mimeType: String,
                 width: Int,
                 height: Int
-            ): GroundedPoint {
+            ): VlmGroundingResult {
                 capturedBytes = imageBytes
                 capturedMime = mimeType
                 capturedSize = Pair(width, height)
-                return GroundedPoint(x = 0.5, y = 0.25, rawResponse = "[]")
+                return VlmGroundingResult.Found(x = 0.5, y = 0.25, rawResponse = "[]")
             }
+
+            override fun cancelActiveInference() {}
 
             override fun unload() {}
         }

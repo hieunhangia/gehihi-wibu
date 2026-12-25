@@ -319,7 +319,7 @@ class AndroidSystemController(private val context: Context) : SystemActions {
         for (info in resolveInfos) {
             val pkg = info.activityInfo?.packageName ?: continue
             if (!seenPackages.add(pkg)) continue
-            val label = info.loadLabel(pm)?.toString()?.trim().takeUnless { it.isNullOrEmpty() } ?: pkg
+            val label = info.loadLabel(pm).toString().trim().ifEmpty { pkg }
             result.add(AppEntry(packageName = pkg, label = label))
         }
         return result

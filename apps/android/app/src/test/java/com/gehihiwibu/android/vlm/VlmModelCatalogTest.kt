@@ -10,10 +10,12 @@ import org.junit.Test
 class VlmModelCatalogTest {
 
     @Test
-    fun `parse backend defaults to CPU and recognizes GPU`() {
-        assertEquals(LocalVlmBackend.CPU, LocalVlmBackend.parse(null))
-        assertEquals(LocalVlmBackend.CPU, LocalVlmBackend.parse(""))
-        assertEquals(LocalVlmBackend.CPU, LocalVlmBackend.parse("unknown"))
+    fun `parse backend defaults to AUTO and recognizes GPU and CPU`() {
+        assertEquals(LocalVlmBackend.AUTO, LocalVlmBackend.parse(null))
+        assertEquals(LocalVlmBackend.AUTO, LocalVlmBackend.parse(""))
+        assertEquals(LocalVlmBackend.AUTO, LocalVlmBackend.parse("unknown"))
+        assertEquals(LocalVlmBackend.AUTO, LocalVlmBackend.parse("auto"))
+        assertEquals(LocalVlmBackend.AUTO, LocalVlmBackend.parse(" AUTO "))
         assertEquals(LocalVlmBackend.CPU, LocalVlmBackend.parse("cpu"))
         assertEquals(LocalVlmBackend.GPU, LocalVlmBackend.parse("GPU"))
         assertEquals(LocalVlmBackend.GPU, LocalVlmBackend.parse(" gpu "))

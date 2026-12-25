@@ -11,6 +11,7 @@ import com.gehihiwibu.android.system.SystemActions
 import com.gehihiwibu.android.system.SystemStatusData
 import com.gehihiwibu.android.system.VolumeData
 import com.gehihiwibu.android.vlm.LocalVlmGrounder
+import com.gehihiwibu.android.vlm.VlmGroundingResult
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -128,11 +129,16 @@ class HostRequestDispatcher(
                             "Thiếu dữ liệu ảnh để định vị màn hình (snapshot_id không còn trong cache và không có image_base64)."
                         )
                     }
-                    val pt = grounder.groundScreen(target, context, imageBytes, mimeType, width, height)
-                    JSONObject()
-                        .put("x", pt.x)
-                        .put("y", pt.y)
-                        .put("raw_response", pt.rawResponse)
+                    when (val result = grounder.groundScreen(target, context, imageBytes, mimeType, width, height)) {
+                        is VlmGroundingResult.Found -> JSONObject()
+                            .put("found", true)
+                            .put("x", result.x)
+                            .put("y", result.y)
+                            .put("raw_response", result.rawResponse)
+                        is VlmGroundingResult.NotFound -> JSONObject()
+                            .put("found", false)
+                            .put("raw_response", result.rawResponse)
+                    }
                 }
 
                 "type_text" -> {
