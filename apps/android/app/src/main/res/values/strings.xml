@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">gehihi-wibu</string>
+    <string name="app_name">gehihi-servant</string>
     <string name="app_subtitle">Trợ lý giọng nói và điều khiển màn hình AI</string>
 
     <string name="section_permissions">Quyền hệ thống</string>
@@ -105,7 +105,7 @@
     <string name="btn_cancel_tools">Hủy thao tác</string>
     <string name="label_screen_active">Chia sẻ màn hình</string>
 
-    <string name="notification_channel_name">Phiên trợ lý gehihi-wibu</string>
+    <string name="notification_channel_name">Phiên trợ lý gehihi-servant</string>
     <string name="notification_channel_desc">Giữ trợ lý giọng nói hoạt động trong nền</string>
     <string name="err_missing_mic_permission">Thiếu quyền Micro để khởi động dịch vụ trợ lý.</string>
 

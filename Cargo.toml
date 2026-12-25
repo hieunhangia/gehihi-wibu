@@ -1,9 +1,7 @@
 [workspace]
 members = [
-    "apps/gehihi-wibu",
+    "apps/gehihi-servant",
     "crates/agent-tools",
-    "crates/avatar-core",
-    "crates/avatar-wgpu",
     "crates/gemini-live",
     "crates/live-session",
     "crates/platform-ports",
@@ -16,7 +14,7 @@ members = [
     "platforms/wayland",
     "platforms/windows",
 ]
-default-members = ["apps/gehihi-wibu"]
+default-members = ["apps/gehihi-servant"]
 resolver = "3"
 
 [workspace.package]
@@ -26,8 +24,6 @@ edition = "2024"
 [workspace.dependencies]
 # Workspace crates
 agent-tools = { path = "crates/agent-tools" }
-avatar-core = { path = "crates/avatar-core" }
-avatar-wgpu = { path = "crates/avatar-wgpu" }
 gemini-live = { path = "crates/gemini-live" }
 live-session = { path = "crates/live-session" }
 platform-desktop-common = { path = "platforms/desktop-common" }
@@ -43,7 +39,6 @@ voice-audio = { path = "crates/voice-audio" }
 anyhow = "1.0"
 ashpd = { version = "0.14", features = ["clipboard", "remote_desktop", "screencast"] }
 base64 = "0.23"
-bytemuck = { version = "1", features = ["derive"] }
 bytes = "1.10"
 chrono = "0.4"
 cpal = "0.18"
@@ -51,10 +46,7 @@ dotenvy = "0.15"
 egui = { version = "0.33", default-features = false, features = ["default_fonts"] }
 egui-wgpu = { version = "0.33", default-features = false }
 egui-winit = { version = "0.33", default-features = false }
-encoding_rs = "0.8"
 futures-util = "0.3"
-glam = "0.29"
-gltf = { version = "1.4", default-features = false, features = ["extras", "names", "utils"] }
 image = { version = "0.25", default-features = false }
 jni = "0.21"
 ndk-context = "0.1"
@@ -85,7 +77,6 @@ windows = "0.62"
 windows-sys = "0.61"
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
 xcap = "0.11"
-zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [profile.release]
 opt-level = 3

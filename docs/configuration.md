@@ -8,7 +8,7 @@ cp .env.example .env
 
 ## Bảng biến môi trường đầy đủ
 
-Tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/gehihi-wibu/src/config.rs`, `apps/gehihi-wibu/src/avatar/catalog.rs`, `crates/avatar-core/src/pose_engine.rs`, `crates/voice-audio/src/voice_fx.rs`, `apps/gehihi-wibu/src/ui/shell/mod.rs`, `apps/gehihi-wibu/src/ui/shell/winit.rs`, `apps/gehihi-wibu/src/ui/hud/mod.rs`, `apps/gehihi-wibu/src/ui/gpu.rs`, `apps/gehihi-wibu/src/ui/renderer.rs` và `apps/gehihi-wibu/src/main.rs`:
+Tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/gehihi-servant/src/config.rs`, `crates/voice-audio/src/voice_fx.rs`, `apps/gehihi-servant/src/ui/shell/mod.rs`, `apps/gehihi-servant/src/ui/shell/winit.rs`, `apps/gehihi-servant/src/ui/hud/mod.rs`, `apps/gehihi-servant/src/ui/gpu.rs`, `apps/gehihi-servant/src/ui/renderer.rs` và `apps/gehihi-servant/src/main.rs`:
 
 | Biến | Bắt buộc | Mặc định | Mô tả |
 | :--- | :---: | :--- | :--- |
@@ -25,7 +25,6 @@ Tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/ge
 | `VLM_TIMEOUT_MS` | Không | `15000` | Timeout gọi VLM theo mili-giây (số nguyên dương > 0). |
 | `TOOL_WEB_SEARCH_ENABLED` | Không | `true` | Bật/tắt tool `web_search` (vẫn yêu cầu `TAVILY_API_KEY`). |
 | `TOOL_TYPE_TEXT_ENABLED` | Không | `true` | Bật/tắt tool `type_text`. |
-| `TOOL_SET_AVATAR_STATE_ENABLED` | Không | `true` | Bật/tắt tool `set_avatar_state`. |
 | `TOOL_PRESS_HOTKEY_ENABLED` | Không | `true` | Bật/tắt tool `press_hotkey`. |
 | `TOOL_CLIPBOARD_ENABLED` | Không | `true` | Bật/tắt tool `clipboard`. |
 | `TOOL_WAIT_ENABLED` | Không | `true` | Bật/tắt tool `wait`. |
@@ -34,25 +33,17 @@ Tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/ge
 | `TOOL_DRAG_SCREEN_ENABLED` | Không | `true` | Bật/tắt tool `drag_screen` (vẫn yêu cầu `VLM_PROFILE` + `VLM_BASE_URL`). |
 | `TOOL_SYSTEM_CONTROL_ENABLED` | Không | `true` | Bật/tắt tool `system_control` (độ sáng, âm lượng, mute, media, trạng thái pin/hệ thống). |
 | `AGENT_MAX_TOOL_CALLS_PER_TURN` | Không | `50` | Giới hạn cứng số lượt gọi tool cho mỗi tác vụ/lượt trả lời (`1..=500`), hoạt động cùng các cơ chế chống lặp và trì trệ tích hợp sẵn. |
-| `GEHIHI_HIDE_FROM_CAPTURE` | Không | `false` | *(Chỉ Windows)* Ẩn cửa sổ trợ lý khỏi ảnh chụp màn hình, quay màn hình và chia sẻ màn hình (`true`/`false`). |
-| `GEHIHI_CLICK_THROUGH` | Không | `true` | Bật/tắt chế độ cho phép chuột bấm xuyên qua vùng trong suốt bên ngoài các nút/thẻ HUD tương tác (`true`/`false`). |
+| `GEHIHI_HIDE_FROM_CAPTURE` | Không | `false` | *(Chỉ Windows)* Ẩn thanh công cụ trợ lý khỏi ảnh chụp màn hình, quay màn hình và chia sẻ màn hình (`true`/`false`). |
+| `GEHIHI_CLICK_THROUGH` | Không | `true` | Bật/tắt chế độ cho phép chuột bấm xuyên qua vùng trong suốt bên ngoài thanh công cụ/thẻ HUD tương tác (`true`/`false`). |
 | `GEHIHI_GPU_MODE` | Không | `auto` | Ưu tiên chọn adapter GPU trên `wgpu`: `auto` (ưu tiên GPU rời hoạt động tốt, fallback iGPU), `discrete` (`high`/`dedicated`), hoặc `integrated` (`low`/`igpu`). |
-| `GEHIHI_VRM_SSAA` | Không | *(thích ứng)* | Ghi đè siêu lấy mẫu offscreen cho VRM 3D (`1` hoặc `2`). Mặc định thích ứng tự động: `2×` SSAA khi cửa sổ nhỏ DPI thấp, `1×` sắc nét khi HiDPI `>= 1.5` hoặc kích thước cạnh `>= 900 px`. |
-| `GEHIHI_VRM_ARM_CLEARANCE` | Không | `0.0` | Góc mở rộng vai ra ngoài cộng thêm theo độ (`0.0` .. `30.0`) lên lớp `.vrma` để hạn chế tay chạm vào váy xòe hoặc tay áo rộng trên một số model VRM. |
-| `GEHIHI_AVATAR_DIR` | Không | `<app_dir>/avatars` | Thư mục chứa các model 3D (`.vrm`, thư mục model PMX hoặc gói `.zip` chứa PMX) và thư mục con `animations/` (`.vrma`); tự động tạo nếu chưa có. **Lưu ý:** Thư mục `animations/` bắt buộc phải có `idle.vrma`. |
-| `GEHIHI_AVATAR_MODEL` | Tùy số lượng | *(trống)* | Tên model mặc định (tên file `.vrm`/`.zip`, tên thư mục PMX như `miku`, hoặc biến thể `pack/variant`; không hỗ trợ `.pmx` rời). Tự chọn nếu chỉ có 1 model; bắt buộc nếu có từ 2 model trở lên. |
-| `GEHIHI_VOICE_FX_PRESET` | Không | `off` | Preset biến đổi giọng anime thời gian thực (`off`, `anime_soft`, `anime_cute`, `anime_bright`, `custom`). |
+| `GEHIHI_VOICE_FX_PRESET` | Không | `off` | Preset biến đổi giọng nói thời gian thực (`off`, `anime_soft`, `anime_cute`, `anime_bright`, `custom`). |
 | `GEHIHI_VOICE_PITCH_SEMITONES` | Không | `0.0` | Dịch cao độ giọng theo nửa cung (`-12.0` .. `12.0`), không làm thay đổi tốc độ nói. |
-| `GEHIHI_VOICE_FORMANT_BRIGHTNESS` | Không | `0.0` | Tăng/giảm độ sáng và độ trong trẻo của giọng (`-1.0` .. `1.0`). |
-| `GEHIHI_VOICE_CHEST_CUT_DB` | Không | `0.0` | Cắt/tăng dải trầm giọng ngực ở ~180 Hz theo dB (`-12.0` .. `6.0`). |
-| `RUST_LOG` | Không | `info` + `debug` cho các crate/target nội bộ của workspace (`DEFAULT_LOG_FILTER` trong `apps/gehihi-wibu/src/main.rs`) | Bộ lọc mức log cho `tracing-subscriber`. |
+| `GEHIHI_VOICE_FORMANT_BRIGHTNESS` | Không | `0.0` | Tăng/giảm độ sáng giọng (`-1.0` .. `1.0`). |
+| `GEHIHI_VOICE_CHEST_CUT_DB` | Không | `0.0` | Cắt/tăng dải trầm giọng ở ~180 Hz theo dB (`-12.0` .. `6.0`). |
+| `RUST_LOG` | Không | `info` + `debug` cho các crate/target nội bộ của workspace (`DEFAULT_LOG_FILTER` trong `apps/gehihi-servant/src/main.rs`) | Bộ lọc mức log cho `tracing-subscriber`. |
 
-## Biến đổi giọng nói Anime thời gian thực (Voice FX)
+## Biến đổi giọng nói thời gian thực (Voice FX)
 
-Ứng dụng tích hợp bộ xử lý DSP thuần Rust (`crates/voice-audio/src/voice_fx.rs`) gồm **WSOLA pitch-shifting** (giữ nguyên tốc độ nói 1:1), **Catmull-Rom cubic resampling**, **RBJ Biquad EQ 3 băng tần**, và **soft limiter** ngay trên luồng phát 24 kHz (tương thích hoàn toàn với AEC3 và lip-sync).
+Ứng dụng tích hợp bộ xử lý DSP thuần Rust (`crates/voice-audio/src/voice_fx.rs`) gồm **WSOLA pitch-shifting** (giữ nguyên tốc độ nói 1:1), **Catmull-Rom cubic resampling**, **RBJ Biquad EQ 3 băng tần**, và **soft limiter** ngay trên luồng phát 24 kHz (mặc định tắt: `GEHIHI_VOICE_FX_PRESET=off`).
 
-- **Bật nhanh bằng preset trong `.env`:**
-  - `GEHIHI_VOICE_FX_PRESET=anime_soft`: Nhẹ nhàng, tự nhiên (`+1.8` semitones, brightness `0.25`, chest cut `-3.0 dB`).
-  - `GEHIHI_VOICE_FX_PRESET=anime_cute`: Ngọt ngào, dễ thương (`+2.8` semitones, brightness `0.45`, chest cut `-5.0 dB`).
-  - `GEHIHI_VOICE_FX_PRESET=anime_bright`: Sáng, năng động (`+3.6` semitones, brightness `0.65`, chest cut `-6.5 dB`).
-- **Tùy chỉnh chi tiết:** Dùng `GEHIHI_VOICE_FX_PRESET=custom` (hoặc đặt trực tiếp bất kỳ biến `GEHIHI_VOICE_PITCH_SEMITONES`, `GEHIHI_VOICE_FORMANT_BRIGHTNESS`, `GEHIHI_VOICE_CHEST_CUT_DB` nào). Đặt `GEHIHI_VOICE_FX_PRESET=off` để tắt hoàn toàn.
+- Có thể tùy chỉnh bằng `GEHIHI_VOICE_FX_PRESET=custom` kết hợp các biến `GEHIHI_VOICE_PITCH_SEMITONES`, `GEHIHI_VOICE_FORMANT_BRIGHTNESS`, `GEHIHI_VOICE_CHEST_CUT_DB`, hoặc dùng các preset có sẵn (`anime_soft`, `anime_cute`, `anime_bright`).

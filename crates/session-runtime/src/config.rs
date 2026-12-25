@@ -15,7 +15,7 @@ use voice_audio::voice_fx::{
 };
 
 pub const DEFAULT_VOICE: &str = "ja-jp-assistant-7";
-pub const DEFAULT_VOICE_FX_PRESET: &str = "anime_cute";
+pub const DEFAULT_VOICE_FX_PRESET: &str = "off";
 pub use tavily_client::DEFAULT_TAVILY_API_URL;
 
 fn default_true() -> bool {

@@ -1910,7 +1910,7 @@
                 json!({
                     "serverContent": {
                         "modelTurn": {
-                            "parts": [{ "text": "Đợi em xíu, em đang mở nè!" }]
+                            "parts": [{ "text": "Đang mở ứng dụng." }]
                         }
                     },
                     "toolCall": {
@@ -2829,7 +2829,7 @@
                     json!({
                         "serverContent": {
                             "modelTurn": {
-                                "parts": [{ "text": "Xong rồi nè!" }]
+                                "parts": [{ "text": "Đã hoàn tất." }]
                             },
                             "turnComplete": true
                         }

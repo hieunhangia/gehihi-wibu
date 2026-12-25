@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "gehihi-wibu-android"
+rootProject.name = "gehihi-servant-android"
 include(":uniffi-bindings", ":app")

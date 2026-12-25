@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace = "com.gehihiwibu.android.uniffi"
+    namespace = "com.gehihiservant.android.uniffi"
     compileSdk = 37
     buildToolsVersion = "37.0.0"
 

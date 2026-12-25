@@ -1,0 +1,774 @@
+use std::fmt;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+
+use agent_tools::CommonToolEnableConfig;
+use gemini_live::client::GeminiSessionConfig;
+use gemini_live::protocol::{MediaResolution, ThinkingLevel};
+use live_session::{
+    DEFAULT_MAX_TOOL_CALLS_PER_TURN, MAX_MAX_TOOL_CALLS_PER_TURN, MIN_MAX_TOOL_CALLS_PER_TURN,
+    SessionGuardConfig,
+};
+use vlm_client::{DEFAULT_VLM_TIMEOUT, GroundingProfile, VlmClient, VlmClientConfig};
+
+use crate::tools::{DesktopToolEnableConfig, DesktopToolsConfig};
+
+pub use gemini_live::DEFAULT_GEMINI_WS_URL;
+pub use tavily_client::DEFAULT_TAVILY_API_URL;
+
+#[derive(Clone)]
+pub struct AppConfig {
+    pub gemini_api_key: String,
+    pub gemini_voice: String,
+    pub tavily_api_key: Option<String>,
+    pub tavily_api_url: String,
+    pub gemini_thinking_level: Option<ThinkingLevel>,
+    pub gemini_media_resolution: Option<MediaResolution>,
+    pub vlm: Option<VlmClientConfig>,
+    pub enabled_tools: DesktopToolEnableConfig,
+    pub session_guard: SessionGuardConfig,
+}
+
+impl fmt::Debug for AppConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppConfig")
+            .field("gemini_api_key", &"[REDACTED]")
+            .field("gemini_voice", &self.gemini_voice)
+            .field(
+                "tavily_api_key",
+                &self.tavily_api_key.as_deref().map(|_| "[REDACTED]"),
+            )
+            .field("tavily_api_url", &self.tavily_api_url)
+            .field("gemini_thinking_level", &self.gemini_thinking_level)
+            .field("gemini_media_resolution", &self.gemini_media_resolution)
+            .field("vlm", &self.vlm)
+            .field("enabled_tools", &self.enabled_tools)
+            .field("session_guard", &self.session_guard)
+            .finish()
+    }
+}
+
+impl AppConfig {
+    /// Load configuration from process environment variables.
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Load configuration using a custom key-lookup function.
+    pub fn from_lookup<F>(lookup: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let get_trimmed = |key: &str| -> Option<String> {
+            lookup(key).and_then(|v| {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            })
+        };
+
+        let require = |key: &str| -> Result<String> {
+            get_trimmed(key).with_context(|| format!("missing or empty required env var {key}"))
+        };
+
+        let gemini_api_key = require("GEMINI_API_KEY")?;
+        let gemini_voice = require("GEMINI_VOICE")?;
+
+        let tavily_api_key = get_trimmed("TAVILY_API_KEY");
+        let tavily_api_url =
+            get_trimmed("TAVILY_API_URL").unwrap_or_else(|| DEFAULT_TAVILY_API_URL.to_string());
+
+        let gemini_thinking_level = match get_trimmed("GEMINI_THINKING_LEVEL") {
+            Some(raw) => {
+                let level = ThinkingLevel::parse_level(&raw).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "invalid GEMINI_THINKING_LEVEL value '{raw}': expected minimal, low, medium, or high"
+                    )
+                })?;
+                Some(level)
+            }
+            None => None,
+        };
+
+        let gemini_media_resolution = match get_trimmed("GEMINI_MEDIA_RESOLUTION") {
+            Some(raw) => MediaResolution::parse_setting(&raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid GEMINI_MEDIA_RESOLUTION value '{raw}': expected low, medium, high, or auto"
+                )
+            })?,
+            None => Some(MediaResolution::Medium),
+        };
+
+        let enabled_tools = DesktopToolEnableConfig {
+            common: CommonToolEnableConfig {
+                web_search: parse_bool_var(
+                    "TOOL_WEB_SEARCH_ENABLED",
+                    get_trimmed("TOOL_WEB_SEARCH_ENABLED"),
+                    true,
+                )?,
+                type_text: parse_bool_var(
+                    "TOOL_TYPE_TEXT_ENABLED",
+                    get_trimmed("TOOL_TYPE_TEXT_ENABLED"),
+                    true,
+                )?,
+                clipboard: parse_bool_var(
+                    "TOOL_CLIPBOARD_ENABLED",
+                    get_trimmed("TOOL_CLIPBOARD_ENABLED"),
+                    true,
+                )?,
+                wait: parse_bool_var("TOOL_WAIT_ENABLED", get_trimmed("TOOL_WAIT_ENABLED"), true)?,
+                click_screen: parse_bool_var(
+                    "TOOL_CLICK_SCREEN_ENABLED",
+                    get_trimmed("TOOL_CLICK_SCREEN_ENABLED"),
+                    true,
+                )?,
+                scroll_screen: parse_bool_var(
+                    "TOOL_SCROLL_SCREEN_ENABLED",
+                    get_trimmed("TOOL_SCROLL_SCREEN_ENABLED"),
+                    true,
+                )?,
+                drag_screen: parse_bool_var(
+                    "TOOL_DRAG_SCREEN_ENABLED",
+                    get_trimmed("TOOL_DRAG_SCREEN_ENABLED"),
+                    true,
+                )?,
+                system_control: parse_bool_var(
+                    "TOOL_SYSTEM_CONTROL_ENABLED",
+                    get_trimmed("TOOL_SYSTEM_CONTROL_ENABLED"),
+                    true,
+                )?,
+            },
+            press_hotkey: parse_bool_var(
+                "TOOL_PRESS_HOTKEY_ENABLED",
+                get_trimmed("TOOL_PRESS_HOTKEY_ENABLED"),
+                true,
+            )?,
+        };
+
+        let vlm_profile_raw = get_trimmed("VLM_PROFILE");
+        let vlm_base_url_raw = get_trimmed("VLM_BASE_URL");
+        let vlm_model_raw = get_trimmed("VLM_MODEL");
+        let vlm_api_key_raw = get_trimmed("VLM_API_KEY");
+        let vlm_timeout_ms_raw = get_trimmed("VLM_TIMEOUT_MS");
+
+        let any_vlm_set = vlm_profile_raw.is_some()
+            || vlm_base_url_raw.is_some()
+            || vlm_model_raw.is_some()
+            || vlm_api_key_raw.is_some()
+            || vlm_timeout_ms_raw.is_some();
+
+        let vlm = if any_vlm_set {
+            let profile_str =
+                vlm_profile_raw.context("missing or empty required env var VLM_PROFILE")?;
+            let profile = GroundingProfile::parse(&profile_str).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid VLM_PROFILE value '{profile_str}': expected lfm3-vl or holo3.1"
+                )
+            })?;
+
+            let base_url =
+                vlm_base_url_raw.context("missing or empty required env var VLM_BASE_URL")?;
+
+            let timeout = match vlm_timeout_ms_raw {
+                Some(raw) => {
+                    let ms: u64 = raw.parse().with_context(|| {
+                        format!("invalid VLM_TIMEOUT_MS value '{raw}': expected positive integer")
+                    })?;
+                    if ms == 0 {
+                        anyhow::bail!("invalid VLM_TIMEOUT_MS value '0': must be greater than zero");
+                    }
+                    Duration::from_millis(ms)
+                }
+                None => DEFAULT_VLM_TIMEOUT,
+            };
+
+            let vlm_cfg = VlmClientConfig {
+                profile,
+                base_url,
+                model: vlm_model_raw,
+                api_key: vlm_api_key_raw,
+                timeout,
+            };
+            let _ = VlmClient::new(vlm_cfg.clone())?;
+            Some(vlm_cfg)
+        } else {
+            None
+        };
+
+        let max_tool_calls_per_turn = match get_trimmed("AGENT_MAX_TOOL_CALLS_PER_TURN") {
+            Some(raw) => {
+                let value: usize = raw.parse().with_context(|| {
+                    format!(
+                        "invalid AGENT_MAX_TOOL_CALLS_PER_TURN value '{raw}': expected integer in {MIN_MAX_TOOL_CALLS_PER_TURN}..={MAX_MAX_TOOL_CALLS_PER_TURN}"
+                    )
+                })?;
+                if !(MIN_MAX_TOOL_CALLS_PER_TURN..=MAX_MAX_TOOL_CALLS_PER_TURN).contains(&value) {
+                    anyhow::bail!(
+                        "invalid AGENT_MAX_TOOL_CALLS_PER_TURN value '{value}': expected integer in {MIN_MAX_TOOL_CALLS_PER_TURN}..={MAX_MAX_TOOL_CALLS_PER_TURN}"
+                    );
+                }
+                value
+            }
+            None => DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+        };
+        let session_guard = SessionGuardConfig {
+            max_tool_calls_per_turn,
+            ..SessionGuardConfig::default()
+        };
+
+        Ok(Self {
+            gemini_api_key,
+            gemini_voice,
+            tavily_api_key,
+            tavily_api_url,
+            gemini_thinking_level,
+            gemini_media_resolution,
+            vlm,
+            enabled_tools,
+            session_guard,
+        })
+    }
+
+    /// Build a canonical [`session_runtime::CoreSessionConfig`] from this desktop config.
+    pub fn to_core_session_config(&self) -> session_runtime::CoreSessionConfig {
+        session_runtime::CoreSessionConfig {
+            gemini_api_key: self.gemini_api_key.clone(),
+            gemini_ws_url: Some(DEFAULT_GEMINI_WS_URL.to_string()),
+            voice: Some(self.gemini_voice.clone()),
+            thinking_level: self.gemini_thinking_level.map(|l| match l {
+                ThinkingLevel::Minimal => "minimal".to_string(),
+                ThinkingLevel::Low => "low".to_string(),
+                ThinkingLevel::Medium => "medium".to_string(),
+                ThinkingLevel::High => "high".to_string(),
+            }),
+            media_resolution: Some(match self.gemini_media_resolution {
+                Some(MediaResolution::Low) => "low".to_string(),
+                Some(MediaResolution::Medium) => "medium".to_string(),
+                Some(MediaResolution::High) => "high".to_string(),
+                None => "auto".to_string(),
+            }),
+            max_tool_calls_per_turn: Some(self.session_guard.max_tool_calls_per_turn),
+            enabled_tools: self.enabled_tools.common.clone(),
+            tavily_api_key: self.tavily_api_key.clone(),
+            tavily_api_url: Some(self.tavily_api_url.clone()),
+            vlm: self.vlm.clone(),
+            include_desktop_paste_hints: true,
+            ..session_runtime::CoreSessionConfig::default()
+        }
+    }
+
+    /// Build a `DesktopToolsConfig` from this application configuration.
+    pub fn to_desktop_tools_config(&self) -> DesktopToolsConfig {
+        let common = self
+            .to_core_session_config()
+            .to_common_tools_config()
+            .expect("AppConfig is already validated");
+        DesktopToolsConfig {
+            common,
+            press_hotkey: self.enabled_tools.press_hotkey,
+        }
+    }
+}
+
+impl From<&AppConfig> for GeminiSessionConfig {
+    fn from(cfg: &AppConfig) -> Self {
+        cfg.to_core_session_config()
+            .to_gemini_config()
+            .expect("AppConfig is already validated")
+    }
+}
+
+/// Parse a case-insensitive boolean string (`true`/`1`/`yes`/`on` or `false`/`0`/`no`/`off`).
+pub fn parse_bool_str(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Parse a boolean env var via `lookup`, logging a warning and returning `default` on invalid values.
+pub fn parse_bool_env_or_default<F>(name: &str, default: bool, lookup: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = lookup(name) else {
+        return default;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return default;
+    }
+    match parse_bool_str(trimmed) {
+        Some(val) => val,
+        None => {
+            tracing::warn!(
+                env = name,
+                value = trimmed,
+                default,
+                "Unrecognized boolean value for env var; using default"
+            );
+            default
+        }
+    }
+}
+
+fn parse_bool_var(name: &str, value: Option<String>, default: bool) -> Result<bool> {
+    let Some(raw) = value else {
+        return Ok(default);
+    };
+    parse_bool_str(&raw).with_context(|| format!("invalid boolean value '{raw}' for env var {name}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn map_lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn missing_or_blank_required_vars_fail_with_var_name() {
+        let err = AppConfig::from_lookup(map_lookup(&[("GEMINI_VOICE", "Aoede")])).unwrap_err();
+        assert!(err.to_string().contains("GEMINI_API_KEY"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "secret"),
+            ("GEMINI_VOICE", ""),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("GEMINI_VOICE"));
+    }
+
+    #[test]
+    fn defaults_and_whitespace_only_optional_vars() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "  secret-key  "),
+            ("GEMINI_VOICE", " Aoede "),
+            ("TAVILY_API_KEY", "\t\n"),
+            ("TAVILY_API_URL", " "),
+            ("GEMINI_THINKING_LEVEL", "   "),
+            ("GEMINI_MEDIA_RESOLUTION", "  "),
+        ]))
+        .unwrap();
+
+        assert_eq!(cfg.gemini_api_key, "secret-key");
+        assert_eq!(cfg.gemini_voice, "Aoede");
+        assert_eq!(cfg.tavily_api_key, None);
+        assert_eq!(cfg.tavily_api_url, DEFAULT_TAVILY_API_URL);
+        assert_eq!(cfg.gemini_thinking_level, None);
+        assert_eq!(cfg.gemini_media_resolution, Some(MediaResolution::Medium));
+    }
+
+    #[test]
+    fn overrides_work_and_removed_env_vars_are_ignored() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k1"),
+            ("GEMINI_VOICE", "v1"),
+            ("GEMINI_MODEL", "ignored-model"),
+            ("GEMINI_WS_URL", "wss://ignored.example/ws"),
+            ("GEMINI_LANGUAGE_CODE", "ja-JP"),
+            ("GEMINI_PROACTIVE_VIDEO", "false"),
+            ("GEMINI_SESSION_RESUMPTION", "false"),
+            ("GEMINI_GREET_ON_CONNECT", "false"),
+            ("TAVILY_API_KEY", "tvly-123"),
+            ("TAVILY_API_URL", "https://tavily.local/search"),
+            ("GEMINI_THINKING_LEVEL", " Medium "),
+            ("GEMINI_MEDIA_RESOLUTION", " High "),
+        ]))
+        .unwrap();
+
+        assert_eq!(cfg.tavily_api_key.as_deref(), Some("tvly-123"));
+        assert_eq!(cfg.tavily_api_url, "https://tavily.local/search");
+        assert_eq!(cfg.gemini_thinking_level, Some(ThinkingLevel::Medium));
+        assert_eq!(cfg.gemini_media_resolution, Some(MediaResolution::High));
+
+        let session_cfg = GeminiSessionConfig::from(&cfg);
+        assert_eq!(session_cfg.ws_url, DEFAULT_GEMINI_WS_URL);
+        assert_eq!(session_cfg.model, gemini_live::DEFAULT_GEMINI_MODEL);
+        assert_eq!(session_cfg.language_code, None);
+        assert!(session_cfg.proactive_video);
+        assert!(session_cfg.enable_session_resumption);
+
+        let auto_cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k1"),
+            ("GEMINI_VOICE", "v1"),
+            ("GEMINI_MEDIA_RESOLUTION", "auto"),
+        ]))
+        .unwrap();
+        assert_eq!(auto_cfg.gemini_media_resolution, None);
+        assert_eq!(GeminiSessionConfig::from(&auto_cfg).media_resolution, None);
+
+        let default_cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k1"),
+            ("GEMINI_VOICE", "v1"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            GeminiSessionConfig::from(&default_cfg).media_resolution,
+            Some(MediaResolution::Medium)
+        );
+    }
+
+    #[test]
+    fn invalid_thinking_level_and_media_resolution_error() {
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("GEMINI_THINKING_LEVEL", "ultra"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("GEMINI_THINKING_LEVEL"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("GEMINI_MEDIA_RESOLUTION", "4k"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("GEMINI_MEDIA_RESOLUTION"));
+        assert!(err.to_string().contains("expected low, medium, high, or auto"));
+
+        let auto_cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("GEMINI_MEDIA_RESOLUTION", " Auto "),
+        ]))
+        .unwrap();
+        assert_eq!(auto_cfg.gemini_media_resolution, None);
+    }
+
+    #[test]
+    fn debug_redacts_both_api_keys() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "super-secret-gemini-key"),
+            ("GEMINI_VOICE", "v"),
+            ("TAVILY_API_KEY", "super-secret-tavily-key"),
+        ]))
+        .unwrap();
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-gemini-key"));
+        assert!(!dbg.contains("super-secret-tavily-key"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("Some(\"[REDACTED]\")"));
+    }
+
+    #[test]
+    fn converts_to_gemini_session_config_and_redacts_secrets() {
+        use gemini_live::protocol::{
+            FunctionBehavior, FunctionDeclaration, SessionFunctionDeclaration,
+        };
+        use serde_json::json;
+
+        let app_cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "my-secret-api-key"),
+            ("GEMINI_VOICE", "Aoede"),
+            ("GEMINI_THINKING_LEVEL", "high"),
+            ("GEMINI_MEDIA_RESOLUTION", "low"),
+        ]))
+        .unwrap();
+
+        let mut session_cfg = GeminiSessionConfig::from(&app_cfg);
+        session_cfg.session_resumption_handle = Some("secret-handle-value".to_string());
+        session_cfg
+            .tool_declarations
+            .push(SessionFunctionDeclaration {
+                declaration: FunctionDeclaration {
+                    name: "search_web".to_string(),
+                    description: "desc".to_string(),
+                    parameters: json!({}),
+                },
+                behavior: FunctionBehavior::Blocking,
+            });
+
+        assert_eq!(session_cfg.ws_url, DEFAULT_GEMINI_WS_URL);
+        assert_eq!(session_cfg.model, gemini_live::DEFAULT_GEMINI_MODEL);
+        assert_eq!(session_cfg.api_key, "my-secret-api-key");
+        assert_eq!(session_cfg.language_code, None);
+        assert_eq!(session_cfg.thinking_level, Some(ThinkingLevel::High));
+        assert_eq!(session_cfg.media_resolution, Some(MediaResolution::Low));
+        assert!(session_cfg.proactive_video);
+        assert!(session_cfg.enable_session_resumption);
+
+        let dbg = format!("{session_cfg:?}");
+        assert!(!dbg.contains("my-secret-api-key"));
+        assert!(!dbg.contains("secret-handle-value"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("search_web"));
+    }
+
+    #[test]
+    fn default_enabled_tools_and_no_vlm() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROFILE", "  "),
+            ("VLM_BASE_URL", "\t"),
+            ("VLM_MODEL", ""),
+            ("VLM_API_KEY", " "),
+            ("VLM_TIMEOUT_MS", " "),
+        ]))
+        .unwrap();
+
+        assert!(cfg.vlm.is_none());
+        assert_eq!(cfg.enabled_tools, DesktopToolEnableConfig::default());
+
+        let desktop = cfg.to_desktop_tools_config();
+        assert!(desktop.common.vlm.is_none());
+        assert_eq!(desktop.common.enabled_tools, CommonToolEnableConfig::default());
+        assert!(desktop.press_hotkey);
+    }
+
+    #[test]
+    fn parses_all_tool_enable_toggles_and_rejects_invalid() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("TOOL_WEB_SEARCH_ENABLED", "false"),
+            ("TOOL_TYPE_TEXT_ENABLED", "0"),
+            ("TOOL_PRESS_HOTKEY_ENABLED", "no"),
+            ("TOOL_CLIPBOARD_ENABLED", "FALSE"),
+            ("TOOL_WAIT_ENABLED", "0"),
+            ("TOOL_CLICK_SCREEN_ENABLED", "off"),
+            ("TOOL_SCROLL_SCREEN_ENABLED", "no"),
+            ("TOOL_DRAG_SCREEN_ENABLED", "false"),
+            ("TOOL_SYSTEM_CONTROL_ENABLED", "0"),
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            cfg.enabled_tools,
+            DesktopToolEnableConfig {
+                common: CommonToolEnableConfig {
+                    web_search: false,
+                    type_text: false,
+                    clipboard: false,
+                    wait: false,
+                    click_screen: false,
+                    scroll_screen: false,
+                    drag_screen: false,
+                    system_control: false,
+                },
+                press_hotkey: false,
+            }
+        );
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("TOOL_SYSTEM_CONTROL_ENABLED", "maybe"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("TOOL_SYSTEM_CONTROL_ENABLED"));
+    }
+
+    #[test]
+    fn parses_vlm_lfm3_defaults_without_key_or_model_override() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "gemini-should-not-fallback"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROFILE", "lfm3-vl"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
+        ]))
+        .unwrap();
+
+        let vlm = cfg.vlm.expect("expected vlm config");
+        assert_eq!(vlm.profile, GroundingProfile::Lfm3Vl);
+        assert_eq!(vlm.base_url, "http://127.0.0.1:8080/v1");
+        assert_eq!(vlm.model, None);
+        assert_eq!(vlm.api_key, None);
+        assert_eq!(vlm.timeout, DEFAULT_VLM_TIMEOUT);
+    }
+
+    #[test]
+    fn parses_vlm_holo3_1_with_api_key_and_custom_options() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "gemini-key"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROFILE", "holo3.1"),
+            ("VLM_BASE_URL", "http://127.0.0.1:11434/v1"),
+            ("VLM_MODEL", "my-local-holo3.1"),
+            ("VLM_API_KEY", "holo-key"),
+            ("VLM_TIMEOUT_MS", "2500"),
+        ]))
+        .unwrap();
+
+        let vlm = cfg.vlm.as_ref().expect("expected vlm config");
+        assert_eq!(vlm.profile, GroundingProfile::Holo3_1);
+        assert_eq!(vlm.base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(vlm.model.as_deref(), Some("my-local-holo3.1"));
+        assert_eq!(vlm.api_key.as_deref(), Some("holo-key"));
+        assert_eq!(vlm.timeout, Duration::from_millis(2500));
+
+        let desktop = cfg.to_desktop_tools_config();
+        assert_eq!(
+            desktop.common.vlm.as_ref().and_then(|v| v.model.as_deref()),
+            Some("my-local-holo3.1")
+        );
+    }
+
+    #[test]
+    fn partial_or_invalid_vlm_config_errors() {
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("VLM_PROFILE"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROFILE", "lfm3-vl"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("VLM_BASE_URL"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROFILE", "qwen"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("VLM_PROFILE"));
+        assert!(err.to_string().contains("lfm3-vl"));
+        assert!(err.to_string().contains("holo3.1"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROFILE", "holo3.1"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
+            ("VLM_TIMEOUT_MS", "0"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("VLM_TIMEOUT_MS"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROFILE", "holo3.1"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
+            ("VLM_TIMEOUT_MS", "abc"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("VLM_TIMEOUT_MS"));
+
+        let err = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("VLM_PROFILE", "holo3.1"),
+            ("VLM_BASE_URL", "not-a-url"),
+        ]))
+        .unwrap_err();
+        assert!(err.to_string().contains("base_url"));
+    }
+
+    #[test]
+    fn debug_redacts_vlm_api_key() {
+        let cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "super-secret-gemini-key"),
+            ("GEMINI_VOICE", "v"),
+            ("TAVILY_API_KEY", "super-secret-tavily-key"),
+            ("VLM_PROFILE", "holo3.1"),
+            ("VLM_BASE_URL", "http://127.0.0.1:8080/v1"),
+            ("VLM_API_KEY", "super-secret-vlm-key"),
+        ]))
+        .unwrap();
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-gemini-key"));
+        assert!(!dbg.contains("super-secret-tavily-key"));
+        assert!(!dbg.contains("super-secret-vlm-key"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("session_guard"));
+    }
+
+    #[test]
+    fn session_guard_defaults_on_missing_or_blank() {
+        let cfg_missing = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+        ]))
+        .unwrap();
+        assert_eq!(cfg_missing.session_guard, SessionGuardConfig::default());
+        assert_eq!(
+            cfg_missing.session_guard.max_tool_calls_per_turn,
+            DEFAULT_MAX_TOOL_CALLS_PER_TURN
+        );
+
+        let cfg_empty = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("AGENT_MAX_TOOL_CALLS_PER_TURN", ""),
+        ]))
+        .unwrap();
+        assert_eq!(cfg_empty.session_guard, SessionGuardConfig::default());
+
+        let cfg_ws = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+            ("AGENT_MAX_TOOL_CALLS_PER_TURN", "   "),
+        ]))
+        .unwrap();
+        assert_eq!(cfg_ws.session_guard, SessionGuardConfig::default());
+    }
+
+    #[test]
+    fn session_guard_accepts_valid_overrides_and_boundaries() {
+        for (raw, expected) in [("1", 1), ("25", 25), ("500", 500)] {
+            let cfg = AppConfig::from_lookup(map_lookup(&[
+                ("GEMINI_API_KEY", "k"),
+                ("GEMINI_VOICE", "v"),
+                ("AGENT_MAX_TOOL_CALLS_PER_TURN", raw),
+            ]))
+            .unwrap();
+            assert_eq!(cfg.session_guard.max_tool_calls_per_turn, expected);
+        }
+    }
+
+    #[test]
+    fn session_guard_rejects_invalid_values() {
+        for raw in ["0", "501", "-1", "-5", "abc"] {
+            let err = AppConfig::from_lookup(map_lookup(&[
+                ("GEMINI_API_KEY", "k"),
+                ("GEMINI_VOICE", "v"),
+                ("AGENT_MAX_TOOL_CALLS_PER_TURN", raw),
+            ]))
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("AGENT_MAX_TOOL_CALLS_PER_TURN"),
+                "expected var name in error for '{raw}': {msg}"
+            );
+            assert!(
+                msg.contains("1..=500"),
+                "expected range 1..=500 in error for '{raw}': {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_enabled_tools_include_system_control() {
+        let defaults = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k"),
+            ("GEMINI_VOICE", "v"),
+        ]))
+        .unwrap();
+        assert!(defaults.enabled_tools.common.system_control);
+    }
+}

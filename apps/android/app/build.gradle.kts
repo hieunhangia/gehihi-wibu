@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace = "com.gehihiwibu.android"
+    namespace = "com.gehihiservant.android"
     compileSdk = 37
     buildToolsVersion = "37.0.0"
     ndkVersion = "30.0.16248370"
@@ -16,7 +16,7 @@ android {
         ?: listOf("arm64-v8a")
 
     defaultConfig {
-        applicationId = "com.gehihiwibu.android"
+        applicationId = "com.gehihiservant.android"
         minSdk = 30
         targetSdk = 37
         versionCode = 1

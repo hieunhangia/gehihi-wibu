@@ -18,7 +18,7 @@ use platform_desktop_common::cursor::{
 const HYPRLAND_IPC_TIMEOUT: Duration = Duration::from_millis(150);
 const MONITORS_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 const LAYERS_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
-const LAYER_NAMESPACE: &str = "gehihi-wibu";
+const LAYER_NAMESPACE: &str = "gehihi-servant";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HyprlandMonitor {
@@ -472,7 +472,7 @@ mod tests {
                 "levels": {
                     "1": [],
                     "3": [
-                        {"address": "0x3", "x": 1650, "y": 10, "w": 260, "h": 320, "namespace": "gehihi-wibu"}
+                        {"address": "0x3", "x": 1650, "y": 10, "w": 260, "h": 320, "namespace": "gehihi-servant"}
                     ]
                 }
             }

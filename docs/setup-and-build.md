@@ -38,7 +38,7 @@ cp .env.example .env
 cargo run
 ```
 
-Nhờ cấu hình `default-members = ["apps/gehihi-wibu"]`, lệnh `cargo run` tại thư mục gốc sẽ khởi chạy trực tiếp ứng dụng `gehihi-wibu`.
+Nhờ cấu hình `default-members = ["apps/gehihi-servant"]`, lệnh `cargo run` tại thư mục gốc sẽ khởi chạy trực tiếp ứng dụng `gehihi-servant`.
 
 Chạy kiểm tra mã nguồn và unit/integration test trên toàn bộ 15 crates của Cargo workspace 3 tầng (`crates/`, `platforms/`, `apps/`):
 
@@ -65,10 +65,10 @@ cargo check --target x86_64-pc-windows-msvc -p platform-windows -p platform-desk
 cargo build --release --locked
 ```
 
-- File đầu ra: `target/release/gehihi-wibu`
+- File đầu ra: `target/release/gehihi-servant`
 - **Cách chạy:** Đặt file `.env` cùng thư mục (hoặc tại thư mục làm việc hiện tại) rồi chạy:
   ```bash
-  ./gehihi-wibu
+  ./gehihi-servant
   ```
 - **Lưu ý:** Bản binary Linux vẫn liên kết động với các thư viện hệ thống chuẩn có sẵn trên desktop Linux như `pipewire`, `alsa`, `wayland`, `glibc`.
 
@@ -85,7 +85,7 @@ Tạo ra 1 file `.exe` duy nhất liên kết tĩnh CRT (không cần cài VC++ 
    ```bash
    RUSTFLAGS="-C target-feature=+crt-static" cargo xwin build --release --locked --target x86_64-pc-windows-msvc
    ```
-3. **File đầu ra:** `target/x86_64-pc-windows-msvc/release/gehihi-wibu.exe`
+3. **File đầu ra:** `target/x86_64-pc-windows-msvc/release/gehihi-servant.exe`
    - Chỉ cần copy đúng file `.exe` này kèm file `.env` đặt cùng thư mục trên máy Windows là mở chạy ngay, không hiện cửa sổ đen console.
 
 ---

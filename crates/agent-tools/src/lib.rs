@@ -1,5 +1,3 @@
-#[cfg(feature = "avatar")]
-pub mod avatar_state;
 pub mod click_screen;
 pub mod clipboard;
 pub mod drag_screen;

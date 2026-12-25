@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
-const APP_STATE_DIR: &str = "gehihi-wibu";
+const APP_STATE_DIR: &str = "gehihi-servant";
 const TOKEN_FILE_NAME: &str = "wayland_restore_token";
 
 pub fn default_restore_token_path() -> Option<PathBuf> {

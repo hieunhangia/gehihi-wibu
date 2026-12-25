@@ -2,31 +2,30 @@
 
 - **Giao tiếp giọng nói 2 chiều thời gian thực (Gemini 4 Live):**
   - Thu âm micro và phát âm thanh phản hồi độ trễ thấp, hỗ trợ ngắt lời tự nhiên (barge-in).
-  - **Chủ động chào hỏi theo khung giờ** ngay khi kết nối thành công lần đầu (và không chào lặp khi tự nối lại phiên qua Session Resumption).
+  - Giọng điệu trung lập, chuyên nghiệp, ngắn gọn và tập trung vào nghiệp vụ.
+  - **Chủ động chào ngắn gọn theo khung giờ** ngay khi kết nối thành công lần đầu (và không chào lặp khi tự nối lại phiên qua Session Resumption).
 - **Chia sẻ toàn màn hình trực tiếp:**
   - Gửi khung hình liên tục đúng chuẩn **1 FPS** (`1000 ms`) định dạng JPEG (kích thước tối đa `768 px`) để Gemini 4 Live xử lý chủ động (`proactiveVideo = true`); `live-session` giới hạn tốc độ tối đa 1 FPS và ưu tiên đi thẳng cho ảnh xác minh `post_action_frame` của tool.
   - Hỗ trợ native trên **Linux Wayland** (`xdg-desktop-portal` + `PipeWire`, tự động lưu và xoay vòng `restore_token` để chỉ cần cấp quyền 1 lần) và **Windows** (`xcap`).
 - **Xử lý âm thanh & Voice FX thuần Rust:**
   - Khử tiếng vọng WebRTC **AEC3 + lọc nhiễu NS + cân bằng âm lượng AGC2** qua `sonora` kết hợp `cpal` và `EchoGuard`, cho phép dùng loa ngoài mà không bị vọng tiếng và vẫn ngắt lời tự nhiên.
-  - Bộ biến đổi giọng anime thời gian thực (`Voice FX`) tích hợp ngay trên luồng phát 24 kHz.
-- **Lớp phủ trong suốt native (`wgpu` + `egui`):**
-  - Render trực tiếp bằng **`wgpu` + `egui` (`egui-wgpu` / `egui-winit`)**, kích thước cơ sở **`260×320`** với các mức phóng nhanh (`0.5x`, `1x`, `1.3x`, `1.6x`, `2x`) và bảng điều khiển HUD phong cách *Warm Porcelain* rõ nét.
+  - Bộ biến đổi giọng nói thời gian thực (`Voice FX`) tích hợp ngay trên luồng phát 24 kHz (mặc định tắt: `off`).
+- **Thanh công cụ nổi trong suốt native (`wgpu` + `egui`):**
+  - Render trực tiếp bằng **`wgpu` + `egui` (`egui-wgpu` / `egui-winit`)** dạng **một thanh ngang duy nhất** gồm trạng thái và toàn bộ nút điều khiển đứng cạnh nhau (không có hệ thống render 3D).
+  - Hai chế độ hiển thị: **Thường (`1x`, `510×50`)** và **Thu gọn (`0.5x`, `220×40`)**. Khung thông báo và khung nhập văn bản tự động mở rộng bên dưới thanh công cụ (hoặc phía trên khi neo ở góc dưới trên Wayland).
   - Hiển thị chính xác từng trạng thái của trợ lý: *Sẵn sàng*, *Kết nối...*, *Đang nghe*, *Suy nghĩ...*, *Đang xử lý*, *Đang nói*, *Tắt mic*, *Kết nối lại*, *Đang dừng*...
-- **Hệ thống hoạt ảnh 3D VRM 0.0 / 1.0, PMX 2.0 / 2.1 & `.vrma` (100% VRMA-driven):**
-  - Hỗ trợ song song **VRM 0.0 / 1.0 (`.vrm`)** và **MMD PMX 2.0 / 2.1 (`.pmx`)** dùng chung một thư viện hoạt ảnh **`.vrma`** (VRM Animation 1.0) qua bộ retarget chuẩn hóa **55 xương** (gồm 30 xương ngón tay & `Jaw`): **bắt buộc có `idle.vrma`**, hỗ trợ tùy chọn vòng lặp trạng thái (`listening.vrma`, `thinking.vrma`, `speaking.vrma`) và tự động nhận diện mọi clip hành động `.vrma` để Gemini Live chủ động kích hoạt.
-  - Kết hợp tầng phản xạ thời gian thực (ánh mắt & đầu/cổ dõi theo con trỏ chuột, chớp mắt, lip-sync 5 nguyên âm + `Jaw`, **10 cảm xúc khuôn mặt**, cử chỉ đầu) và vật lý **SpringBone có va chạm** (Sphere & Capsule colliders).
 - **Thích ứng luôn nổi (`Always-on-Top`) & không chiếm focus:**
   - **Không chiếm focus khi bấm nút HUD:** Cả hai backend đều mặc định không giành focus/kích hoạt (`WS_EX_NOACTIVATE` + `.with_active(false)` trên Windows; `KeyboardInteractivity::None` trên Wayland `wlr-layer-shell`), vì vậy bấm Mic, nút dừng tool (`CancelActiveTools`), đổi tỷ lệ hay đổi góc không làm mất focus của ứng dụng đang dùng. Ứng dụng chỉ bật focus bàn phím khi mở khung nhập văn bản.
   - **Windows:** Cửa sổ `winit` trong suốt luôn nổi trên cùng (`AlwaysOnTop`), bản release ẩn cửa sổ console đen.
-  - **Linux Wayland có `zwlr_layer_shell_v1` (KDE Plasma, Hyprland, Sway, COSMIC, River, LabWC...):** Tự động dùng **`smithay-client-toolkit`** (`wlr-layer-shell`, `Layer::Top`), tích hợp sẵn nút **`Góc`** (chuyển qua lại 4 góc màn hình), nút đổi tỷ lệ cửa sổ và nút **`×`** (đóng).
+  - **Linux Wayland có `zwlr_layer_shell_v1` (KDE Plasma, Hyprland, Sway, COSMIC, River, LabWC...):** Tự động dùng **`smithay-client-toolkit`** (`wlr-layer-shell`, `Layer::Top`), tích hợp sẵn nút **`Đổi góc`** (chuyển qua lại 4 góc màn hình), nút đổi chế độ (`1x`/`0.5x`) và nút **`×`** (đóng).
   - **Linux GNOME Wayland:** Tự động fallback về cửa sổ `winit` chuẩn luôn nổi mà không báo lỗi.
 - **Kiến trúc Plugin Tool mở rộng & an toàn thực thi:**
-  - Chuẩn hóa qua `Tool` trait và `ToolRegistry`, tuần tự hóa thao tác giao diện qua mutex dùng chung: ở chế độ nhanh (`GEMINI_THINKING_LEVEL` để trống/`minimal`), tool desktop/hành động dùng `BLOCKING` (không gửi `scheduling`) và `set_avatar_state` dùng `NON_BLOCKING` + `scheduling: SILENT`; ở chế độ suy nghĩ nền (`low`/`medium`/`high`), mọi tool được ép `NON_BLOCKING` và không gửi `scheduling`.
+  - Chuẩn hóa qua `Tool` trait và `ToolRegistry`, tuần tự hóa thao tác giao diện qua mutex dùng chung: ở chế độ nhanh (`GEMINI_THINKING_LEVEL` để trống/`minimal`), các tool hành động chạy `BLOCKING` (không gửi `scheduling`); ở chế độ suy nghĩ nền (`low`/`medium`/`high`), mọi tool được ép `NON_BLOCKING` và không gửi `scheduling`.
   - Xác minh trực quan sau thao tác (`agent-tools::verification`): đợi `450 ms` sau hành động, so sánh ảnh trước/sau bằng ngưỡng diff toàn cục `0.5%` / vùng ROI cục bộ `1.5%`, trả về `verified` (`true` / `false` / `null`), gắn `verification.frame_sent` khi gửi khung hình post-action, và đặt `ok: false` (kèm `action_dispatched: true`) khi `unchanged`.
-  - Bảo vệ bằng blacklist từ chối cứng **`DesktopToolPolicy`** (không có thẻ xác nhận tương tác trên HUD) và nút dừng khẩn **`CancelActiveTools`** hiển thị ngay trên status pill khi có tool đang chạy.
-  - Tích hợp sẵn các công cụ: `web_search` (tra cứu web qua Tavily API khi có `TAVILY_API_KEY`), `type_text`, `press_hotkey`, `clipboard`, `click_screen` / `drag_screen` (khi cấu hình VLM), `scroll_screen`, `system_control`, `wait`, và `set_avatar_state` (điều khiển biểu cảm, cử chỉ và `.vrma` clip ở lịch phản hồi `Silent`, không ngắt lời nói).
+  - Bảo vệ bằng blacklist từ chối cứng **`DesktopToolPolicy`** và nút dừng khẩn **`CancelActiveTools`** hiển thị ngay trên thanh công cụ khi có tool đang chạy.
+  - Tích hợp sẵn các công cụ: `web_search` (tra cứu web qua Tavily API khi có `TAVILY_API_KEY`), `type_text`, `press_hotkey`, `clipboard`, `click_screen` / `drag_screen` (khi cấu hình VLM), `scroll_screen`, `system_control`, và `wait`.
 - **Ứng dụng Android (API 30+ / Android 11+):**
-  - Giao tiếp giọng nói 2 chiều với Gemini Live (kèm Voice FX), chia sẻ màn hình liên tục và hiển thị trạng thái qua **floating pill overlay** luôn nổi (tự động ẩn tạm thời khi chụp ảnh màn hình).
+  - Giao tiếp giọng nói 2 chiều với Gemini Live, chia sẻ màn hình liên tục và hiển thị trạng thái qua **floating pill overlay** luôn nổi (tự động ẩn tạm thời khi chụp ảnh màn hình).
   - Điều khiển thiết bị qua **`AccessibilityService`** với công cụ riêng `device_control` (`open_app`, `list_apps`, `navigate`, `open_settings`, `inspect_ui`, `click_node`) và bộ công cụ dùng chung (`system_control`, `clipboard`, `type_text`, `scroll_screen`, `drag_screen`, `click_screen`, `wait`, `web_search`).
   - Hỗ trợ **VLM On-device Gemma 4 (`LiteRT-LM 0.21.0`)** để định vị giao diện trực tiếp trên điện thoại (WebView/Canvas/Game/icon không nhãn), tự động fallback backend GPU → CPU.
   - Kết nối lõi Rust qua **UniFFI 0.32** (`platforms/android-bridge` + Gradle module `:uniffi-bindings`), truyền thẳng byte ảnh thô (`Vec<u8>`) và đạt chuẩn căn chỉnh trang nhớ **16KB** cho Android 15+.

@@ -1,10 +1,10 @@
 # Keep minimal JNI context initializer called from Kotlin
--keep class com.gehihiwibu.android.bridge.NativeBridge {
+-keep class com.gehihiservant.android.bridge.NativeBridge {
     *;
 }
 
 # Preserve UniFFI generated bindings and JNA runtime
--keep class com.gehihiwibu.android.uniffi.** { *; }
+-keep class com.gehihiservant.android.uniffi.** { *; }
 -keep class com.sun.jna.** { *; }
 -keep class * extends com.sun.jna.Structure { *; }
 -keep class * implements com.sun.jna.Structure$ByValue { *; }
@@ -14,7 +14,7 @@
 -keep class * implements com.sun.jna.Callback { *; }
 
 # Preserve WorkManager worker constructor invoked via reflection
--keep class com.gehihiwibu.android.vlm.VlmModelDownloadWorker {
+-keep class com.gehihiservant.android.vlm.VlmModelDownloadWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
 

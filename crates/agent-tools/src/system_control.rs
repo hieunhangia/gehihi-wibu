@@ -478,7 +478,7 @@ mod tests {
         let mock = Arc::new(MockSystemControl {
             connectivity: Some(ConnectivityInfo {
                 wifi_enabled: Some(true),
-                wifi_ssid: Some("OtakuNet".to_string()),
+                wifi_ssid: Some("OfficeNet".to_string()),
                 bluetooth_enabled: Some(false),
                 mobile_data_enabled: Some(true),
                 airplane_mode: Some(false),
@@ -491,7 +491,7 @@ mod tests {
         assert_eq!(status.response["status"]["connectivity"]["wifi_enabled"], true);
         assert_eq!(
             status.response["status"]["connectivity"]["wifi_ssid"],
-            "OtakuNet"
+            "OfficeNet"
         );
         assert_eq!(
             status.response["status"]["connectivity"]["bluetooth_enabled"],

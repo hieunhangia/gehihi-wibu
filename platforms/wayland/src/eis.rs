@@ -14,7 +14,7 @@ use reis::tokio::EiConvertEventStream;
 
 use platform_ports::{NormalizedPoint, ScrollDirection};
 
-const EIS_CLIENT_NAME: &str = "gehihi-wibu";
+const EIS_CLIENT_NAME: &str = "gehihi-servant";
 
 /// Stream metadata returned by `RemoteDesktop.Start` / `ScreenCast.Start`.
 #[derive(Debug, Clone, PartialEq, Eq)]

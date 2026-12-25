@@ -1,4 +1,4 @@
-# Hướng dẫn Build & Sử dụng Android (`gehihi-wibu`)
+# Hướng dẫn Build & Sử dụng Android (`gehihi-servant`)
 
 Ứng dụng Android cho phép chạy trợ lý giọng nói Gemini Live trực tiếp trên điện thoại, kết nối với lõi Rust qua **UniFFI 0.32** (`platforms/android-bridge` + Gradle module `:uniffi-bindings`) và điều khiển thiết bị thông qua Dịch vụ trợ năng (`AccessibilityService`).
 

@@ -65,7 +65,7 @@ const DOUBLE_CLICK_GAP: Duration = Duration::from_millis(50);
 const DRAG_STEP_DELAY: Duration = Duration::from_millis(15);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(3);
 
-const APP_STATE_DIR: &str = "gehihi-wibu";
+const APP_STATE_DIR: &str = "gehihi-servant";
 const CONTROL_TOKEN_FILE_NAME: &str = "wayland_control_restore_token";
 
 fn is_wayland_env(xdg_session_type: Option<&str>, wayland_display: Option<&str>) -> bool {
