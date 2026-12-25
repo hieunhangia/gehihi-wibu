@@ -11,7 +11,11 @@
   - **Android NDK `30.0.16248370`**
   - **Gradle `9.9.4`**, **AGP `9.5.3`**, **Kotlin `2.5.0`**, **`litertlm-android:0.21.0`**, **JNA `5.17.0@aar`**
   - **Rust** + **`cargo-ndk`** (`cargo install cargo-ndk`)
-  - Targets Rust tương ứng (`aarch64-linux-android`, và `x86_64-linux-android` nếu dùng `--all-abis`)
+  - Targets Rust tương ứng:
+    ```bash
+    rustup target add aarch64-linux-android x86_64-linux-android
+    ```
+  - Biến môi trường tùy chọn: `ANDROID_HOME` (mặc định `$HOME/Android/Sdk`) và `ANDROID_NDK_HOME` (mặc định `$ANDROID_HOME/ndk/30.0.16248370`).
 
 ## Build APK
 
@@ -29,7 +33,14 @@ bash scripts/build-android-apk.sh --all-abis
 
 # Build lại nhanh phần Kotlin (bỏ qua compile Rust)
 bash scripts/build-android-apk.sh --skip-rust
+
+# Bỏ qua bước clippy / unit test / lint khi cần build nhanh
+bash scripts/build-android-apk.sh --skip-checks
 ```
+
+Đầu ra APK:
+- **Debug:** `apps/android/app/build/outputs/apk/debug/app-debug.apk` (tự ký debug, có thể cài thẳng bằng `adb`).
+- **Release:** `apps/android/app/build/outputs/apk/release/app-release-unsigned.apk` (cần ký bằng `apksigner` hoặc cấu hình `signingConfigs` trong Gradle trước khi cài lên thiết bị thật).
 
 Script tự động:
 1. Chạy `cargo clippy -p android-bridge --all-targets -- -D warnings` và `cargo test -p android-bridge`.

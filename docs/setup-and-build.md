@@ -87,3 +87,31 @@ Tạo ra 1 file `.exe` duy nhất liên kết tĩnh CRT (không cần cài VC++ 
    ```
 3. **File đầu ra:** `target/x86_64-pc-windows-msvc/release/gehihi-wibu.exe`
    - Chỉ cần copy đúng file `.exe` này kèm file `.env` đặt cùng thư mục trên máy Windows là mở chạy ngay, không hiện cửa sổ đen console.
+
+---
+
+## 4. Build Android APK
+
+Yêu cầu môi trường: **JDK 17**, **Android SDK 37**, **Android NDK `30.0.16248370`**, **`cargo-ndk`** (`cargo install cargo-ndk`) và Rust target `aarch64-linux-android` (thêm `x86_64-linux-android` nếu build cho emulator).
+
+```bash
+# Build APK Debug (mặc định ABI arm64-v8a)
+bash scripts/build-android-apk.sh
+
+# Build APK Release
+bash scripts/build-android-apk.sh --release
+
+# Build kèm ABI x86_64 cho máy ảo emulator
+bash scripts/build-android-apk.sh --all-abis
+
+# Build lại nhanh phần Kotlin/Gradle (bỏ qua bước compile Rust)
+bash scripts/build-android-apk.sh --skip-rust
+
+# Bỏ qua bước clippy / unit test / lint để build nhanh
+bash scripts/build-android-apk.sh --skip-checks
+```
+
+- **File đầu ra:**
+  - Debug: `apps/android/app/build/outputs/apk/debug/app-debug.apk` (tự ký debug, cài trực tiếp qua `adb install -r`)
+  - Release: `apps/android/app/build/outputs/apk/release/app-release-unsigned.apk` (cần ký bằng `apksigner` hoặc cấu hình `signingConfigs` trước khi cài lên máy thật)
+- Xem hướng dẫn chi tiết về kiến trúc **UniFFI 0.32**, kiểm tra căn chỉnh 16KB và 5 quyền Android tại [docs/android.md](android.md).
