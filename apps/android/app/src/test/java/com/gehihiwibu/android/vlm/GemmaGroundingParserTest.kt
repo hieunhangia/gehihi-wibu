@@ -189,4 +189,58 @@ class GemmaGroundingParserTest {
         assertNull(GemmaGroundingParser.parseGroundingResponse("I cannot see that element."))
         assertNull(GemmaGroundingParser.parseGroundingResponse("   "))
     }
+
+    @Test
+    fun allRegexPatterns_areAndroidIcuCompatible() {
+        val regexFields = GemmaGroundingParser::class.java.declaredFields
+            .filter { Regex::class.java.isAssignableFrom(it.type) }
+        assertTrue("Expected GemmaGroundingParser to declare Regex fields", regexFields.isNotEmpty())
+
+        for (field in regexFields) {
+            field.isAccessible = true
+            val regex = field.get(GemmaGroundingParser) as Regex
+            val pattern = regex.pattern
+            assertNoUnescapedIcuMetacharacters(field.name, pattern)
+        }
+    }
+
+    private fun assertNoUnescapedIcuMetacharacters(name: String, pattern: String) {
+        var i = 0
+        var inCharClass = false
+        while (i < pattern.length) {
+            val ch = pattern[i]
+            if (ch == '\\') {
+                i += 2
+                continue
+            }
+            if (inCharClass) {
+                when (ch) {
+                    ']' -> inCharClass = false
+                    '{', '}' -> throw AssertionError(
+                        "Regex '$name' contains unescaped '$ch' inside character class at index $i: $pattern"
+                    )
+                }
+            } else {
+                when (ch) {
+                    '[' -> inCharClass = true
+                    ']' -> throw AssertionError(
+                        "Regex '$name' contains unescaped ']' outside character class at index $i: $pattern"
+                    )
+                    '{' -> {
+                        val rest = pattern.substring(i)
+                        val quantifier = Regex("""^\{\d+(?:,\d*)?\}""").find(rest)
+                            ?: throw AssertionError(
+                                "Regex '$name' contains unescaped '{' outside quantifier at index $i: $pattern"
+                            )
+                        i += quantifier.value.length - 1
+                    }
+                    '}' -> throw AssertionError(
+                        "Regex '$name' contains unescaped '}' outside quantifier at index $i: $pattern"
+                    )
+                }
+            }
+            i++
+        }
+        assertTrue("Regex '$name' has unclosed character class: $pattern", !inCharClass)
+    }
 }

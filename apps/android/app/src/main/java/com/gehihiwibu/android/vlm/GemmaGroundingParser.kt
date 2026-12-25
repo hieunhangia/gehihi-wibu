@@ -16,14 +16,14 @@ object GemmaGroundingParser {
     )
     private val CODE_FENCE_REGEX = Regex("```(?:json)?\\s*([\\s\\S]*?)\\s*```", RegexOption.IGNORE_CASE)
     private val BOX_2D_PROSE_REGEX = Regex(
-        """"?box_2d"?\s*[:=]\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*]""",
+        """"?box_2d"?\s*[:=]\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]""",
         RegexOption.IGNORE_CASE
     )
     private val POINT_PROSE_REGEX = Regex(
-        """"?point"?\s*[:=]\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*]""",
+        """"?point"?\s*[:=]\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]""",
         RegexOption.IGNORE_CASE
     )
-    private val BARE_JSON_OBJECT_REGEX = Regex("""\{[^{}]*}""")
+    private val BARE_JSON_OBJECT_REGEX = Regex("""\{[^\{\}]*\}""")
 
     fun buildGroundingPrompt(target: String, context: String?): String {
         val cleanTarget = target.trim()
