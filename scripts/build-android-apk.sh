@@ -69,9 +69,16 @@ else
     echo "Skipping native Rust build (--skip-rust)."
 fi
 
+if [[ "${ALL_ABIS}" -eq 1 ]]; then
+    ANDROID_ABIS="arm64-v8a,x86_64"
+else
+    ANDROID_ABIS="arm64-v8a"
+fi
+
 if [[ "${RELEASE}" -eq 1 ]]; then
     GRADLE_TASK="assembleRelease"
     APK_REL_DIR="apps/android/app/build/outputs/apk/release"
+    rm -f "${REPO_ROOT}/${APK_REL_DIR}/app-release-unsigned.apk"
 else
     GRADLE_TASK="assembleDebug"
     APK_REL_DIR="apps/android/app/build/outputs/apk/debug"
@@ -79,22 +86,31 @@ fi
 
 if [[ "${SKIP_CHECKS}" -eq 0 ]]; then
     echo "Running Android unit tests and lint (testDebugUnitTest lintDebug)..."
-    "${REPO_ROOT}/apps/android/gradlew" -p "${REPO_ROOT}/apps/android" testDebugUnitTest lintDebug --no-daemon
+    "${REPO_ROOT}/apps/android/gradlew" -p "${REPO_ROOT}/apps/android" "-PandroidAbis=${ANDROID_ABIS}" testDebugUnitTest lintDebug --no-daemon
 else
     echo "Skipping Android checks (--skip-checks)."
 fi
 
-echo "Building Android APK (${GRADLE_TASK}) with ANDROID_HOME=${ANDROID_HOME}..."
-"${REPO_ROOT}/apps/android/gradlew" -p "${REPO_ROOT}/apps/android" "${GRADLE_TASK}" --no-daemon
+echo "Building Android APK (${GRADLE_TASK}, ABIs=${ANDROID_ABIS}) with ANDROID_HOME=${ANDROID_HOME}..."
+"${REPO_ROOT}/apps/android/gradlew" -p "${REPO_ROOT}/apps/android" "-PandroidAbis=${ANDROID_ABIS}" "${GRADLE_TASK}" --no-daemon
 
-APK_PATH="$(find "${REPO_ROOT}/${APK_REL_DIR}" -maxdepth 1 -name '*.apk' | sort | head -n 1)"
+if [[ "${RELEASE}" -eq 1 ]]; then
+    if [[ -f "${REPO_ROOT}/${APK_REL_DIR}/app-release.apk" ]]; then
+        APK_PATH="${REPO_ROOT}/${APK_REL_DIR}/app-release.apk"
+    else
+        APK_PATH="$(find "${REPO_ROOT}/${APK_REL_DIR}" -maxdepth 1 -name '*.apk' ! -name '*-unsigned.apk' | sort | head -n 1)"
+    fi
+else
+    APK_PATH="$(find "${REPO_ROOT}/${APK_REL_DIR}" -maxdepth 1 -name '*.apk' | sort | head -n 1)"
+fi
 if [[ -z "${APK_PATH}" ]]; then
-    echo "Error: APK build finished but no .apk found in ${REPO_ROOT}/${APK_REL_DIR}" >&2
+    echo "Error: APK build finished but no signed .apk found in ${REPO_ROOT}/${APK_REL_DIR}" >&2
     exit 1
 fi
 
+APK_SIZE="$(du -h "${APK_PATH}" | awk '{print $1}')"
 echo ""
-echo "APK built successfully:"
+echo "APK built successfully (${APK_SIZE}):"
 echo "  ${APK_PATH}"
 
 # Verify 16KB ELF LOAD alignment on every native library inside the APK (including libjnidispatch.so).
@@ -140,6 +156,20 @@ with zipfile.ZipFile(apk) as z:
 else
     echo "Warning: llvm-readelf not found under ${NDK_DIR}/toolchains/llvm/prebuilt/*/bin; skipping APK 16KB alignment check." >&2
 fi
+
+# Verify APK signature with apksigner (required for direct adb install).
+APKSIGNER_BIN=""
+if [[ -x "${ANDROID_HOME}/build-tools/37.0.0/apksigner" ]]; then
+    APKSIGNER_BIN="${ANDROID_HOME}/build-tools/37.0.0/apksigner"
+else
+    APKSIGNER_BIN="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner -type f -executable 2>/dev/null | sort -V | tail -n 1 || true)"
+fi
+if [[ -z "${APKSIGNER_BIN}" ]]; then
+    echo "Error: apksigner not found under ${ANDROID_HOME}/build-tools." >&2
+    exit 1
+fi
+"${APKSIGNER_BIN}" verify --print-certs "${APK_PATH}"
+echo "  Verified APK signature with apksigner (${APKSIGNER_BIN})"
 
 echo ""
 echo "Install via adb:"

@@ -139,6 +139,23 @@ fi
 OUT_DIR="${REPO_ROOT}/apps/android/app/src/main/jniLibs"
 mkdir -p "${OUT_DIR}"
 
+# Remove stale ABI directories from earlier builds not in BUILT_ABIS.
+for abi_dir in "${OUT_DIR}"/*; do
+    [[ -d "${abi_dir}" ]] || continue
+    abi_name="$(basename "${abi_dir}")"
+    keep_abi=0
+    for built_abi in "${BUILT_ABIS[@]}"; do
+        if [[ "${abi_name}" == "${built_abi}" ]]; then
+            keep_abi=1
+            break
+        fi
+    done
+    if [[ "${keep_abi}" -eq 0 ]]; then
+        echo "Removing stale jniLibs ABI directory: ${abi_dir}"
+        rm -rf "${abi_dir}"
+    fi
+done
+
 cd "${REPO_ROOT}"
 echo "Using ANDROID_NDK_HOME=${ANDROID_NDK_HOME}"
 echo "Building android-bridge into ${OUT_DIR}..."
@@ -155,9 +172,22 @@ fi
 
 BINDINGS_OUT="${REPO_ROOT}/apps/android/uniffi-bindings/src/main/java"
 mkdir -p "${BINDINGS_OUT}"
+BINDGEN_LIB="${OUT_DIR}/arm64-v8a/libandroid_bridge.so"
+if [[ "${RELEASE}" -eq 1 ]]; then
+    echo "Building unstripped host android-bridge library for UniFFI metadata extraction..."
+    cargo build --offline -p android-bridge --lib
+    if [[ -f "${REPO_ROOT}/target/debug/libandroid_bridge.so" ]]; then
+        BINDGEN_LIB="${REPO_ROOT}/target/debug/libandroid_bridge.so"
+    elif [[ -f "${REPO_ROOT}/target/debug/libandroid_bridge.dylib" ]]; then
+        BINDGEN_LIB="${REPO_ROOT}/target/debug/libandroid_bridge.dylib"
+    else
+        echo "Error: host libandroid_bridge library not found under ${REPO_ROOT}/target/debug" >&2
+        exit 1
+    fi
+fi
 echo "Generating UniFFI Kotlin bindings into ${BINDINGS_OUT}..."
 cargo run --offline -p android-bridge --features bindgen-cli --bin uniffi-bindgen -- generate \
-    --library "${OUT_DIR}/arm64-v8a/libandroid_bridge.so" \
+    --library "${BINDGEN_LIB}" \
     --language kotlin \
     --no-format \
     --config "${REPO_ROOT}/platforms/android-bridge/uniffi.toml" \

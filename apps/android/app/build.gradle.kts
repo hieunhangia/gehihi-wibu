@@ -8,6 +8,13 @@ android {
     buildToolsVersion = "37.0.0"
     ndkVersion = "30.0.16248370"
 
+    val requestedAbis = (project.findProperty("androidAbis") as? String)
+        ?.split(",")
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        ?.takeIf { it.isNotEmpty() }
+        ?: listOf("arm64-v8a")
+
     defaultConfig {
         applicationId = "com.gehihiwibu.android"
         minSdk = 30
@@ -16,11 +23,21 @@ android {
         versionName = "0.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            abiFilters += requestedAbis
+        }
+    }
+
+    androidResources {
+        localeFilters += listOf("vi", "en")
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -45,13 +62,23 @@ android {
         disable += setOf(
             "GradleDependency",
             "AndroidGradlePluginVersion",
-            "NewerVersionAvailable"
+            "NewerVersionAvailable",
+            "ChromeOsAbiSupport"
         )
     }
 
     packaging {
         jniLibs {
             useLegacyPackaging = false
+        }
+        resources {
+            excludes += setOf(
+                "DebugProbesKt.bin",
+                "META-INF/AL2.0",
+                "META-INF/LGPL2.1",
+                "META-INF/*.version",
+                "META-INF/androidx/**"
+            )
         }
     }
 }
