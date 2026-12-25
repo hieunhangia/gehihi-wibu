@@ -1,5 +1,14 @@
 package com.gehihiwibu.android.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -16,11 +25,17 @@ import com.gehihiwibu.android.databinding.ActivityVlmModelsBinding
 import com.gehihiwibu.android.databinding.ItemVlmModelBinding
 import com.gehihiwibu.android.vlm.DownloadState
 import com.gehihiwibu.android.vlm.InstalledVlmModel
+import com.gehihiwibu.android.vlm.LiteRtVlmGrounder
 import com.gehihiwibu.android.vlm.LocalVlmBackend
 import com.gehihiwibu.android.vlm.ModelDownloadProgress
+import com.gehihiwibu.android.vlm.VlmDiagnosticRecord
+import com.gehihiwibu.android.vlm.VlmDiagnosticsStore
 import com.gehihiwibu.android.vlm.VlmModelCatalog
 import com.gehihiwibu.android.vlm.VlmModelManager
 import com.gehihiwibu.android.vlm.VlmModelSpec
+import com.gehihiwibu.android.vlm.formatReport
+import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -51,7 +66,9 @@ class VlmModelsActivity : AppCompatActivity() {
         modelManager = VlmModelManager(this)
         bindBackendSelector()
         bindImportButton()
+        bindDiagnosticsCard()
         observeDownloads()
+        observeDiagnostics()
         renderModels()
     }
 
@@ -78,6 +95,115 @@ class VlmModelsActivity : AppCompatActivity() {
     private fun bindImportButton() {
         binding.btnImportModel.setOnClickListener {
             openModelLauncher.launch(arrayOf("*/*"))
+        }
+    }
+
+    private fun bindDiagnosticsCard() {
+        binding.btnCopyVlmLog.setOnClickListener {
+            val report = VlmDiagnosticsStore.latest.value?.formatReport() ?: return@setOnClickListener
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("VLM Diagnostic Log", report))
+            showFeedback(getString(R.string.msg_vlm_log_copied), isError = false)
+        }
+        binding.btnTestVlm.setOnClickListener {
+            runVlmSelfTest()
+        }
+    }
+
+    private fun observeDiagnostics() {
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                VlmDiagnosticsStore.latest.collect { record ->
+                    renderDiagnosticRecord(record)
+                }
+            }
+        }
+    }
+
+    private fun renderDiagnosticRecord(record: VlmDiagnosticRecord?) {
+        if (record == null) {
+            binding.textVlmDiagLog.text = getString(R.string.vlm_diag_empty_hint)
+            binding.btnCopyVlmLog.isEnabled = false
+        } else {
+            binding.textVlmDiagLog.text = record.formatReport()
+            binding.btnCopyVlmLog.isEnabled = true
+        }
+    }
+
+    private fun runVlmSelfTest() {
+        binding.btnTestVlm.isEnabled = false
+        binding.progressVlmTest.visibility = View.VISIBLE
+        showFeedback(getString(R.string.status_vlm_self_test_running), isError = false)
+
+        lifecycleScope.launch {
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val jpegBytes = createSelfTestJpeg()
+                    val grounder = LiteRtVlmGrounder(applicationContext)
+                    try {
+                        grounder.runSelfTest(
+                            target = "SAVE button",
+                            imageBytes = jpegBytes,
+                            mimeType = "image/jpeg",
+                            width = SELF_TEST_WIDTH,
+                            height = SELF_TEST_HEIGHT
+                        )
+                    } finally {
+                        grounder.unload()
+                    }
+                }
+                val hitSave = result.x in 0.62..0.94 && result.y in 0.61..0.86
+                val msg = if (hitSave) {
+                    getString(R.string.msg_vlm_self_test_pass, result.x, result.y)
+                } else {
+                    getString(R.string.msg_vlm_self_test_miss, result.x, result.y)
+                }
+                showFeedback(msg, isError = !hitSave)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                val detail = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                showFeedback(getString(R.string.err_vlm_self_test_failed, detail), isError = true)
+            } finally {
+                binding.progressVlmTest.visibility = View.GONE
+                binding.btnTestVlm.isEnabled = true
+            }
+        }
+    }
+
+    private fun createSelfTestJpeg(): ByteArray {
+        val bitmap = Bitmap.createBitmap(SELF_TEST_WIDTH, SELF_TEST_HEIGHT, Bitmap.Config.ARGB_8888)
+        try {
+            val canvas = Canvas(bitmap)
+            canvas.drawColor(Color.parseColor("#F5F5F5"))
+
+            val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+            val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = 32f
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                textAlign = Paint.Align.CENTER
+            }
+
+            // Red CANCEL button at top-left (40, 40, 220, 120)
+            fillPaint.color = Color.parseColor("#D32F2F")
+            val cancelRect = RectF(40f, 40f, 220f, 120f)
+            canvas.drawRoundRect(cancelRect, 12f, 12f, fillPaint)
+            val cancelBaseline = cancelRect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f
+            canvas.drawText("CANCEL", cancelRect.centerX(), cancelBaseline, textPaint)
+
+            // Blue SAVE button at bottom-right (400, 220, 600, 310)
+            fillPaint.color = Color.parseColor("#1976D2")
+            val saveRect = RectF(400f, 220f, 600f, 310f)
+            canvas.drawRoundRect(saveRect, 12f, 12f, fillPaint)
+            val saveBaseline = saveRect.centerY() - (textPaint.descent() + textPaint.ascent()) / 2f
+            canvas.drawText("SAVE", saveRect.centerX(), saveBaseline, textPaint)
+
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out)
+            return out.toByteArray()
+        } finally {
+            bitmap.recycle()
         }
     }
 
@@ -315,5 +441,10 @@ class VlmModelsActivity : AppCompatActivity() {
             )
         )
         binding.textVlmFeedback.text = message
+    }
+
+    companion object {
+        private const val SELF_TEST_WIDTH = 640
+        private const val SELF_TEST_HEIGHT = 360
     }
 }

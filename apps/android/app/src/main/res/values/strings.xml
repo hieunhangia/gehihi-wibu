@@ -91,6 +91,15 @@
     <string name="msg_vlm_import_success">Đã nhập thành công: %1$s</string>
     <string name="err_vlm_invalid_extension">File phải có đuôi .litertlm: %1$s</string>
     <string name="err_vlm_import_failed">Nhập file model thất bại.</string>
+    <string name="section_vlm_diagnostics">Chẩn đoán VLM &amp; Tự kiểm tra</string>
+    <string name="btn_vlm_self_test">Chạy thử VLM (ảnh mẫu)</string>
+    <string name="btn_vlm_copy_log">Sao chép log</string>
+    <string name="status_vlm_self_test_running">Đang chạy thử VLM...</string>
+    <string name="msg_vlm_log_copied">Đã sao chép log VLM vào clipboard.</string>
+    <string name="vlm_diag_empty_hint">Chưa có log VLM nào. Nhấn \"Chạy thử VLM (ảnh mẫu)\" hoặc chạy Agent để xem kết quả chi tiết.</string>
+    <string name="msg_vlm_self_test_pass">Tự kiểm tra thành công: (%1$.3f, %2$.3f) — trúng vùng nút SAVE.</string>
+    <string name="msg_vlm_self_test_miss">Tự kiểm tra có phản hồi nhưng lệch vùng nút SAVE: (%1$.3f, %2$.3f).</string>
+    <string name="err_vlm_self_test_failed">Chạy thử VLM thất bại: %1$s</string>
 
     <string name="section_session">Điều khiển phiên trợ lý</string>
     <string name="status_ready">Sẵn sàng khởi động trợ lý.</string>
