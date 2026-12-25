@@ -193,7 +193,7 @@ impl Tool for PressHotkeyTool {
                     } else {
                         drop(owned_guard);
                         outcome.with_observation(ToolObservation {
-                            mutates_desktop: true,
+                            mutates_ui: true,
                             screen_changed: None,
                             screen_fingerprint: None,
                         })
@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(
             outcome.observation,
             Some(ToolObservation {
-                mutates_desktop: true,
+                mutates_ui: true,
                 screen_changed: None,
                 screen_fingerprint: None,
             })
@@ -532,7 +532,7 @@ mod tests {
         assert_eq!(r_changed.response["verification"]["screen_changed"], true);
         assert!(r_changed.post_action_frame.is_some());
         let obs = r_changed.observation.unwrap();
-        assert!(obs.mutates_desktop);
+        assert!(obs.mutates_ui);
         assert_eq!(obs.screen_changed, Some(true));
         assert!(obs.screen_fingerprint.is_some());
         assert_eq!(snap_changed.call_count(), 2);
@@ -567,7 +567,7 @@ mod tests {
         assert_eq!(outcome.response["verification"]["status"], "unavailable");
         assert!(outcome.post_action_frame.is_none());
         let obs = outcome.observation.unwrap();
-        assert!(obs.mutates_desktop);
+        assert!(obs.mutates_ui);
         assert_eq!(obs.screen_changed, None);
 
         let before = make_test_jpeg_snapshot(64, 64, [10, 20, 30]);

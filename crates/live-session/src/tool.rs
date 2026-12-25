@@ -27,7 +27,7 @@ pub struct ToolVisualFrame {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ToolObservation {
-    pub mutates_desktop: bool,
+    pub mutates_ui: bool,
     pub screen_changed: Option<bool>,
     pub screen_fingerprint: Option<u64>,
 }
@@ -67,7 +67,7 @@ impl ToolOutcome {
         self
     }
 
-    /// Attach a structured desktop observation for loop and stagnation guardrails.
+    /// Attach a structured UI observation for loop and stagnation guardrails.
     pub fn with_observation(mut self, observation: ToolObservation) -> Self {
         self.observation = Some(observation);
         self

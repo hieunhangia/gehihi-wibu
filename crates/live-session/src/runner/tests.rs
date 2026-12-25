@@ -1,0 +1,3038 @@
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    use super::*;
+    use gemini_live::protocol::{FunctionDeclaration, ThinkingLevel};
+    use crate::tool::{BoxFuture, Tool, ToolOutcome};
+
+    fn test_session_config(ws_url: String) -> GeminiSessionConfig {
+        GeminiSessionConfig {
+            ws_url,
+            api_key: "super-secret-gemini-key".to_string(),
+            model: "gemini-4-live".to_string(),
+            voice: "Aoede".to_string(),
+            language_code: None,
+            system_instruction: String::new(),
+            tool_declarations: Vec::new(),
+            thinking_level: None,
+            media_resolution: None,
+            proactive_video: true,
+            enable_session_resumption: true,
+            session_resumption_handle: None,
+        }
+    }
+
+    async fn recv_event(rx: &mut mpsc::Receiver<SessionEvent>) -> SessionEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for SessionEvent")
+            .expect("SessionEvent channel closed unexpectedly")
+    }
+
+    struct MockTool {
+        name: &'static str,
+        busy_label: &'static str,
+        err_notice: &'static str,
+        fail: bool,
+        delay: Duration,
+        started_notify: Option<Arc<Notify>>,
+        cancelled_flag: Option<Arc<AtomicBool>>,
+    }
+
+    struct DropGuard(Arc<AtomicBool>);
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Tool for MockTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn declaration(&self) -> FunctionDeclaration {
+            FunctionDeclaration {
+                name: self.name.to_string(),
+                description: "mock tool".to_string(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            }
+        }
+
+        fn busy_status_text(&self) -> &str {
+            self.busy_label
+        }
+
+        fn error_notice_text(&self) -> &str {
+            self.err_notice
+        }
+
+        fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+            let fail = self.fail;
+            let delay = self.delay;
+            let started_notify = self.started_notify.clone();
+            let cancelled_flag = self.cancelled_flag.clone();
+            Box::pin(async move {
+                let guard = cancelled_flag.map(DropGuard);
+                if let Some(notify) = started_notify {
+                    notify.notify_one();
+                }
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                if let Some(g) = guard {
+                    std::mem::forget(g);
+                }
+                if fail {
+                    ToolOutcome::err("boom")
+                } else {
+                    ToolOutcome::ok(json!({ "ok": true }))
+                }
+            })
+        }
+    }
+
+    #[test]
+    fn video_mime_and_bytes_validation() {
+        assert_eq!(normalize_video_mime_type(" IMAGE/JPEG "), Some("image/jpeg"));
+        assert_eq!(normalize_video_mime_type("image/png"), Some("image/png"));
+        assert_eq!(normalize_video_mime_type("Image/WebP"), Some("image/webp"));
+        assert_eq!(normalize_video_mime_type("image/gif"), None);
+
+        assert_eq!(
+            validate_video_frame_bytes("image/jpeg", b"123"),
+            Ok("image/jpeg")
+        );
+        assert!(validate_video_frame_bytes("image/gif", b"123").is_err());
+        assert!(validate_video_frame_bytes("image/jpeg", b"").is_err());
+
+        let oversized = vec![0u8; MAX_VIDEO_FRAME_BYTES + 1];
+        assert!(validate_video_frame_bytes("image/jpeg", &oversized).is_err());
+    }
+
+    #[tokio::test]
+    async fn happy_path_end_to_end() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let setup: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(setup["setup"]["model"], "models/gemini-4-live");
+            assert_eq!(
+                setup["setup"]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]
+                    ["voiceName"],
+                "Puck"
+            );
+
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            let audio_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(
+                audio_msg["realtimeInput"]["audio"]["mimeType"],
+                "audio/pcm;rate=16000"
+            );
+
+            let video_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(video_msg["realtimeInput"]["video"]["mimeType"], "image/jpeg");
+
+            let end_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(end_msg["realtimeInput"]["audioStreamEnd"], true);
+
+            let text_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(text_msg["realtimeInput"]["text"], "Xin chào");
+
+            write
+                .send(Message::text(
+                    json!({
+                        "serverContent": {
+                            "inputTranscription": { "text": "Xin chào" },
+                            "outputTranscription": { "text": "Chào bạn" },
+                            "modelTurn": {
+                                "parts": [{
+                                    "inlineData": {
+                                        "mimeType": "audio/pcm;rate=24000",
+                                        "data": STANDARD.encode(b"\x01\x02")
+                                    }
+                                }]
+                            },
+                            "interrupted": true,
+                            "turnComplete": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            // Wait for client close
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let cfg = test_session_config(format!("ws://{addr}"));
+        let tools = Arc::new(ToolRegistry::new());
+        let (handle, mut rx, join) = spawn_session(
+            cfg,
+            tools,
+            StartSessionOptions {
+                voice_override: Some("  Puck  ".to_string()),
+                initial_screen_active: true,
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Ready {
+                model: "gemini-4-live".to_string(),
+                voice: "Puck".to_string(),
+                web_search_enabled: false,
+            }
+        );
+
+        assert!(handle.try_send_audio_pcm(Bytes::from_static(b"\x10\x20")));
+        // Invalid/oversized frames are ignored cleanly without tearing down session
+        assert!(handle.try_send_video_frame("image/gif", Bytes::from_static(b"bad")));
+        assert!(handle.try_send_video_frame(
+            "image/jpeg",
+            Bytes::from(vec![0u8; MAX_VIDEO_FRAME_BYTES + 1])
+        ));
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"jpeg-bytes")));
+        handle.send_audio_stream_end().await.unwrap();
+        handle.send_text("  Xin chào  ".to_string()).await.unwrap();
+
+        let mut saw_interrupted = false;
+        let mut saw_audio = false;
+        let mut saw_turn_complete = false;
+
+        for _ in 0..3 {
+            match recv_event(&mut rx).await {
+                SessionEvent::Interrupted => saw_interrupted = true,
+                SessionEvent::AudioOutput {
+                    mime_type,
+                    pcm_data,
+                } => {
+                    assert_eq!(mime_type, "audio/pcm;rate=24000");
+                    assert_eq!(pcm_data, Bytes::from_static(b"\x01\x02"));
+                    saw_audio = true;
+                }
+                SessionEvent::TurnComplete => saw_turn_complete = true,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(saw_interrupted && saw_audio && saw_turn_complete);
+
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_lifecycle_scheduling_failure_and_cancellation() {
+        for thinking_level in [None, Some(ThinkingLevel::Low)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let slow_started = Arc::new(Notify::new());
+            let slow_cancelled = Arc::new(AtomicBool::new(false));
+            let slow_started_srv = Arc::clone(&slow_started);
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = accept_async(stream).await.unwrap();
+                let (mut write, mut read) = ws.split();
+
+                let setup: Value =
+                    serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                let decls = setup["setup"]["tools"][0]["functionDeclarations"]
+                    .as_array()
+                    .unwrap();
+                let expected_behavior = if thinking_level.is_some() {
+                    "NON_BLOCKING"
+                } else {
+                    "BLOCKING"
+                };
+                assert!(decls.iter().all(|d| d["behavior"] == expected_behavior));
+                write
+                    .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                    .await
+                    .unwrap();
+
+                // 1. Success tool call
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCall": {
+                                "functionCalls": [{
+                                    "id": "c-ok",
+                                    "name": "ok_tool",
+                                    "args": {}
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let resp_ok: Value =
+                    serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(resp_ok["toolResponse"]["functionResponses"][0]["id"], "c-ok");
+                assert!(
+                    resp_ok["toolResponse"]["functionResponses"][0]
+                        .get("scheduling")
+                        .is_none()
+                );
+
+                // 2. Failing tool call
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCall": {
+                                "functionCalls": [{
+                                    "id": "c-fail",
+                                    "name": "fail_tool",
+                                    "args": {}
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let resp_fail: Value =
+                    serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(
+                    resp_fail["toolResponse"]["functionResponses"][0]["id"],
+                    "c-fail"
+                );
+                assert_eq!(
+                    resp_fail["toolResponse"]["functionResponses"][0]["response"]["error"],
+                    "boom"
+                );
+
+                // 3. Cancellable slow tool call
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCall": {
+                                "functionCalls": [{
+                                    "id": "c-slow",
+                                    "name": "slow_tool",
+                                    "args": {}
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                slow_started_srv.notified().await;
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCallCancellation": {
+                                "ids": ["c-slow"]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                while let Some(Ok(msg)) = read.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let mut cfg = test_session_config(format!("ws://{addr}"));
+            cfg.thinking_level = thinking_level;
+
+            let mut reg = ToolRegistry::new();
+            reg.register(MockTool {
+                name: "ok_tool",
+                busy_label: "Đang chạy ok_tool...",
+                err_notice: "err",
+                fail: false,
+                delay: Duration::ZERO,
+                started_notify: None,
+                cancelled_flag: None,
+            })
+            .unwrap();
+            reg.register(MockTool {
+                name: "fail_tool",
+                busy_label: "Đang chạy fail_tool...",
+                err_notice: "Lỗi công cụ!",
+                fail: true,
+                delay: Duration::ZERO,
+                started_notify: None,
+                cancelled_flag: None,
+            })
+            .unwrap();
+            reg.register(MockTool {
+                name: "slow_tool",
+                busy_label: "Đang chạy slow_tool...",
+                err_notice: "err",
+                fail: false,
+                delay: Duration::from_secs(10),
+                started_notify: Some(slow_started),
+                cancelled_flag: Some(Arc::clone(&slow_cancelled)),
+            })
+            .unwrap();
+
+            let (handle, mut rx, join) = spawn_session(
+                cfg,
+                Arc::new(reg),
+                StartSessionOptions {
+                    greet_on_connect: false,
+                    ..Default::default()
+                },
+            );
+
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::tool_running(
+                    "ok_tool",
+                    "Đang chạy ok_tool..."
+                ))
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::tool_running(
+                    "fail_tool",
+                    "Đang chạy fail_tool..."
+                ))
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::ToolError {
+                    tool: "fail_tool".to_string(),
+                    message: "Lỗi công cụ!".to_string(),
+                }
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::tool_running(
+                    "slow_tool",
+                    "Đang chạy slow_tool..."
+                ))
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(slow_cancelled.load(Ordering::SeqCst));
+
+            handle.request_stop();
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn screen_state_change_sends_context_update_and_deduplicates() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(Notify::new());
+        let done_srv = Arc::clone(&done);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            let ctx_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            let inst = ctx_msg["contextUpdate"]["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(inst.contains("ĐANG TẮT"));
+
+            let text_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(text_msg["realtimeInput"]["text"], "after-dedup");
+            done_srv.notify_one();
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let cfg = test_session_config(format!("ws://{addr}"));
+        let (handle, mut rx, join) = spawn_session(
+            cfg,
+            Arc::new(ToolRegistry::new()),
+            StartSessionOptions {
+                voice_override: None,
+                initial_screen_active: true,
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+        // Duplicate `true` is ignored; `false` sends contextUpdate; duplicate `false` is ignored
+        handle.send_screen_state(true).await.unwrap();
+        handle.send_screen_state(false).await.unwrap();
+        handle.send_screen_state(false).await.unwrap();
+        handle.send_text("after-dedup".to_string()).await.unwrap();
+
+        done.notified().await;
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_resumption_on_go_away_and_unexpected_close_and_disabled_go_away() {
+        // 1. GoAway with resumption enabled -> reconnects with handle and delivers text on conn #2
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(Notify::new());
+            let done_srv = Arc::clone(&done);
+
+            let server = tokio::spawn(async move {
+                // Connection 1
+                let (s1, _) = listener.accept().await.unwrap();
+                let ws1 = accept_async(s1).await.unwrap();
+                let (mut w1, mut r1) = ws1.split();
+                let _setup1 = r1.next().await.unwrap().unwrap();
+                w1.send(Message::text(
+                    json!({
+                        "setupComplete": {},
+                        "sessionResumptionUpdate": {
+                            "newHandle": "resume-token-1",
+                            "resumable": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+                w1.send(Message::text(
+                    json!({ "goAway": { "timeLeft": "5s" } }).to_string(),
+                ))
+                .await
+                .unwrap();
+
+                // Connection 2
+                let (s2, _) = listener.accept().await.unwrap();
+                let ws2 = accept_async(s2).await.unwrap();
+                let (mut w2, mut r2) = ws2.split();
+                let setup2: Value =
+                    serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(
+                    setup2["setup"]["sessionResumption"]["handle"],
+                    "resume-token-1"
+                );
+                w2.send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                    .await
+                    .unwrap();
+
+                let text_msg: Value =
+                    serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(text_msg["realtimeInput"]["text"], "on-conn-2");
+                done_srv.notify_one();
+
+                while let Some(Ok(msg)) = r2.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let cfg = test_session_config(format!("ws://{addr}"));
+            let (handle, mut rx, join) = spawn_session(
+                cfg,
+                Arc::new(ToolRegistry::new()),
+                StartSessionOptions {
+                    greet_on_connect: false,
+                    ..Default::default()
+                },
+            );
+
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::reconnecting())
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+
+            handle.send_text("on-conn-2".to_string()).await.unwrap();
+            done.notified().await;
+            handle.request_stop();
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+
+        // 2. Unexpected upstream close -> reconnects with handle
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(Notify::new());
+            let done_srv = Arc::clone(&done);
+
+            let server = tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.unwrap();
+                let ws1 = accept_async(s1).await.unwrap();
+                let (mut w1, mut r1) = ws1.split();
+                let _setup1 = r1.next().await.unwrap().unwrap();
+                w1.send(Message::text(
+                    json!({
+                        "setupComplete": {},
+                        "sessionResumptionUpdate": {
+                            "newHandle": "resume-token-2",
+                            "resumable": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+                w1.send(Message::Close(None)).await.unwrap();
+
+                let (s2, _) = listener.accept().await.unwrap();
+                let ws2 = accept_async(s2).await.unwrap();
+                let (mut w2, mut r2) = ws2.split();
+                let setup2: Value =
+                    serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(
+                    setup2["setup"]["sessionResumption"]["handle"],
+                    "resume-token-2"
+                );
+                w2.send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                    .await
+                    .unwrap();
+
+                let text_msg: Value =
+                    serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(text_msg["realtimeInput"]["text"], "after-drop");
+                done_srv.notify_one();
+
+                while let Some(Ok(msg)) = r2.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let cfg = test_session_config(format!("ws://{addr}"));
+            let (handle, mut rx, join) = spawn_session(
+                cfg,
+                Arc::new(ToolRegistry::new()),
+                StartSessionOptions {
+                    greet_on_connect: false,
+                    ..Default::default()
+                },
+            );
+
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::reconnecting())
+            );
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+
+            handle.send_text("after-drop".to_string()).await.unwrap();
+            done.notified().await;
+            handle.request_stop();
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+
+        // 3. GoAway forwarded when resumption is disabled
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (s, _) = listener.accept().await.unwrap();
+                let ws = accept_async(s).await.unwrap();
+                let (mut w, mut r) = ws.split();
+                let _setup = r.next().await.unwrap().unwrap();
+                w.send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                    .await
+                    .unwrap();
+                w.send(Message::text(
+                    json!({ "goAway": { "timeLeft": "3s" } }).to_string(),
+                ))
+                .await
+                .unwrap();
+
+                while let Some(Ok(msg)) = r.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let mut cfg = test_session_config(format!("ws://{addr}"));
+            cfg.enable_session_resumption = false;
+            let (handle, mut rx, join) = spawn_session(
+                cfg,
+                Arc::new(ToolRegistry::new()),
+                StartSessionOptions {
+                    greet_on_connect: false,
+                    ..Default::default()
+                },
+            );
+
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::GoAway {
+                    time_left: Some("3s".to_string()),
+                }
+            );
+
+            handle.request_stop();
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn early_stop_during_pending_connect_and_handshake_failure() {
+        // 1. Early stop during pending connect emits Stopped without Error
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = accept_async(stream).await.unwrap();
+                let (_w, mut r) = ws.split();
+                // Read setup but never send setupComplete; wait for client disconnect
+                while let Some(Ok(_)) = r.next().await {}
+            });
+
+            let cfg = test_session_config(format!("ws://{addr}"));
+            let (handle, mut rx, join) =
+                spawn_session(cfg, Arc::new(ToolRegistry::new()), StartSessionOptions::default());
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            handle.request_stop();
+
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+
+        // 2. Upstream handshake failure emits Error (without leaking API key) followed by Stopped
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = accept_async(stream).await.unwrap();
+                let (mut w, mut r) = ws.split();
+                let _setup = r.next().await.unwrap().unwrap();
+                w.send(Message::Close(Some(CloseFrame {
+                    code: CloseCode::Policy,
+                    reason: "invalid api key".into(),
+                })))
+                .await
+                .unwrap();
+            });
+
+            let cfg = test_session_config(format!("ws://{addr}"));
+            let api_key = cfg.api_key.clone();
+            let (_handle, mut rx, join) =
+                spawn_session(cfg, Arc::new(ToolRegistry::new()), StartSessionOptions::default());
+
+            match recv_event(&mut rx).await {
+                SessionEvent::Error { message } => {
+                    assert!(!message.contains(&api_key));
+                    assert!(message.contains("Không thể kết nối"));
+                }
+                other => panic!("expected Error event, got {other:?}"),
+            }
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn proactive_greeting_sent_on_initial_connect_and_skipped_on_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(Notify::new());
+        let done_srv = Arc::clone(&done);
+
+        let server = tokio::spawn(async move {
+            // Connection 1
+            let (s1, _) = listener.accept().await.unwrap();
+            let ws1 = accept_async(s1).await.unwrap();
+            let (mut w1, mut r1) = ws1.split();
+            let _setup1 = r1.next().await.unwrap().unwrap();
+            w1.send(Message::text(
+                json!({
+                    "setupComplete": {},
+                    "sessionResumptionUpdate": {
+                        "newHandle": "resume-greet-1",
+                        "resumable": true
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let greet_msg: Value =
+                serde_json::from_str(r1.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(greet_msg["realtimeInput"]["text"], INITIAL_GREETING_TRIGGER);
+
+            w1.send(Message::text(
+                json!({
+                    "serverContent": {
+                        "outputTranscription": { "text": "Chào buổi trưa bạn!" },
+                        "modelTurn": {
+                            "parts": [{
+                                "inlineData": {
+                                    "mimeType": "audio/pcm;rate=24000",
+                                    "data": STANDARD.encode(b"\x03\x04")
+                                }
+                            }]
+                        },
+                        "turnComplete": true
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            w1.send(Message::text(
+                json!({ "goAway": { "timeLeft": "5s" } }).to_string(),
+            ))
+            .await
+            .unwrap();
+
+            // Connection 2
+            let (s2, _) = listener.accept().await.unwrap();
+            let ws2 = accept_async(s2).await.unwrap();
+            let (mut w2, mut r2) = ws2.split();
+            let setup2: Value =
+                serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                setup2["setup"]["sessionResumption"]["handle"],
+                "resume-greet-1"
+            );
+            w2.send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            let text_msg: Value =
+                serde_json::from_str(r2.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(text_msg["realtimeInput"]["text"], "Sau khi kết nối lại");
+            done_srv.notify_one();
+
+            while let Some(Ok(msg)) = r2.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let cfg = test_session_config(format!("ws://{addr}"));
+        let (handle, mut rx, join) = spawn_session(
+            cfg,
+            Arc::new(ToolRegistry::new()),
+            StartSessionOptions {
+                greet_on_connect: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+        let mut saw_audio = false;
+        let mut saw_turn_complete = false;
+        for _ in 0..2 {
+            match recv_event(&mut rx).await {
+                SessionEvent::AudioOutput {
+                    mime_type,
+                    pcm_data,
+                } => {
+                    assert_eq!(mime_type, "audio/pcm;rate=24000");
+                    assert_eq!(pcm_data, Bytes::from_static(b"\x03\x04"));
+                    saw_audio = true;
+                }
+                SessionEvent::TurnComplete => saw_turn_complete = true,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(saw_audio && saw_turn_complete);
+
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::reconnecting())
+        );
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        handle
+            .send_text("Sau khi kết nối lại".to_string())
+            .await
+            .unwrap();
+        done.notified().await;
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_tool_executes_without_busy_activity_or_tool_error() {
+        use gemini_live::protocol::FunctionResponseScheduling;
+        use tokio::sync::broadcast;
+
+        const SILENT_STATE_TOOL_NAME: &str = "silent_state";
+
+        struct MockSilentTool {
+            tx: broadcast::Sender<String>,
+        }
+
+        impl Tool for MockSilentTool {
+            fn name(&self) -> &'static str {
+                SILENT_STATE_TOOL_NAME
+            }
+
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: SILENT_STATE_TOOL_NAME.to_string(),
+                    description: "mock silent state tool".to_string(),
+                    parameters: json!({
+                        "type": "object",
+                        "properties": {
+                            "mode": { "type": "string" }
+                        },
+                        "required": ["mode"]
+                    }),
+                }
+            }
+
+            fn response_scheduling(&self) -> FunctionResponseScheduling {
+                FunctionResponseScheduling::Silent
+            }
+
+            fn reports_busy_activity(&self) -> bool {
+                false
+            }
+
+            fn execute<'a>(&'a self, args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async move {
+                    match args.get("mode").and_then(Value::as_str) {
+                        Some("happy") => {
+                            let _ = self.tx.send("happy".to_string());
+                            ToolOutcome::ok(json!({ "ok": true }))
+                        }
+                        other => ToolOutcome::err(format!("invalid mode: {other:?}")),
+                    }
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            // 1. Valid silent tool call
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{
+                                "id": "s-ok",
+                                "name": SILENT_STATE_TOOL_NAME,
+                                "args": { "mode": "happy" }
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            let resp_ok: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(resp_ok["toolResponse"]["functionResponses"][0]["id"], "s-ok");
+            assert_eq!(
+                resp_ok["toolResponse"]["functionResponses"][0]["scheduling"],
+                "SILENT"
+            );
+            assert_eq!(
+                resp_ok["toolResponse"]["functionResponses"][0]["response"]["ok"],
+                true
+            );
+
+            // 2. Failing silent tool call (invalid mode)
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{
+                                "id": "s-fail",
+                                "name": SILENT_STATE_TOOL_NAME,
+                                "args": { "mode": "unknown_mood" }
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            let resp_fail: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(
+                resp_fail["toolResponse"]["functionResponses"][0]["id"],
+                "s-fail"
+            );
+            assert_eq!(
+                resp_fail["toolResponse"]["functionResponses"][0]["scheduling"],
+                "SILENT"
+            );
+            assert!(
+                resp_fail["toolResponse"]["functionResponses"][0]["response"]
+                    .get("error")
+                    .is_some()
+            );
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let cfg = test_session_config(format!("ws://{addr}"));
+        let (state_tx, mut state_rx) = broadcast::channel(8);
+        let mut reg = ToolRegistry::new();
+        reg.register(MockSilentTool { tx: state_tx }).unwrap();
+
+        assert_eq!(
+            reg.resolve_scheduling(SILENT_STATE_TOOL_NAME, None),
+            Some(FunctionResponseScheduling::Silent)
+        );
+
+        let (handle, mut rx, join) = spawn_session(
+            cfg,
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+        // Wait until state_rx receives the valid event, then give failure response time to flush.
+        let mode = tokio::time::timeout(Duration::from_secs(2), state_rx.recv())
+            .await
+            .expect("timed out waiting for silent state event")
+            .expect("state_rx closed");
+        assert_eq!(mode, "happy");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        handle.request_stop();
+        // Next event must be Stopped: zero Activity(ToolRunning) and zero ToolError emitted.
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Stopped,
+            "silent tool must not emit Activity or ToolError"
+        );
+
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_action_frame_ordering_and_screen_active_privacy() {
+        struct VisualTool {
+            name: &'static str,
+            mime_type: &'static str,
+            frame: Bytes,
+        }
+
+        impl Tool for VisualTool {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: self.name.to_string(),
+                    description: "visual tool".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                let mime = self.mime_type;
+                let frame = self.frame.clone();
+                Box::pin(async move {
+                    ToolOutcome::ok(json!({ "ok": true })).with_post_action_frame(mime, frame)
+                })
+            }
+        }
+
+        // Case 1: screen_active == true -> frame sent strictly before toolResponse
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = accept_async(stream).await.unwrap();
+                let (mut write, mut read) = ws.split();
+
+                let _setup = read.next().await.unwrap().unwrap();
+                write
+                    .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                    .await
+                    .unwrap();
+
+                // 1. Valid frame
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCall": {
+                                "functionCalls": [{
+                                    "id": "v-1",
+                                    "name": "valid_visual",
+                                    "args": {}
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let first: Value =
+                    serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(first["realtimeInput"]["video"]["mimeType"], "image/jpeg");
+                assert_eq!(
+                    first["realtimeInput"]["video"]["data"],
+                    STANDARD.encode(b"post-frame")
+                );
+
+                let second: Value =
+                    serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(second["toolResponse"]["functionResponses"][0]["id"], "v-1");
+
+                // 2. Invalid MIME frame -> skipped cleanly, toolResponse still arrives
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCall": {
+                                "functionCalls": [{
+                                    "id": "v-bad",
+                                    "name": "bad_visual",
+                                    "args": {}
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let bad_resp: Value =
+                    serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(
+                    bad_resp["toolResponse"]["functionResponses"][0]["id"],
+                    "v-bad"
+                );
+
+                // 3. Oversized frame -> skipped cleanly, toolResponse still arrives
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCall": {
+                                "functionCalls": [{
+                                    "id": "v-big",
+                                    "name": "big_visual",
+                                    "args": {}
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let big_resp: Value =
+                    serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(
+                    big_resp["toolResponse"]["functionResponses"][0]["id"],
+                    "v-big"
+                );
+
+                while let Some(Ok(msg)) = read.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let mut reg = ToolRegistry::new();
+            reg.register(VisualTool {
+                name: "valid_visual",
+                mime_type: "IMAGE/JPEG",
+                frame: Bytes::from_static(b"post-frame"),
+            })
+            .unwrap();
+            reg.register(VisualTool {
+                name: "bad_visual",
+                mime_type: "image/gif",
+                frame: Bytes::from_static(b"bad"),
+            })
+            .unwrap();
+            reg.register(VisualTool {
+                name: "big_visual",
+                mime_type: "image/jpeg",
+                frame: Bytes::from(vec![0u8; MAX_VIDEO_FRAME_BYTES + 1]),
+            })
+            .unwrap();
+
+            let (handle, mut rx, join) = spawn_session(
+                test_session_config(format!("ws://{addr}")),
+                Arc::new(reg),
+                StartSessionOptions {
+                    initial_screen_active: true,
+                    greet_on_connect: false,
+                    ..Default::default()
+                },
+            );
+
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+            for _ in 0..3 {
+                assert!(matches!(
+                    recv_event(&mut rx).await,
+                    SessionEvent::Activity(_)
+                ));
+                assert_eq!(
+                    recv_event(&mut rx).await,
+                    SessionEvent::Activity(ServerActivity::idle())
+                );
+            }
+
+            handle.request_stop();
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+
+        // Case 2: screen_active == false -> frame suppressed, toolResponse still sent
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let ws = accept_async(stream).await.unwrap();
+                let (mut write, mut read) = ws.split();
+
+                let _setup = read.next().await.unwrap().unwrap();
+                write
+                    .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                    .await
+                    .unwrap();
+
+                write
+                    .send(Message::text(
+                        json!({
+                            "toolCall": {
+                                "functionCalls": [{
+                                    "id": "v-off",
+                                    "name": "valid_visual",
+                                    "args": {}
+                                }]
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .await
+                    .unwrap();
+
+                let msg: Value =
+                    serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert!(msg.get("realtimeInput").is_none());
+                assert_eq!(msg["toolResponse"]["functionResponses"][0]["id"], "v-off");
+
+                while let Some(Ok(msg)) = read.next().await {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                }
+            });
+
+            let mut reg = ToolRegistry::new();
+            reg.register(VisualTool {
+                name: "valid_visual",
+                mime_type: "image/jpeg",
+                frame: Bytes::from_static(b"secret-screen"),
+            })
+            .unwrap();
+
+            let (handle, mut rx, join) = spawn_session(
+                test_session_config(format!("ws://{addr}")),
+                Arc::new(reg),
+                StartSessionOptions {
+                    initial_screen_active: false,
+                    greet_on_connect: false,
+                    ..Default::default()
+                },
+            );
+
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+            assert!(matches!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(_)
+            ));
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+
+            handle.request_stop();
+            assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+            join.await.unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn guardrail_budget_blocks_locks_across_turn_complete_and_resets_on_user_input() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingTool {
+            name: &'static str,
+            count: Arc<AtomicUsize>,
+            silent: bool,
+        }
+
+        impl Tool for CountingTool {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: self.name.to_string(),
+                    description: "counting tool".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+
+            fn reports_busy_activity(&self) -> bool {
+                !self.silent
+            }
+
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                let count = Arc::clone(&self.count);
+                Box::pin(async move {
+                    let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    ToolOutcome::ok(json!({ "ok": true, "n": n }))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let busy_count = Arc::new(AtomicUsize::new(0));
+        let silent_count = Arc::new(AtomicUsize::new(0));
+        let busy_count_srv = Arc::clone(&busy_count);
+        let silent_count_srv = Arc::clone(&silent_count);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            // 1. First busy call allowed (budget = 1)
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{ "id": "b1", "name": "busy_tool", "args": {} }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let r1: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(r1["toolResponse"]["functionResponses"][0]["id"], "b1");
+            assert_eq!(
+                r1["toolResponse"]["functionResponses"][0]["response"]["ok"],
+                true
+            );
+
+            // 2. Second busy call blocked by budget exhaustion (tool never executes)
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{ "id": "b2", "name": "busy_tool", "args": {} }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let r2: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(r2["toolResponse"]["functionResponses"][0]["id"], "b2");
+            assert_eq!(
+                r2["toolResponse"]["functionResponses"][0]["response"]["guardrail"]["action"],
+                "stop"
+            );
+            assert_eq!(
+                r2["toolResponse"]["functionResponses"][0]["response"]["guardrail"]["hard_stop"],
+                true
+            );
+            assert_eq!(busy_count_srv.load(Ordering::SeqCst), 1);
+
+            // 3. Silent tool still executes even while hard-stopped
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{ "id": "s1", "name": "silent_tool", "args": {} }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let rs: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(rs["toolResponse"]["functionResponses"][0]["id"], "s1");
+            assert_eq!(
+                rs["toolResponse"]["functionResponses"][0]["response"]["ok"],
+                true
+            );
+            assert_eq!(silent_count_srv.load(Ordering::SeqCst), 1);
+
+            // 4. TurnComplete does NOT unlock hard stop
+            write
+                .send(Message::text(
+                    json!({ "serverContent": { "turnComplete": true } }).to_string(),
+                ))
+                .await
+                .unwrap();
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{ "id": "b3", "name": "busy_tool", "args": {} }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let r3: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(r3["toolResponse"]["functionResponses"][0]["id"], "b3");
+            assert_eq!(
+                r3["toolResponse"]["functionResponses"][0]["response"]["guardrail"]["action"],
+                "stop"
+            );
+            assert_eq!(busy_count_srv.load(Ordering::SeqCst), 1);
+
+            // 5. Non-empty InputTranscript DOES unlock hard stop
+            write
+                .send(Message::text(
+                    json!({
+                        "serverContent": { "inputTranscription": { "text": "thử lại đi em" } }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{ "id": "b4", "name": "busy_tool", "args": {} }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let r4: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(r4["toolResponse"]["functionResponses"][0]["id"], "b4");
+            assert_eq!(
+                r4["toolResponse"]["functionResponses"][0]["response"]["ok"],
+                true
+            );
+            assert_eq!(busy_count_srv.load(Ordering::SeqCst), 2);
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(CountingTool {
+            name: "busy_tool",
+            count: Arc::clone(&busy_count),
+            silent: false,
+        })
+        .unwrap();
+        reg.register(CountingTool {
+            name: "silent_tool",
+            count: Arc::clone(&silent_count),
+            silent: true,
+        })
+        .unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                guard_config: SessionGuardConfig {
+                    max_tool_calls_per_turn: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        // b1 activity
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(_)
+        ));
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+        // TurnComplete from step 4
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::TurnComplete);
+        // b4 activity after InputTranscript reset
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(_)
+        ));
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(busy_count.load(Ordering::SeqCst), 2);
+        assert_eq!(silent_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn policy_deny_and_allow_flows() {
+        use std::sync::atomic::AtomicUsize;
+        use crate::policy::PolicyDenial;
+
+        struct TestPolicy;
+        impl ToolPolicy for TestPolicy {
+            fn evaluate(&self, _tool_name: &str, args: &Value) -> PolicyDecision {
+                match args.get("mode").and_then(Value::as_str) {
+                    Some("deny") => PolicyDecision::Deny(PolicyDenial::new("blocked", "no")),
+                    _ => PolicyDecision::Allow,
+                }
+            }
+        }
+
+        struct CounterTool(Arc<AtomicUsize>);
+        impl Tool for CounterTool {
+            fn name(&self) -> &'static str {
+                "gated_tool"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "gated_tool".to_string(),
+                    description: "gated".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    ToolOutcome::ok(json!({ "ok": true }))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let responses = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+        let responses_srv = Arc::clone(&responses);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _setup = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into()))
+                .await
+                .unwrap();
+
+            for (id, mode) in [("c1", "deny"), ("c2", "allow")] {
+                ws.send(Message::Text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{
+                                "id": id,
+                                "name": "gated_tool",
+                                "args": { "mode": mode }
+                            }]
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+
+                let msg = ws.next().await.unwrap().unwrap();
+                let parsed: Value = serde_json::from_str(&msg.into_text().unwrap()).unwrap();
+                responses_srv.lock().await.push(parsed);
+            }
+            let _ = ws.next().await;
+        });
+
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let mut reg = ToolRegistry::new();
+        reg.register(CounterTool(Arc::clone(&exec_count))).unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                tool_policy: Some(Arc::new(TestPolicy)),
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+        // Wait until c2 completes and returns to idle
+        loop {
+            if let SessionEvent::Activity(act) = recv_event(&mut rx).await
+                && act == ServerActivity::idle()
+            {
+                break;
+            }
+        }
+
+        // Give server a moment to record final response before stop
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.request_stop();
+        let _ = join.await;
+        let _ = server.await;
+
+        assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+        let recorded = responses.lock().await;
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(
+            recorded[0]["toolResponse"]["functionResponses"][0]["response"]["policy"]["action"],
+            "deny"
+        );
+        assert_eq!(
+            recorded[0]["toolResponse"]["functionResponses"][0]["response"]["policy"]["code"],
+            "blocked"
+        );
+        assert_eq!(
+            recorded[1]["toolResponse"]["functionResponses"][0]["response"]["ok"],
+            true
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_active_tools_aborts_slow_tool_and_sends_cancelled_response() {
+        struct SlowTool;
+        impl Tool for SlowTool {
+            fn name(&self) -> &'static str {
+                "slow_tool"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "slow_tool".to_string(),
+                    description: "slow".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    ToolOutcome::ok(json!({ "ok": true }))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(tokio::sync::Mutex::new(None::<Value>));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _setup = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into()))
+                .await
+                .unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [{
+                            "id": "slow-1",
+                            "name": "slow_tool",
+                            "args": {}
+                        }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            *captured_srv.lock().await =
+                Some(serde_json::from_str(&msg.into_text().unwrap()).unwrap());
+            let _ = ws.next().await;
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(SlowTool).unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(a) if a.state == crate::state::ServerActivityState::ToolRunning
+        ));
+
+        handle.cancel_active_tools().await.unwrap();
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.request_stop();
+        let _ = join.await;
+        let _ = server.await;
+
+        let val = captured.lock().await.clone().expect("expected cancelled response");
+        assert_eq!(
+            val["toolResponse"]["functionResponses"][0]["response"]["policy"]["action"],
+            "cancelled_by_user"
+        );
+    }
+
+    #[tokio::test]
+    async fn filler_turn_complete_does_not_reset_guard_when_tool_followup_is_pending() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FastNonBlockingTool(Arc<AtomicUsize>);
+        impl Tool for FastNonBlockingTool {
+            fn name(&self) -> &'static str {
+                "fast_nb"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "fast_nb".to_string(),
+                    description: "fast non-blocking".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn preferred_behavior(&self) -> gemini_live::protocol::FunctionBehavior {
+                gemini_live::protocol::FunctionBehavior::NonBlocking
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    ToolOutcome::ok(json!({ "ok": true }))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let exec_count = Arc::new(AtomicUsize::new(0));
+        let exec_count_srv = Arc::clone(&exec_count);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _setup = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(json!({ "setupComplete": {} }).to_string().into()))
+                .await
+                .unwrap();
+
+            // 1. Model starts filler speech AND emits a non-blocking tool call
+            ws.send(Message::Text(
+                json!({
+                    "serverContent": {
+                        "modelTurn": {
+                            "parts": [{ "text": "Đợi em xíu, em đang mở nè!" }]
+                        }
+                    },
+                    "toolCall": {
+                        "functionCalls": [{ "id": "nb-1", "name": "fast_nb", "args": {} }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Wait for toolResponse (sent while filler speech turn is still in progress)
+            let r1: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            assert_eq!(r1["toolResponse"]["functionResponses"][0]["id"], "nb-1");
+            assert_eq!(
+                r1["toolResponse"]["functionResponses"][0]["response"]["ok"],
+                true
+            );
+            assert_eq!(
+                r1["toolResponse"]["functionResponses"][0]["scheduling"],
+                "WHEN_IDLE"
+            );
+
+            // 2. Filler turn finishes AFTER toolResponse was already sent
+            ws.send(Message::Text(
+                json!({ "serverContent": { "turnComplete": true } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // 3. On the follow-up turn, model tries to call another tool past max_tool_calls_per_turn=1.
+            // Because pending_tool_followup kept SessionGuard from resetting on filler TurnComplete,
+            // this second call MUST be blocked with budget_exhausted.
+            ws.send(Message::Text(
+                json!({
+                    "toolCall": {
+                        "functionCalls": [{ "id": "nb-2", "name": "fast_nb", "args": {} }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+
+            let r2: Value =
+                serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap())
+                    .unwrap();
+            assert_eq!(r2["toolResponse"]["functionResponses"][0]["id"], "nb-2");
+            assert_eq!(
+                r2["toolResponse"]["functionResponses"][0]["response"]["guardrail"]["action"],
+                "stop"
+            );
+            assert_eq!(
+                r2["toolResponse"]["functionResponses"][0]["response"]["guardrail"]["reason"],
+                "budget_exhausted"
+            );
+            assert_eq!(exec_count_srv.load(Ordering::SeqCst), 1);
+
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(FastNonBlockingTool(Arc::clone(&exec_count)))
+            .unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                guard_config: SessionGuardConfig {
+                    max_tool_calls_per_turn: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(_)
+        ));
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::TurnComplete);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+        assert_eq!(exec_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn greeting_sent_before_ready_event() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(Notify::new());
+        let done_srv = Arc::clone(&done);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            let first_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(first_msg["realtimeInput"]["text"], INITIAL_GREETING_TRIGGER);
+
+            let second_msg: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(second_msg["realtimeInput"]["text"], "after-ready");
+            done_srv.notify_one();
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(ToolRegistry::new()),
+            StartSessionOptions {
+                greet_on_connect: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        handle.send_text("after-ready".to_string()).await.unwrap();
+        done.notified().await;
+
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn silent_tool_aborted_by_tool_call_cancellation() {
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        struct SlowSilentTool {
+            started: Arc<Notify>,
+            cancelled: Arc<AtomicBool>,
+        }
+
+        impl Tool for SlowSilentTool {
+            fn name(&self) -> &'static str {
+                "slow_silent"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "slow_silent".to_string(),
+                    description: "slow silent".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn response_scheduling(&self) -> FunctionResponseScheduling {
+                FunctionResponseScheduling::Silent
+            }
+            fn reports_busy_activity(&self) -> bool {
+                false
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                let started = Arc::clone(&self.started);
+                let cancelled = Arc::clone(&self.cancelled);
+                Box::pin(async move {
+                    let guard = DropGuard(cancelled);
+                    started.notify_one();
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    std::mem::forget(guard);
+                    ToolOutcome::ok(json!({ "ok": true }))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started_srv = Arc::clone(&started);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{
+                                "id": "  sil-1  ",
+                                "name": "slow_silent",
+                                "args": {}
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            started_srv.notified().await;
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCallCancellation": {
+                            "ids": ["sil-1"]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(SlowSilentTool {
+            started,
+            cancelled: Arc::clone(&cancelled),
+        })
+        .unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(cancelled.load(Ordering::SeqCst));
+
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_action_frame_annotates_verification_frame_sent() {
+        struct VerifyTool {
+            name: &'static str,
+            frame: Option<(&'static str, Bytes)>,
+            include_verification: bool,
+        }
+
+        impl Tool for VerifyTool {
+            fn name(&self) -> &'static str {
+                self.name
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: self.name.to_string(),
+                    description: "verify tool".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                let frame = self.frame.clone();
+                let include_verification = self.include_verification;
+                Box::pin(async move {
+                    let payload = if include_verification {
+                        json!({
+                            "ok": true,
+                            "verification": { "changed": true }
+                        })
+                    } else {
+                        json!({ "ok": true })
+                    };
+                    let mut outcome = ToolOutcome::ok(payload);
+                    if let Some((mime, data)) = frame {
+                        outcome = outcome.with_post_action_frame(mime, data);
+                    }
+                    outcome
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            // 1. Valid frame with screen_active = true -> frame_sent = true
+            write
+                .send(Message::text(
+                    json!({ "toolCall": { "functionCalls": [{ "id": "vf-1", "name": "vf_ok", "args": {} }] } }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let video: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(video["realtimeInput"]["video"]["mimeType"], "image/jpeg");
+            let r1: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                r1["toolResponse"]["functionResponses"][0]["response"]["verification"]["frame_sent"],
+                true
+            );
+
+            // 2. Invalid frame -> frame_sent = false
+            write
+                .send(Message::text(
+                    json!({ "toolCall": { "functionCalls": [{ "id": "vf-2", "name": "vf_bad", "args": {} }] } }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let r2: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                r2["toolResponse"]["functionResponses"][0]["response"]["verification"]["frame_sent"],
+                false
+            );
+
+            // 3. No post_action_frame with verification object -> frame_sent = false
+            write
+                .send(Message::text(
+                    json!({ "toolCall": { "functionCalls": [{ "id": "vf-3", "name": "vf_none", "args": {} }] } }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let r3: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                r3["toolResponse"]["functionResponses"][0]["response"]["verification"]["frame_sent"],
+                false
+            );
+
+            // 4. Tool without verification object -> does NOT create verification field
+            write
+                .send(Message::text(
+                    json!({ "toolCall": { "functionCalls": [{ "id": "vf-no-obj", "name": "vf_no_obj", "args": {} }] } }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let r_no_obj: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert!(
+                r_no_obj["toolResponse"]["functionResponses"][0]["response"]
+                    .get("verification")
+                    .is_none()
+            );
+
+            // 5. screen_active = false + valid frame -> frame_sent = false
+            let _ctx: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            write
+                .send(Message::text(
+                    json!({ "toolCall": { "functionCalls": [{ "id": "vf-4", "name": "vf_ok", "args": {} }] } }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let r4: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert!(r4.get("realtimeInput").is_none());
+            assert_eq!(
+                r4["toolResponse"]["functionResponses"][0]["response"]["verification"]["frame_sent"],
+                false
+            );
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(VerifyTool {
+            name: "vf_ok",
+            frame: Some(("image/jpeg", Bytes::from_static(b"ok-frame"))),
+            include_verification: true,
+        })
+        .unwrap();
+        reg.register(VerifyTool {
+            name: "vf_bad",
+            frame: Some(("image/gif", Bytes::from_static(b"bad-frame"))),
+            include_verification: true,
+        })
+        .unwrap();
+        reg.register(VerifyTool {
+            name: "vf_none",
+            frame: None,
+            include_verification: true,
+        })
+        .unwrap();
+        reg.register(VerifyTool {
+            name: "vf_no_obj",
+            frame: None,
+            include_verification: false,
+        })
+        .unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                initial_screen_active: true,
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        for _ in 0..4 {
+            assert!(matches!(recv_event(&mut rx).await, SessionEvent::Activity(_)));
+            assert_eq!(
+                recv_event(&mut rx).await,
+                SessionEvent::Activity(ServerActivity::idle())
+            );
+        }
+
+        handle.send_screen_state(false).await.unwrap();
+        // Wait for vf-4 cycle
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Activity(_)));
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn video_frame_pacing_suppresses_collisions_and_allows_screen_off_sentinel() {
+        struct GatedVisualTool {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        impl Tool for GatedVisualTool {
+            fn name(&self) -> &'static str {
+                "gated_visual"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "gated_visual".to_string(),
+                    description: "gated visual tool".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    ToolOutcome::ok(json!({
+                        "ok": true,
+                        "verification": { "status": "changed", "screen_changed": true }
+                    }))
+                    .with_post_action_frame("image/jpeg", Bytes::from_static(b"post-action-img"))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let started_srv = Arc::clone(&started);
+        let release_srv = Arc::clone(&release);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            // 1. First periodic frame arrives cleanly; back-to-back second is suppressed.
+            let first_periodic: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                first_periodic["realtimeInput"]["video"]["data"],
+                STANDARD.encode(b"periodic-1")
+            );
+
+            // 2. Start gated tool; wait until active.
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{ "id": "gv-1", "name": "gated_visual", "args": {} }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            started_srv.notified().await;
+            release_srv.notify_one();
+
+            // Post-action frame MUST arrive next (periodic-2 and periodic-during-tool were suppressed).
+            let post_frame: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                post_frame["realtimeInput"]["video"]["data"],
+                STANDARD.encode(b"post-action-img")
+            );
+
+            let tool_resp: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(tool_resp["toolResponse"]["functionResponses"][0]["id"], "gv-1");
+            assert_eq!(
+                tool_resp["toolResponse"]["functionResponses"][0]["response"]["verification"]["frame_sent"],
+                true
+            );
+
+            // 3. After screen turns off, sentinel frame bypasses cooldown/throttle.
+            let ctx_off: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert!(ctx_off.get("contextUpdate").is_some());
+
+            let sentinel: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                sentinel["realtimeInput"]["video"]["data"],
+                STANDARD.encode(b"sentinel-off")
+            );
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(GatedVisualTool {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+        })
+        .unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                initial_screen_active: true,
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+        // Periodic-1 passes; periodic-2 immediately after is dropped.
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"periodic-1")));
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"periodic-2")));
+
+        // Wait for tool to start running, send periodic frame while tool is active (must drop).
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(a) if a.state == crate::state::ServerActivityState::ToolRunning
+        ));
+        assert!(
+            handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"periodic-during-tool"))
+        );
+
+        // Wait for tool to finish (post_action_frame sent).
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        // Periodic frame immediately during post-action cooldown MUST be dropped.
+        assert!(
+            handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"periodic-cooldown"))
+        );
+
+        // Turn screen off: sentinel frame MUST bypass throttling/cooldown.
+        handle.send_screen_state(false).await.unwrap();
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"sentinel-off")));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_silent_tool_drops_queued_tool_response() {
+        struct InstantSilentTool;
+        impl Tool for InstantSilentTool {
+            fn name(&self) -> &'static str {
+                "instant_silent"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "instant_silent".to_string(),
+                    description: "instant silent".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn response_scheduling(&self) -> FunctionResponseScheduling {
+                FunctionResponseScheduling::Silent
+            }
+            fn reports_busy_activity(&self) -> bool {
+                false
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async { ToolOutcome::ok(json!({ "ok": true })) })
+            }
+        }
+
+        let mut reg = ToolRegistry::new();
+        reg.register(InstantSilentTool).unwrap();
+        let tools = Arc::new(reg);
+        let mut session_state = SessionState::new(true, true);
+        let mut session_guard = SessionGuard::new(SessionGuardConfig::default());
+        let mut active_tx: Option<GeminiSender> = None;
+        let mut tool_handles: HashMap<ToolRunId, JoinHandle<()>> = HashMap::new();
+        let mut silent_tool_handles: HashMap<u64, (Option<String>, JoinHandle<()>)> =
+            HashMap::new();
+        let mut next_silent_run_id: u64 = 1;
+        let mut active_tool_meta: HashMap<ToolRunId, ActiveToolMeta> = HashMap::new();
+        let (tool_done_tx, mut tool_done_rx) = mpsc::channel::<ToolFinishedMsg>(8);
+        let (event_tx, _event_rx) = mpsc::channel::<SessionEvent>(8);
+        let cfg = test_session_config("ws://127.0.0.1:0".to_string());
+
+        spawn_tool_execution(
+            FunctionCall {
+                id: Some("sil-race".to_string()),
+                name: "instant_silent".to_string(),
+                args: json!({}),
+            },
+            Some(FunctionResponseScheduling::Silent),
+            None,
+            &tools,
+            &mut session_state,
+            &mut tool_handles,
+            &mut silent_tool_handles,
+            &mut next_silent_run_id,
+            &mut active_tool_meta,
+            &tool_done_tx,
+        );
+
+        // Wait until the task has queued its ToolFinishedMsg BEFORE cancellation is processed.
+        let msg = tokio::time::timeout(Duration::from_secs(2), tool_done_rx.recv())
+            .await
+            .expect("timed out waiting for silent tool completion")
+            .expect("tool_done_rx closed");
+
+        // Now process ToolCallCancellation for the same call_id.
+        let _ = handle_gemini_events(
+            vec![GeminiEvent::ToolCallCancellation {
+                ids: vec!["sil-race".to_string()],
+            }],
+            &tools,
+            &cfg,
+            None,
+            &mut session_state,
+            &mut session_guard,
+            &mut active_tx,
+            &mut tool_handles,
+            &mut silent_tool_handles,
+            &mut next_silent_run_id,
+            &mut active_tool_meta,
+            &tool_done_tx,
+            &event_tx,
+        )
+        .await;
+
+        let ToolCompletionId::Silent(sid) = msg.run_id else {
+            panic!("expected ToolCompletionId::Silent");
+        };
+        assert!(
+            silent_tool_handles.remove(&sid).is_none(),
+            "cancelled silent tool handle must be removed so queued toolResponse is dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_tool_call_preserves_finished_silent_tool_handle_until_drained() {
+        struct InstantSilentTool;
+        impl Tool for InstantSilentTool {
+            fn name(&self) -> &'static str {
+                "instant_silent"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "instant_silent".to_string(),
+                    description: "instant silent".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn response_scheduling(&self) -> FunctionResponseScheduling {
+                FunctionResponseScheduling::Silent
+            }
+            fn reports_busy_activity(&self) -> bool {
+                false
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async { ToolOutcome::ok(json!({ "ok": true })) })
+            }
+        }
+
+        let mut reg = ToolRegistry::new();
+        reg.register(InstantSilentTool).unwrap();
+        let tools = Arc::new(reg);
+        let mut session_state = SessionState::new(true, true);
+        let mut session_guard = SessionGuard::new(SessionGuardConfig::default());
+        let mut active_tx: Option<GeminiSender> = None;
+        let mut tool_handles: HashMap<ToolRunId, JoinHandle<()>> = HashMap::new();
+        let mut silent_tool_handles: HashMap<u64, (Option<String>, JoinHandle<()>)> =
+            HashMap::new();
+        let mut next_silent_run_id: u64 = 1;
+        let mut active_tool_meta: HashMap<ToolRunId, ActiveToolMeta> = HashMap::new();
+        let (tool_done_tx, mut tool_done_rx) = mpsc::channel::<ToolFinishedMsg>(8);
+        let (event_tx, _event_rx) = mpsc::channel::<SessionEvent>(8);
+        let cfg = test_session_config("ws://127.0.0.1:0".to_string());
+
+        spawn_tool_execution(
+            FunctionCall {
+                id: Some("sil-1".to_string()),
+                name: "instant_silent".to_string(),
+                args: json!({}),
+            },
+            Some(FunctionResponseScheduling::Silent),
+            None,
+            &tools,
+            &mut session_state,
+            &mut tool_handles,
+            &mut silent_tool_handles,
+            &mut next_silent_run_id,
+            &mut active_tool_meta,
+            &tool_done_tx,
+        );
+
+        let msg = tokio::time::timeout(Duration::from_secs(2), tool_done_rx.recv())
+            .await
+            .expect("timed out waiting for silent tool completion")
+            .expect("tool_done_rx closed");
+        let ToolCompletionId::Silent(sid) = msg.run_id else {
+            panic!("expected ToolCompletionId::Silent");
+        };
+
+        // Ensure the spawned JoinHandle reports finished before the next ToolCall arrives.
+        while !silent_tool_handles[&sid].1.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        // Handling a new ToolCall must NOT evict the finished-but-undrained silent handle.
+        let _ = handle_gemini_events(
+            vec![GeminiEvent::ToolCall {
+                function_calls: vec![FunctionCall {
+                    id: Some("sil-2".to_string()),
+                    name: "instant_silent".to_string(),
+                    args: json!({}),
+                }],
+            }],
+            &tools,
+            &cfg,
+            None,
+            &mut session_state,
+            &mut session_guard,
+            &mut active_tx,
+            &mut tool_handles,
+            &mut silent_tool_handles,
+            &mut next_silent_run_id,
+            &mut active_tool_meta,
+            &tool_done_tx,
+            &event_tx,
+        )
+        .await;
+
+        assert!(
+            silent_tool_handles.remove(&sid).is_some(),
+            "finished silent tool handle must remain until tool_done_rx drains it"
+        );
+        abort_all_tools(&mut tool_handles, &mut silent_tool_handles);
+    }
+
+    #[tokio::test]
+    async fn go_away_during_blocking_tool_waits_for_followup_turn_complete() {
+        struct QuickBlockingTool;
+        impl Tool for QuickBlockingTool {
+            fn name(&self) -> &'static str {
+                "quick_blocking"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "quick_blocking".to_string(),
+                    description: "quick blocking".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    ToolOutcome::ok(json!({ "ok": true }))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reconnected = Arc::new(AtomicBool::new(false));
+        let reconnected_srv = Arc::clone(&reconnected);
+
+        let server = tokio::spawn(async move {
+            // Connection 1
+            let (stream1, _) = listener.accept().await.unwrap();
+            let ws1 = accept_async(stream1).await.unwrap();
+            let (mut write1, mut read1) = ws1.split();
+            let _setup1 = read1.next().await.unwrap().unwrap();
+            write1
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            write1
+                .send(Message::text(
+                    json!({
+                        "sessionResumptionUpdate": {
+                            "newHandle": "resume-blocking-1",
+                            "resumable": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            write1
+                .send(Message::text(
+                    json!({
+                        "goAway": { "timeLeft": "5s" },
+                        "toolCall": {
+                            "functionCalls": [{
+                                "id": "blk-1",
+                                "name": "quick_blocking",
+                                "args": {}
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            let resp: Value =
+                serde_json::from_str(read1.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(resp["toolResponse"]["functionResponses"][0]["id"], "blk-1");
+
+            // Give the runner time: it MUST NOT reconnect before follow-up turn arrives and completes.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(
+                !reconnected_srv.load(Ordering::SeqCst),
+                "runner reconnected prematurely before BLOCKING tool follow-up"
+            );
+
+            // Now send follow-up model output and turnComplete.
+            write1
+                .send(Message::text(
+                    json!({
+                        "serverContent": {
+                            "modelTurn": {
+                                "parts": [{ "text": "Xong rồi nè!" }]
+                            },
+                            "turnComplete": true
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            // Connection 2: reconnect MUST happen now with the resumption handle.
+            let (stream2, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .expect("expected reconnect after follow-up turnComplete")
+                .unwrap();
+            reconnected_srv.store(true, Ordering::SeqCst);
+            let ws2 = accept_async(stream2).await.unwrap();
+            let (mut write2, mut read2) = ws2.split();
+            let setup2: Value =
+                serde_json::from_str(read2.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(
+                setup2["setup"]["sessionResumption"]["handle"],
+                "resume-blocking-1"
+            );
+            write2
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            while let Some(Ok(msg)) = read2.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(QuickBlockingTool).unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                greet_on_connect: false,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(a) if a.state == crate::state::ServerActivityState::ToolRunning
+        ));
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::TurnComplete);
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::reconnecting())
+        );
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+        assert!(reconnected.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn video_frames_stream_at_1fps_and_respect_post_action_and_sentinel() {
+        struct VisualTool;
+        impl Tool for VisualTool {
+            fn name(&self) -> &'static str {
+                "visual_tool"
+            }
+            fn declaration(&self) -> FunctionDeclaration {
+                FunctionDeclaration {
+                    name: "visual_tool".to_string(),
+                    description: "tool with post-action frame".to_string(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                }
+            }
+            fn execute<'a>(&'a self, _args: &'a Value) -> BoxFuture<'a, ToolOutcome> {
+                Box::pin(async {
+                    ToolOutcome::ok(json!({ "ok": true }))
+                        .with_post_action_frame("image/jpeg", Bytes::from_static(b"post-action"))
+                })
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = accept_async(stream).await.unwrap();
+            let (mut write, mut read) = ws.split();
+
+            let _setup = read.next().await.unwrap().unwrap();
+            write
+                .send(Message::text(json!({ "setupComplete": {} }).to_string()))
+                .await
+                .unwrap();
+
+            // 1. Greeting trigger arrives first.
+            let greeting: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(greeting["realtimeInput"]["text"], INITIAL_GREETING_TRIGGER);
+
+            // 2. First frame passes immediately even while greeting has not finished; rapid second frame is rate-limited at 1 FPS.
+            let first: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                first["realtimeInput"]["video"]["data"],
+                STANDARD.encode(b"first-frame")
+            );
+
+            // 3. Post-action frame from tool bypasses 1 FPS throttle immediately.
+            write
+                .send(Message::text(
+                    json!({
+                        "toolCall": {
+                            "functionCalls": [{ "id": "vt-1", "name": "visual_tool", "args": {} }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+
+            let post_action: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                post_action["realtimeInput"]["video"]["data"],
+                STANDARD.encode(b"post-action")
+            );
+            let tool_resp: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(tool_resp["toolResponse"]["functionResponses"][0]["id"], "vt-1");
+
+            // 4. Screen-off sentinel bypasses 1 FPS throttle immediately.
+            let ctx_off: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert!(ctx_off.get("contextUpdate").is_some());
+
+            let sentinel: Value =
+                serde_json::from_str(read.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(
+                sentinel["realtimeInput"]["video"]["data"],
+                STANDARD.encode(b"sentinel-off")
+            );
+
+            while let Some(Ok(msg)) = read.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let mut reg = ToolRegistry::new();
+        reg.register(VisualTool).unwrap();
+
+        let (handle, mut rx, join) = spawn_session(
+            test_session_config(format!("ws://{addr}")),
+            Arc::new(reg),
+            StartSessionOptions {
+                initial_screen_active: true,
+                greet_on_connect: true,
+                ..Default::default()
+            },
+        );
+
+        assert!(matches!(recv_event(&mut rx).await, SessionEvent::Ready { .. }));
+
+        // First frame goes through even right after greeting trigger; second frame within 1s is dropped.
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"first-frame")));
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"too-fast")));
+
+        assert!(matches!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(a) if a.state == crate::state::ServerActivityState::ToolRunning
+        ));
+        assert_eq!(
+            recv_event(&mut rx).await,
+            SessionEvent::Activity(ServerActivity::idle())
+        );
+
+        // Regular frame immediately after post-action frame is rate-limited at 1 FPS.
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"after-tool-too-fast")));
+
+        // Screen-off sentinel bypasses 1 FPS limit.
+        handle.send_screen_state(false).await.unwrap();
+        assert!(handle.try_send_video_frame("image/jpeg", Bytes::from_static(b"sentinel-off")));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        handle.request_stop();
+        assert_eq!(recv_event(&mut rx).await, SessionEvent::Stopped);
+        join.await.unwrap();
+        server.await.unwrap();
+    }

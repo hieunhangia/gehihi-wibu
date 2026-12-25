@@ -40,21 +40,17 @@ cargo run
 
 Nhờ cấu hình `default-members = ["apps/gehihi-wibu"]`, lệnh `cargo run` tại thư mục gốc sẽ khởi chạy trực tiếp ứng dụng `gehihi-wibu`.
 
-Chạy kiểm tra mã nguồn và unit/integration test trên toàn bộ 12 crates của Cargo workspace (`gehihi-wibu`, `agent-tools`, `android-bridge`, `avatar-core`, `avatar-wgpu`, `desktop-io`, `gemini-live`, `live-session`, `platform-ports`, `tavily-client`, `vlm-client`, `voice-audio`):
+Chạy kiểm tra mã nguồn và unit/integration test trên toàn bộ 15 crates của Cargo workspace 3 tầng (`crates/`, `platforms/`, `apps/`):
 
 ```bash
+# Chạy tất cả kiểm tra (Linux clippy/test, Windows cross-check, Android Rust & Gradle)
+bash scripts/check-all.sh
+
+# Hoặc chạy từng phần:
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-```
-
-Kiểm tra riêng từng Cargo feature của `desktop-io` (`cursor`, `screen`, `typing`, `control`):
-
-```bash
-cargo check -p desktop-io --no-default-features --features cursor --all-targets
-cargo check -p desktop-io --no-default-features --features screen --all-targets
-cargo check -p desktop-io --no-default-features --features typing --all-targets
-cargo check -p desktop-io --no-default-features --features control --all-targets
+cargo check --target x86_64-pc-windows-msvc -p platform-windows -p platform-desktop-common
 ```
 
 ---

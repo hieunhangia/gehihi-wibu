@@ -9,7 +9,7 @@ pub const MIN_MAX_TOOL_CALLS_PER_TURN: usize = 1;
 pub const MAX_MAX_TOOL_CALLS_PER_TURN: usize = 500;
 pub const DEFAULT_MAX_REPEAT_INEFFECTIVE_CALLS: usize = 3;
 pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: usize = 4;
-pub const DEFAULT_MAX_STAGNANT_DESKTOP_STEPS: usize = 4;
+pub const DEFAULT_MAX_STAGNANT_UI_STEPS: usize = 4;
 pub const DEFAULT_MAX_BLOCKED_BEFORE_HARD_TRIP: usize = 2;
 
 const HISTORY_CAPACITY: usize = 24;
@@ -20,7 +20,7 @@ pub struct SessionGuardConfig {
     pub max_tool_calls_per_turn: usize,
     pub max_repeat_ineffective_calls: usize,
     pub max_consecutive_failures: usize,
-    pub max_stagnant_desktop_steps: usize,
+    pub max_stagnant_ui_steps: usize,
     pub max_blocked_before_hard_trip: usize,
 }
 
@@ -30,7 +30,7 @@ impl Default for SessionGuardConfig {
             max_tool_calls_per_turn: DEFAULT_MAX_TOOL_CALLS_PER_TURN,
             max_repeat_ineffective_calls: DEFAULT_MAX_REPEAT_INEFFECTIVE_CALLS,
             max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
-            max_stagnant_desktop_steps: DEFAULT_MAX_STAGNANT_DESKTOP_STEPS,
+            max_stagnant_ui_steps: DEFAULT_MAX_STAGNANT_UI_STEPS,
             max_blocked_before_hard_trip: DEFAULT_MAX_BLOCKED_BEFORE_HARD_TRIP,
         }
     }
@@ -44,7 +44,7 @@ impl SessionGuardConfig {
                 .clamp(MIN_MAX_TOOL_CALLS_PER_TURN, MAX_MAX_TOOL_CALLS_PER_TURN),
             max_repeat_ineffective_calls: self.max_repeat_ineffective_calls.max(1),
             max_consecutive_failures: self.max_consecutive_failures.max(1),
-            max_stagnant_desktop_steps: self.max_stagnant_desktop_steps.max(1),
+            max_stagnant_ui_steps: self.max_stagnant_ui_steps.max(1),
             max_blocked_before_hard_trip: self.max_blocked_before_hard_trip.max(1),
         }
     }
@@ -152,8 +152,8 @@ pub struct SessionGuard {
     cfg: SessionGuardConfig,
     tool_calls_used: usize,
     consecutive_failures: usize,
-    stagnant_desktop_steps: usize,
-    last_desktop_fingerprint: Option<u64>,
+    stagnant_ui_steps: usize,
+    last_ui_fingerprint: Option<u64>,
     blocked_count: usize,
     hard_stopped: bool,
     hard_stop_reason: Option<GuardBlockReason>,
@@ -166,8 +166,8 @@ impl SessionGuard {
             cfg: cfg.sanitized(),
             tool_calls_used: 0,
             consecutive_failures: 0,
-            stagnant_desktop_steps: 0,
-            last_desktop_fingerprint: None,
+            stagnant_ui_steps: 0,
+            last_ui_fingerprint: None,
             blocked_count: 0,
             hard_stopped: false,
             hard_stop_reason: None,
@@ -242,12 +242,12 @@ impl SessionGuard {
             ));
         }
 
-        if self.stagnant_desktop_steps >= self.cfg.max_stagnant_desktop_steps {
+        if self.stagnant_ui_steps >= self.cfg.max_stagnant_ui_steps {
             return PreCallDecision::Block(self.register_block(
                 GuardBlockReason::ScreenStagnant,
                 format!(
-                    "Blocked '{tool}' because the screen remained unchanged for {} desktop steps.",
-                    self.stagnant_desktop_steps
+                    "Blocked '{tool}' because the screen remained unchanged for {} UI steps.",
+                    self.stagnant_ui_steps
                 ),
             ));
         }
@@ -287,30 +287,30 @@ impl SessionGuard {
             0
         };
 
-        let mutates_desktop = observation.is_some_and(|o| o.mutates_desktop);
+        let mutates_ui = observation.is_some_and(|o| o.mutates_ui);
         if let Some(obs) = observation
-            && obs.mutates_desktop
+            && obs.mutates_ui
         {
             let same_fp = obs.screen_fingerprint.is_some()
-                && obs.screen_fingerprint == self.last_desktop_fingerprint;
+                && obs.screen_fingerprint == self.last_ui_fingerprint;
             if obs.screen_fingerprint.is_some() {
-                self.last_desktop_fingerprint = obs.screen_fingerprint;
+                self.last_ui_fingerprint = obs.screen_fingerprint;
             }
             match obs.screen_changed {
-                Some(true) => self.stagnant_desktop_steps = 0,
-                Some(false) => self.stagnant_desktop_steps += 1,
+                Some(true) => self.stagnant_ui_steps = 0,
+                Some(false) => self.stagnant_ui_steps += 1,
                 None => {
                     if same_fp {
-                        self.stagnant_desktop_steps += 1;
+                        self.stagnant_ui_steps += 1;
                     } else {
-                        self.stagnant_desktop_steps = 0;
+                        self.stagnant_ui_steps = 0;
                     }
                 }
             }
         }
 
         let ineffective =
-            failed || observation.is_some_and(|o| o.mutates_desktop && o.screen_changed == Some(false));
+            failed || observation.is_some_and(|o| o.mutates_ui && o.screen_changed == Some(false));
 
         if self.history.len() >= HISTORY_CAPACITY {
             self.history.pop_front();
@@ -346,11 +346,11 @@ impl SessionGuard {
             ));
         }
 
-        if mutates_desktop && self.stagnant_desktop_steps + 1 == self.cfg.max_stagnant_desktop_steps
+        if mutates_ui && self.stagnant_ui_steps + 1 == self.cfg.max_stagnant_ui_steps
         {
             warnings.push(format!(
-                "Screen has shown no change for {} desktop steps; one more will pause tool execution.",
-                self.stagnant_desktop_steps
+                "Screen has shown no change for {} UI steps; one more will pause tool execution.",
+                self.stagnant_ui_steps
             ));
         }
 
@@ -368,8 +368,8 @@ impl SessionGuard {
     pub fn on_user_input(&mut self) {
         self.tool_calls_used = 0;
         self.consecutive_failures = 0;
-        self.stagnant_desktop_steps = 0;
-        self.last_desktop_fingerprint = None;
+        self.stagnant_ui_steps = 0;
+        self.last_ui_fingerprint = None;
         self.blocked_count = 0;
         self.hard_stopped = false;
         self.hard_stop_reason = None;
@@ -460,14 +460,14 @@ mod tests {
             max_tool_calls_per_turn: 0,
             max_repeat_ineffective_calls: 0,
             max_consecutive_failures: 0,
-            max_stagnant_desktop_steps: 0,
+            max_stagnant_ui_steps: 0,
             max_blocked_before_hard_trip: 0,
         }
         .sanitized();
         assert_eq!(low.max_tool_calls_per_turn, MIN_MAX_TOOL_CALLS_PER_TURN);
         assert_eq!(low.max_repeat_ineffective_calls, 1);
         assert_eq!(low.max_consecutive_failures, 1);
-        assert_eq!(low.max_stagnant_desktop_steps, 1);
+        assert_eq!(low.max_stagnant_ui_steps, 1);
         assert_eq!(low.max_blocked_before_hard_trip, 1);
 
         let high = SessionGuardConfig {
@@ -526,7 +526,7 @@ mod tests {
                 sig,
                 false,
                 Some(ToolObservation {
-                    mutates_desktop: true,
+                    mutates_ui: true,
                     screen_changed: Some(true),
                     screen_fingerprint: Some(42),
                 }),
@@ -536,7 +536,7 @@ mod tests {
 
         // Repeated ineffective calls: 1st ok (no warn), 2nd warn, 3rd blocked
         let obs_unchanged = Some(ToolObservation {
-            mutates_desktop: true,
+            mutates_ui: true,
             screen_changed: Some(false),
             screen_fingerprint: Some(100),
         });
@@ -575,13 +575,13 @@ mod tests {
     #[test]
     fn stagnation_ignores_non_desktop_tools_and_resets_on_small_change() {
         let mut guard = SessionGuard::new(SessionGuardConfig {
-            max_stagnant_desktop_steps: 3,
+            max_stagnant_ui_steps: 3,
             max_repeat_ineffective_calls: 10,
             ..Default::default()
         });
 
         let stagnant = Some(ToolObservation {
-            mutates_desktop: true,
+            mutates_ui: true,
             screen_changed: Some(false),
             screen_fingerprint: Some(777),
         });
@@ -602,7 +602,7 @@ mod tests {
             s3,
             false,
             Some(ToolObservation {
-                mutates_desktop: true,
+                mutates_ui: true,
                 screen_changed: Some(true),
                 screen_fingerprint: Some(777),
             }),
@@ -618,12 +618,12 @@ mod tests {
         let mut guard = SessionGuard::new(SessionGuardConfig {
             max_blocked_before_hard_trip: 2,
             max_repeat_ineffective_calls: 10,
-            max_stagnant_desktop_steps: 10,
+            max_stagnant_ui_steps: 10,
             ..Default::default()
         });
 
         let obs = Some(ToolObservation {
-            mutates_desktop: true,
+            mutates_ui: true,
             screen_changed: Some(false),
             screen_fingerprint: Some(555),
         });

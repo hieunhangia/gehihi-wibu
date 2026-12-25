@@ -132,7 +132,7 @@ impl fmt::Debug for SessionState {
 }
 
 impl SessionState {
-    /// Initialize a deterministic session state for desktop screen sharing.
+    /// Initialize a deterministic session state for screen sharing.
     pub fn new(enable_session_resumption: bool, screen_active: bool) -> Self {
         Self {
             session_gen: 1,

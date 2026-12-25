@@ -1,6 +1,8 @@
 package com.gehihiwibu.android.config
 
-import org.json.JSONObject
+import com.gehihiwibu.android.uniffi.AndroidSessionConfig
+import com.gehihiwibu.android.uniffi.AndroidToolsEnableConfig
+import com.gehihiwibu.android.uniffi.AndroidVoiceFxConfig
 import java.net.URI
 
 data class EnabledToolsConfig(
@@ -14,17 +16,17 @@ data class EnabledToolsConfig(
     val systemControl: Boolean = true,
     val deviceControl: Boolean = true
 ) {
-    fun toJsonObject(): JSONObject = JSONObject().apply {
-        put("web_search", webSearch)
-        put("type_text", typeText)
-        put("clipboard", clipboard)
-        put("wait", wait)
-        put("click_screen", clickScreen)
-        put("scroll_screen", scrollScreen)
-        put("drag_screen", dragScreen)
-        put("system_control", systemControl)
-        put("device_control", deviceControl)
-    }
+    fun toBridgeConfig(): AndroidToolsEnableConfig = AndroidToolsEnableConfig(
+        webSearch = webSearch,
+        typeText = typeText,
+        clipboard = clipboard,
+        wait = wait,
+        clickScreen = clickScreen,
+        scrollScreen = scrollScreen,
+        dragScreen = dragScreen,
+        systemControl = systemControl,
+        deviceControl = deviceControl
+    )
 }
 
 data class AgentConfig(
@@ -95,37 +97,29 @@ data class AgentConfig(
         return errors
     }
 
-    fun toSessionConfigJson(): String {
-        val root = JSONObject()
-        root.put("gemini_api_key", geminiApiKey.trim())
-        root.put("voice", voice.trim())
-        root.put("thinking_level", thinkingLevel.trim().lowercase())
-        root.put("media_resolution", mediaResolution.trim().lowercase())
-
-        val voiceFx = JSONObject().apply {
-            put("preset", voiceFxPreset.trim().lowercase())
-            voicePitchSemitones.trim().toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
-                put("pitch_semitones", it)
-            }
-            voiceFormantBrightness.trim().toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
-                put("formant_brightness", it)
-            }
-            voiceChestCutDb.trim().toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
-                put("chest_cut_db", it)
-            }
-        }
-        root.put("voice_fx", voiceFx)
-
-        tavilyApiKey.trim().takeIf { it.isNotEmpty() }?.let {
-            root.put("tavily_api_key", it)
-        }
-        root.put("tavily_api_url", tavilyApiUrl.trim().ifEmpty { DEFAULT_TAVILY_API_URL })
-        root.put("max_tool_calls_per_turn", maxToolCallsPerTurn)
-        root.put("enabled_tools", enabledTools.toJsonObject())
-        root.put("enable_local_vlm", enableLocalVlm)
-
-        return root.toString()
-    }
+    fun toBridgeConfig(): AndroidSessionConfig = AndroidSessionConfig(
+        geminiApiKey = geminiApiKey.trim(),
+        geminiWsUrl = null,
+        voice = voice.trim(),
+        thinkingLevel = thinkingLevel.trim().lowercase(),
+        mediaResolution = mediaResolution.trim().lowercase(),
+        voiceFx = AndroidVoiceFxConfig(
+            preset = voiceFxPreset.trim().lowercase(),
+            pitchSemitones = voicePitchSemitones.trim().toFloatOrNull()?.takeIf { it.isFinite() },
+            formantBrightness = voiceFormantBrightness.trim().toFloatOrNull()?.takeIf { it.isFinite() },
+            chestCutDb = voiceChestCutDb.trim().toFloatOrNull()?.takeIf { it.isFinite() }
+        ),
+        maxToolCallsPerTurn = maxToolCallsPerTurn.toUInt(),
+        enabledTools = enabledTools.toBridgeConfig(),
+        proactiveVideo = true,
+        enableSessionResumption = true,
+        initialScreenActive = true,
+        greetOnConnect = true,
+        enableAudio = true,
+        tavilyApiKey = tavilyApiKey.trim().takeIf { it.isNotEmpty() },
+        tavilyApiUrl = tavilyApiUrl.trim().ifEmpty { DEFAULT_TAVILY_API_URL },
+        enableLocalVlm = enableLocalVlm
+    )
 
     private fun validateOptionalFloat(
         raw: String,

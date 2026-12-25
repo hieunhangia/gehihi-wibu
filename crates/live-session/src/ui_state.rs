@@ -1,7 +1,9 @@
+use serde::{Deserialize, Serialize};
+
 use crate::state::{ServerActivity, ServerActivityState};
 use crate::tool::DEFAULT_TOOL_BUSY_STATUS_TEXT;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ConnectionPhase {
     #[default]
     Idle,
@@ -10,7 +12,18 @@ pub enum ConnectionPhase {
     Stopping,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl ConnectionPhase {
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Connecting => "connecting",
+            Self::Active => "active",
+            Self::Stopping => "stopping",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiStatusKind {
     Idle,
     Connecting,
@@ -23,7 +36,23 @@ pub enum UiStatusKind {
     Thinking,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl UiStatusKind {
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Connecting => "connecting",
+            Self::Stopping => "stopping",
+            Self::Reconnecting => "reconnecting",
+            Self::Listening => "listening",
+            Self::Muted => "muted",
+            Self::Speaking => "speaking",
+            Self::ToolRunning => "tool_running",
+            Self::Thinking => "thinking",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UiStatusTone {
     Idle,
     Connecting,
@@ -34,6 +63,20 @@ pub enum UiStatusTone {
     Busy,
 }
 
+impl UiStatusTone {
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Connecting => "connecting",
+            Self::Stopping => "stopping",
+            Self::Listening => "listening",
+            Self::Muted => "muted",
+            Self::Speaking => "speaking",
+            Self::Busy => "busy",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UiStatusView<'a> {
     pub kind: UiStatusKind,
@@ -41,8 +84,23 @@ pub struct UiStatusView<'a> {
     pub status_text: &'a str,
 }
 
+/// Serializable owned snapshot of [`SessionUiState`] suitable for cross-FFI UI rendering (e.g., Android).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionUiSnapshot {
+    pub connection: ConnectionPhase,
+    pub kind: UiStatusKind,
+    pub tone: UiStatusTone,
+    pub status_text: String,
+    pub is_playing: bool,
+    pub is_barge_in_active: bool,
+    pub mic_muted: bool,
+    pub screen_active: bool,
+    pub activity_state: ServerActivityState,
+    pub active_tool: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DesktopUiState {
+pub struct SessionUiState {
     pub connection: ConnectionPhase,
     pub is_playing: bool,
     pub is_barge_in_active: bool,
@@ -51,7 +109,7 @@ pub struct DesktopUiState {
     pub server_activity: ServerActivity,
 }
 
-impl Default for DesktopUiState {
+impl Default for SessionUiState {
     fn default() -> Self {
         Self {
             connection: ConnectionPhase::Idle,
@@ -64,7 +122,7 @@ impl Default for DesktopUiState {
     }
 }
 
-impl DesktopUiState {
+impl SessionUiState {
     pub fn on_connect_started(&mut self) {
         self.connection = ConnectionPhase::Connecting;
         self.is_playing = false;
@@ -127,7 +185,24 @@ impl DesktopUiState {
         }
     }
 
-    /// Derive the deterministic UI status view according to the desktop priority hierarchy.
+    /// Build an owned serializable snapshot of the current UI state and derived status view.
+    pub fn snapshot(&self) -> SessionUiSnapshot {
+        let view = self.derive_status();
+        SessionUiSnapshot {
+            connection: self.connection,
+            kind: view.kind,
+            tone: view.tone,
+            status_text: view.status_text.to_string(),
+            is_playing: self.is_playing,
+            is_barge_in_active: self.is_barge_in_active,
+            mic_muted: self.mic_muted,
+            screen_active: self.screen_active,
+            activity_state: self.server_activity.state,
+            active_tool: self.server_activity.tool.clone(),
+        }
+    }
+
+    /// Derive the deterministic UI status view according to the shared priority hierarchy.
     pub fn derive_status(&self) -> UiStatusView<'_> {
         match self.connection {
             ConnectionPhase::Connecting => UiStatusView {
@@ -228,7 +303,7 @@ mod tests {
 
     #[test]
     fn derive_status_covers_all_9_priority_states() {
-        let mut ui = DesktopUiState::default();
+        let mut ui = SessionUiState::default();
 
         // 3. Idle
         let v = ui.derive_status();

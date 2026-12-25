@@ -483,7 +483,7 @@ mod tests {
         );
         assert_eq!(res.response["verification"]["status"], "unavailable");
         assert!(res.post_action_frame.is_some());
-        assert!(res.observation.unwrap().mutates_desktop);
+        assert!(res.observation.unwrap().mutates_ui);
         assert_eq!(snapshot.call_count(), 2);
         assert_eq!(
             grounder.calls(),

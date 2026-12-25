@@ -8,7 +8,7 @@ pub mod ui_state;
 
 pub use guard::{
     CallSignature, DEFAULT_MAX_BLOCKED_BEFORE_HARD_TRIP, DEFAULT_MAX_CONSECUTIVE_FAILURES,
-    DEFAULT_MAX_REPEAT_INEFFECTIVE_CALLS, DEFAULT_MAX_STAGNANT_DESKTOP_STEPS,
+    DEFAULT_MAX_REPEAT_INEFFECTIVE_CALLS, DEFAULT_MAX_STAGNANT_UI_STEPS,
     DEFAULT_MAX_TOOL_CALLS_PER_TURN, GuardBlock, GuardBlockReason, MAX_MAX_TOOL_CALLS_PER_TURN,
     MIN_MAX_TOOL_CALLS_PER_TURN, PreCallDecision, SessionGuard, SessionGuardConfig,
     inject_guardrail_warning,
@@ -16,8 +16,8 @@ pub use guard::{
 pub use policy::{PolicyDecision, PolicyDenial, ToolPolicy};
 pub use prompt::{
     ANDROID_PLATFORM_CONTEXT, BASE_SYSTEM_INSTRUCTION, INITIAL_GREETING_TRIGGER,
-    build_effective_system_instruction, build_effective_system_instruction_with_platform,
-    detect_platform_context, platform_context_for_android,
+    PlatformPromptProfile, build_effective_system_instruction,
+    build_effective_system_instruction_with_profile, detect_desktop_platform_context,
 };
 pub use runner::{
     MAX_VIDEO_FRAME_BYTES, SessionCommand, SessionEvent, SessionHandle, StartSessionOptions,
@@ -29,5 +29,5 @@ pub use tool::{
     ToolObservation, ToolOutcome, ToolRegistry, ToolVisualFrame,
 };
 pub use ui_state::{
-    ConnectionPhase, DesktopUiState, UiStatusKind, UiStatusTone, UiStatusView,
+    ConnectionPhase, SessionUiSnapshot, SessionUiState, UiStatusKind, UiStatusTone, UiStatusView,
 };

@@ -1,6 +1,6 @@
 package com.gehihiwibu.android.service
 
-import org.json.JSONObject
+import com.gehihiwibu.android.uniffi.AndroidBridgeEvent
 
 enum class SessionPhase {
     IDLE,
@@ -22,102 +22,16 @@ data class AgentSessionUiState(
     val lastError: String? = null
 )
 
-sealed class AgentBridgeEvent {
-    data class Ready(
-        val model: String,
-        val voice: String,
-        val webSearchEnabled: Boolean
-    ) : AgentBridgeEvent()
-
-    data class Activity(
-        val state: String,
-        val label: String,
-        val tool: String?
-    ) : AgentBridgeEvent()
-
-    data class ToolError(
-        val tool: String,
-        val message: String
-    ) : AgentBridgeEvent()
-
-    data class PlaybackState(val playing: Boolean) : AgentBridgeEvent()
-
-    data class BargeIn(val active: Boolean) : AgentBridgeEvent()
-
-    data object Interrupted : AgentBridgeEvent()
-
-    data object TurnComplete : AgentBridgeEvent()
-
-    data class GoAway(val timeLeft: String?) : AgentBridgeEvent()
-
-    data class Error(val message: String) : AgentBridgeEvent()
-
-    data object Stopped : AgentBridgeEvent()
-
-    data class Unknown(val rawType: String) : AgentBridgeEvent()
-}
-
-fun parseBridgeEvent(eventJson: String): AgentBridgeEvent? {
-    return try {
-        val obj = JSONObject(eventJson)
-        val type = obj.optString("type", "").trim()
-        if (type.isEmpty()) {
-            return null
-        }
-
-        when (type) {
-            "ready" -> AgentBridgeEvent.Ready(
-                model = obj.optString("model", ""),
-                voice = obj.optString("voice", ""),
-                webSearchEnabled = obj.optBoolean("web_search_enabled", false)
-            )
-
-            "activity" -> AgentBridgeEvent.Activity(
-                state = obj.optString("state", "idle"),
-                label = obj.optString("label", ""),
-                tool = obj.optNullableString("tool")
-            )
-
-            "tool_error" -> AgentBridgeEvent.ToolError(
-                tool = obj.optString("tool", ""),
-                message = obj.optString("message", "")
-            )
-
-            "playback_state" -> AgentBridgeEvent.PlaybackState(
-                playing = obj.optBoolean("playing", false)
-            )
-
-            "barge_in" -> AgentBridgeEvent.BargeIn(
-                active = obj.optBoolean("active", false)
-            )
-
-            "interrupted" -> AgentBridgeEvent.Interrupted
-
-            "turn_complete" -> AgentBridgeEvent.TurnComplete
-
-            "go_away" -> AgentBridgeEvent.GoAway(
-                timeLeft = obj.optNullableString("time_left")
-            )
-
-            "error" -> AgentBridgeEvent.Error(
-                message = obj.optString("message", "")
-            )
-
-            "stopped" -> AgentBridgeEvent.Stopped
-
-            else -> AgentBridgeEvent.Unknown(type)
-        }
-    } catch (_: Throwable) {
-        null
-    }
-}
-
+/**
+ * Pure reducer mapping typed UniFFI [AndroidBridgeEvent]s (whose UI status text/priority
+ * is computed once inside Rust's `live_session::SessionUiState`) into [AgentSessionUiState].
+ */
 fun reduceSessionState(
     current: AgentSessionUiState,
-    event: AgentBridgeEvent
+    event: AndroidBridgeEvent
 ): AgentSessionUiState {
     return when (event) {
-        is AgentBridgeEvent.Ready -> current.copy(
+        is AndroidBridgeEvent.Ready -> current.copy(
             phase = SessionPhase.RUNNING,
             statusText = "Đang lắng nghe...",
             lastError = null,
@@ -125,43 +39,44 @@ fun reduceSessionState(
             voice = event.voice
         )
 
-        is AgentBridgeEvent.Activity -> {
-            val nextStatus = event.label.trim().ifEmpty {
-                when (event.state) {
-                    "reconnecting" -> "Đang kết nối lại..."
-                    "thinking" -> "Đang suy nghĩ..."
-                    "tool_running" -> "Đang thực hiện thao tác..."
-                    "idle" -> "Đang lắng nghe..."
-                    else -> current.statusText
+        is AndroidBridgeEvent.UiStateChanged -> {
+            val ui = event.ui
+            val nextPhase = when (ui.phase) {
+                "starting" -> SessionPhase.STARTING
+                "running", "stopping" -> SessionPhase.RUNNING
+                else -> if (current.lastError != null && current.phase == SessionPhase.ERROR) {
+                    SessionPhase.ERROR
+                } else {
+                    SessionPhase.IDLE
                 }
             }
+            val nextStatus = if (nextPhase == SessionPhase.ERROR) {
+                current.lastError ?: ui.statusText
+            } else {
+                ui.statusText
+            }
             current.copy(
-                activityState = event.state,
-                activeTool = event.tool,
-                statusText = nextStatus
+                phase = nextPhase,
+                statusText = nextStatus,
+                activityState = ui.activityState,
+                activeTool = ui.activeTool,
+                playing = ui.playing,
+                micMuted = ui.micMuted,
+                screenActive = ui.screenActive
             )
         }
 
-        is AgentBridgeEvent.PlaybackState -> current.copy(
-            playing = event.playing,
-            statusText = if (current.activityState == "idle") {
-                if (event.playing) "Đang nói..." else "Đang lắng nghe..."
-            } else {
-                current.statusText
-            }
-        )
-
-        is AgentBridgeEvent.ToolError -> current.copy(
+        is AndroidBridgeEvent.ToolError -> current.copy(
             lastError = event.message
         )
 
-        is AgentBridgeEvent.Error -> current.copy(
+        is AndroidBridgeEvent.Error -> current.copy(
             lastError = event.message,
             statusText = event.message,
             phase = SessionPhase.ERROR
         )
 
-        AgentBridgeEvent.Stopped -> {
+        is AndroidBridgeEvent.Stopped -> {
             val nextPhase = if (current.lastError != null && current.phase == SessionPhase.ERROR) {
                 SessionPhase.ERROR
             } else {
@@ -181,14 +96,6 @@ fun reduceSessionState(
             )
         }
 
-        AgentBridgeEvent.Interrupted -> current.copy(playing = false)
-
-        is AgentBridgeEvent.BargeIn,
-        AgentBridgeEvent.TurnComplete,
-        is AgentBridgeEvent.GoAway,
-        is AgentBridgeEvent.Unknown -> current
+        is AndroidBridgeEvent.GoAway -> current
     }
 }
-
-private fun JSONObject.optNullableString(key: String): String? =
-    if (!has(key) || isNull(key)) null else optString(key)

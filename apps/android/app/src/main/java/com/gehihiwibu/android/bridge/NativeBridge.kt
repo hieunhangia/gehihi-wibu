@@ -2,6 +2,11 @@ package com.gehihiwibu.android.bridge
 
 import android.content.Context
 
+/**
+ * Minimal JNI initializer exclusively for registering Android Context with Rust's `ndk_context`
+ * (required by `cpal`/Oboe audio) and Android logcat tracing.
+ * All application calls go through typed UniFFI bindings (`com.gehihiwibu.android.uniffi`).
+ */
 object NativeBridge {
     @Volatile
     private var loaded: Boolean = false
@@ -21,29 +26,5 @@ object NativeBridge {
     }
 
     @JvmStatic
-    external fun nativeInit(appContext: Context, hostCallback: HostBridgeCallback): Boolean
-
-    @JvmStatic
-    external fun nativeStartSession(configJson: String): String
-
-    @JvmStatic
-    external fun nativeStopSession()
-
-    @JvmStatic
-    external fun nativeIsRunning(): Boolean
-
-    @JvmStatic
-    external fun nativeSetMicMuted(muted: Boolean): String
-
-    @JvmStatic
-    external fun nativeSetScreenActive(active: Boolean): String
-
-    @JvmStatic
-    external fun nativeSendVideoFrame(mimeType: String, data: ByteArray): Boolean
-
-    @JvmStatic
-    external fun nativeSendText(text: String): String
-
-    @JvmStatic
-    external fun nativeCancelActiveTools(): String
+    external fun nativeInitAndroidContext(appContext: Context): Boolean
 }

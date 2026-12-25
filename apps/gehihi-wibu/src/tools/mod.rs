@@ -1,4 +1,3 @@
-pub mod avatar_state;
 pub mod policy;
 pub mod press_hotkey;
 
@@ -12,7 +11,7 @@ use avatar_core::AvatarStateCommand;
 use live_session::ToolRegistry;
 use tokio::sync::broadcast;
 
-pub use avatar_state::{SET_AVATAR_STATE_TOOL_NAME, SetAvatarStateTool};
+pub use agent_tools::avatar_state::{SET_AVATAR_STATE_TOOL_NAME, SetAvatarStateTool};
 pub use policy::DesktopToolPolicy;
 pub use press_hotkey::{PRESS_HOTKEY_TOOL_NAME, PressHotkeyTool};
 
@@ -75,10 +74,10 @@ pub fn build_desktop_tools(config: &DesktopToolsConfig) -> Result<DesktopToolBun
             && config.common.vlm.is_some());
 
     let control_ports =
-        needs_control_ports.then(desktop_io::control::create_platform_control_ports);
+        needs_control_ports.then(crate::platform::create_control_ports);
     let system_control = common_enabled
         .system_control
-        .then(desktop_io::control::create_platform_system_control);
+        .then(crate::platform::create_system_control);
 
     let ports = CommonToolPorts {
         typer: control_ports.as_ref().map(|p| Arc::clone(&p.typer)),

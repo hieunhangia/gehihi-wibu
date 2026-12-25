@@ -8,7 +8,7 @@ cp .env.example .env
 
 ## Bảng biến môi trường đầy đủ
 
-Tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/gehihi-wibu/src/config.rs`, `apps/gehihi-wibu/src/avatar/catalog.rs`, `crates/avatar-core/src/pose_engine.rs`, `crates/voice-audio/src/voice_fx.rs`, `apps/gehihi-wibu/src/ui/shell.rs`, `apps/gehihi-wibu/src/ui/winit_window.rs`, `apps/gehihi-wibu/src/ui/gpu.rs`, `apps/gehihi-wibu/src/ui/renderer.rs` và `apps/gehihi-wibu/src/main.rs`:
+Tổng hợp toàn bộ biến môi trường được hỗ trợ trong `apps/gehihi-wibu/src/config.rs`, `apps/gehihi-wibu/src/avatar/catalog.rs`, `crates/avatar-core/src/pose_engine.rs`, `crates/voice-audio/src/voice_fx.rs`, `apps/gehihi-wibu/src/ui/shell/mod.rs`, `apps/gehihi-wibu/src/ui/shell/winit.rs`, `apps/gehihi-wibu/src/ui/gpu.rs`, `apps/gehihi-wibu/src/ui/renderer.rs` và `apps/gehihi-wibu/src/main.rs`:
 
 | Biến | Bắt buộc | Mặc định | Mô tả |
 | :--- | :---: | :--- | :--- |

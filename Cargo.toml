@@ -2,16 +2,19 @@
 members = [
     "apps/gehihi-wibu",
     "crates/agent-tools",
-    "crates/android-bridge",
     "crates/avatar-core",
     "crates/avatar-wgpu",
-    "crates/desktop-io",
     "crates/gemini-live",
     "crates/live-session",
     "crates/platform-ports",
+    "crates/session-runtime",
     "crates/tavily-client",
     "crates/vlm-client",
     "crates/voice-audio",
+    "platforms/android-bridge",
+    "platforms/desktop-common",
+    "platforms/wayland",
+    "platforms/windows",
 ]
 default-members = ["apps/gehihi-wibu"]
 resolver = "3"
@@ -25,10 +28,13 @@ edition = "2024"
 agent-tools = { path = "crates/agent-tools" }
 avatar-core = { path = "crates/avatar-core" }
 avatar-wgpu = { path = "crates/avatar-wgpu" }
-desktop-io = { path = "crates/desktop-io" }
 gemini-live = { path = "crates/gemini-live" }
 live-session = { path = "crates/live-session" }
+platform-desktop-common = { path = "platforms/desktop-common" }
 platform-ports = { path = "crates/platform-ports" }
+platform-wayland = { path = "platforms/wayland" }
+platform-windows = { path = "platforms/windows" }
+session-runtime = { path = "crates/session-runtime" }
 tavily-client = { path = "crates/tavily-client" }
 vlm-client = { path = "crates/vlm-client" }
 voice-audio = { path = "crates/voice-audio" }
@@ -63,11 +69,13 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 smithay-client-toolkit = "0.21"
 sonora = "0.3"
+thiserror = "2"
 tokio = "1.50"
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 tracing-android = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uniffi = "0.32"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }

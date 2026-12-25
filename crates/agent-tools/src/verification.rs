@@ -37,7 +37,7 @@ fn unavailable_verification(
             "hint": HINT_UNAVAILABLE,
         }),
         observation: ToolObservation {
-            mutates_desktop: true,
+            mutates_ui: true,
             screen_changed: None,
             screen_fingerprint,
         },
@@ -125,7 +125,7 @@ pub async fn verify_post_action(
                 (
                     Value::Object(map),
                     ToolObservation {
-                        mutates_desktop: true,
+                        mutates_ui: true,
                         screen_changed: Some(diff.screen_changed),
                         screen_fingerprint: Some(diff.after_fingerprint),
                     },
@@ -140,7 +140,7 @@ pub async fn verify_post_action(
                         "hint": HINT_UNAVAILABLE,
                     }),
                     ToolObservation {
-                        mutates_desktop: true,
+                        mutates_ui: true,
                         screen_changed: None,
                         screen_fingerprint: None,
                     },
@@ -156,7 +156,7 @@ pub async fn verify_post_action(
                     "hint": HINT_UNAVAILABLE,
                 }),
                 ToolObservation {
-                    mutates_desktop: true,
+                    mutates_ui: true,
                     screen_changed: None,
                     screen_fingerprint: fp,
                 },
@@ -292,7 +292,7 @@ mod tests {
         assert!(v_global.json["global_diff_pct"].as_f64().unwrap() > 90.0);
         assert!(v_global.json.get("local_diff_pct").is_none());
         assert!(v_global.json.get("hint").is_none());
-        assert!(v_global.observation.mutates_desktop);
+        assert!(v_global.observation.mutates_ui);
         assert_eq!(v_global.observation.screen_changed, Some(true));
         assert!(v_global.observation.screen_fingerprint.is_some());
         assert!(v_global.post_action_frame.is_some());
@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(v_local.json["status"], "changed");
         assert_eq!(v_local.json["screen_changed"], true);
         assert!(v_local.json["local_diff_pct"].as_f64().unwrap() > 0.0);
-        assert!(v_local.observation.mutates_desktop);
+        assert!(v_local.observation.mutates_ui);
         assert_eq!(v_local.observation.screen_changed, Some(true));
         assert!(v_local.post_action_frame.is_some());
     }
@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(v.json["global_diff_pct"], 0.0);
         assert_eq!(v.json["local_diff_pct"], 0.0);
         assert!(!v.json["hint"].as_str().unwrap().is_empty());
-        assert!(v.observation.mutates_desktop);
+        assert!(v.observation.mutates_ui);
         assert_eq!(v.observation.screen_changed, Some(false));
         assert!(v.observation.screen_fingerprint.is_some());
         assert!(v.post_action_frame.is_some());
@@ -349,7 +349,7 @@ mod tests {
         assert_eq!(v.json["status"], "unavailable");
         assert!(v.json["screen_changed"].is_null());
         assert!(!v.json["hint"].as_str().unwrap().is_empty());
-        assert!(v.observation.mutates_desktop);
+        assert!(v.observation.mutates_ui);
         assert_eq!(v.observation.screen_changed, None);
         assert_eq!(v.observation.screen_fingerprint, None);
         assert!(v.post_action_frame.is_none());
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(v.json["status"], "unavailable");
         assert!(v.json["screen_changed"].is_null());
         assert!(!v.json["hint"].as_str().unwrap().is_empty());
-        assert!(v.observation.mutates_desktop);
+        assert!(v.observation.mutates_ui);
         assert_eq!(v.observation.screen_changed, None);
         assert_eq!(v.observation.screen_fingerprint, Some(expected_fp));
         assert!(v.post_action_frame.is_some());
@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(v.json["status"], "unavailable");
         assert!(v.json["screen_changed"].is_null());
         assert!(!v.json["hint"].as_str().unwrap().is_empty());
-        assert!(v.observation.mutates_desktop);
+        assert!(v.observation.mutates_ui);
         assert_eq!(v.observation.screen_changed, None);
         assert_eq!(v.observation.screen_fingerprint, None);
         assert!(v.post_action_frame.is_some());
@@ -405,7 +405,7 @@ mod tests {
             PostActionVerification {
                 json: json!({ "status": "changed", "screen_changed": true }),
                 observation: ToolObservation {
-                    mutates_desktop: true,
+                    mutates_ui: true,
                     screen_changed: Some(true),
                     screen_fingerprint: Some(42),
                 },
@@ -428,7 +428,7 @@ mod tests {
             PostActionVerification {
                 json: json!({ "status": "unchanged", "screen_changed": false }),
                 observation: ToolObservation {
-                    mutates_desktop: true,
+                    mutates_ui: true,
                     screen_changed: Some(false),
                     screen_fingerprint: Some(7),
                 },
@@ -451,7 +451,7 @@ mod tests {
             PostActionVerification {
                 json: json!({ "status": "unavailable", "screen_changed": null }),
                 observation: ToolObservation {
-                    mutates_desktop: true,
+                    mutates_ui: true,
                     screen_changed: None,
                     screen_fingerprint: None,
                 },

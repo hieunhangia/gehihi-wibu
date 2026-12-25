@@ -1,17 +1,13 @@
-# Keep JNI bridge entry points and callback interface called from Rust (libandroid_bridge.so)
+# Keep minimal JNI context initializer called from Kotlin
 -keep class com.gehihiwibu.android.bridge.NativeBridge {
     *;
 }
 
--keep interface com.gehihiwibu.android.bridge.HostBridgeCallback {
-    public java.lang.String dispatchHostRequest(java.lang.String);
-    public void onSessionEvent(java.lang.String);
-}
-
--keep class * implements com.gehihiwibu.android.bridge.HostBridgeCallback {
-    public java.lang.String dispatchHostRequest(java.lang.String);
-    public void onSessionEvent(java.lang.String);
-}
+# Preserve UniFFI generated bindings and JNA runtime
+-keep class com.gehihiwibu.android.uniffi.** { *; }
+-keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.Structure { *; }
+-keep class * implements com.sun.jna.Callback { *; }
 
 # Preserve LiteRT-LM and LiteRT runtime JNI bindings under R8
 -keep class com.google.ai.edge.litertlm.** { *; }

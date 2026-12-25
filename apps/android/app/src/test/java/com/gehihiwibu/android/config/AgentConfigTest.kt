@@ -1,8 +1,8 @@
 package com.gehihiwibu.android.config
 
-import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -79,47 +79,32 @@ class AgentConfigTest {
     }
 
     @Test
-    fun toSessionConfigJson_emitsDefaultsAndOmitsLegacyFields() {
+    fun toBridgeConfig_emitsTypedDefaults() {
         val config = AgentConfig(
             geminiApiKey = "  my-secret  ",
             tavilyApiKey = "   ",
             enableLocalVlm = false
         )
 
-        val json = JSONObject(config.toSessionConfigJson())
-        assertEquals("my-secret", json.getString("gemini_api_key"))
-        assertEquals("ja-jp-assistant-7", json.getString("voice"))
-        assertEquals("minimal", json.getString("thinking_level"))
-        assertEquals("medium", json.getString("media_resolution"))
-        assertEquals("https://api.tavily.com/search", json.getString("tavily_api_url"))
-        assertEquals(50, json.getInt("max_tool_calls_per_turn"))
-        assertFalse(json.has("gemini_model"))
-        assertFalse(json.has("language_code"))
-        assertFalse(json.has("proactive_video"))
-        assertFalse(json.has("tavily_api_key"))
-        assertFalse(json.has("vlm"))
-        assertFalse(json.getBoolean("enable_local_vlm"))
-
-        val fx = json.getJSONObject("voice_fx")
-        assertEquals("anime_cute", fx.getString("preset"))
-        assertFalse(fx.has("pitch_semitones"))
-        assertFalse(fx.has("formant_brightness"))
-        assertFalse(fx.has("chest_cut_db"))
-
-        val tools = json.getJSONObject("enabled_tools")
-        assertTrue(tools.getBoolean("web_search"))
-        assertTrue(tools.getBoolean("type_text"))
-        assertTrue(tools.getBoolean("clipboard"))
-        assertTrue(tools.getBoolean("wait"))
-        assertTrue(tools.getBoolean("click_screen"))
-        assertTrue(tools.getBoolean("scroll_screen"))
-        assertTrue(tools.getBoolean("drag_screen"))
-        assertTrue(tools.getBoolean("system_control"))
-        assertTrue(tools.getBoolean("device_control"))
+        val bridge = config.toBridgeConfig()
+        assertEquals("my-secret", bridge.geminiApiKey)
+        assertEquals("ja-jp-assistant-7", bridge.voice)
+        assertEquals("minimal", bridge.thinkingLevel)
+        assertEquals("medium", bridge.mediaResolution)
+        assertEquals("https://api.tavily.com/search", bridge.tavilyApiUrl)
+        assertEquals(50u, bridge.maxToolCallsPerTurn)
+        assertNull(bridge.tavilyApiKey)
+        assertFalse(bridge.enableLocalVlm)
+        assertEquals("anime_cute", bridge.voiceFx.preset)
+        assertNull(bridge.voiceFx.pitchSemitones)
+        assertNull(bridge.voiceFx.formantBrightness)
+        assertNull(bridge.voiceFx.chestCutDb)
+        assertTrue(bridge.enabledTools.webSearch)
+        assertTrue(bridge.enabledTools.deviceControl)
     }
 
     @Test
-    fun toSessionConfigJson_emitsFullOverrides() {
+    fun toBridgeConfig_emitsFullOverrides() {
         val config = AgentConfig(
             geminiApiKey = "k",
             voice = "Puck",
@@ -139,24 +124,20 @@ class AgentConfigTest {
             enableLocalVlm = true
         )
 
-        val json = JSONObject(config.toSessionConfigJson())
-        assertEquals("Puck", json.getString("voice"))
-        assertEquals("high", json.getString("thinking_level"))
-        assertEquals("auto", json.getString("media_resolution"))
-        assertEquals("tvly-123", json.getString("tavily_api_key"))
-        assertEquals("https://tavily.local/search", json.getString("tavily_api_url"))
-        assertEquals(120, json.getInt("max_tool_calls_per_turn"))
-        assertTrue(json.getBoolean("enable_local_vlm"))
-
-        val fx = json.getJSONObject("voice_fx")
-        assertEquals("anime_soft", fx.getString("preset"))
-        assertEquals(2.4, fx.getDouble("pitch_semitones"), 1e-6)
-        assertEquals(0.35, fx.getDouble("formant_brightness"), 1e-6)
-        assertEquals(-4.5, fx.getDouble("chest_cut_db"), 1e-6)
-
-        val tools = json.getJSONObject("enabled_tools")
-        assertFalse(tools.getBoolean("web_search"))
-        assertFalse(tools.getBoolean("device_control"))
-        assertTrue(tools.getBoolean("type_text"))
+        val bridge = config.toBridgeConfig()
+        assertEquals("Puck", bridge.voice)
+        assertEquals("high", bridge.thinkingLevel)
+        assertEquals("auto", bridge.mediaResolution)
+        assertEquals("tvly-123", bridge.tavilyApiKey)
+        assertEquals("https://tavily.local/search", bridge.tavilyApiUrl)
+        assertEquals(120u, bridge.maxToolCallsPerTurn)
+        assertTrue(bridge.enableLocalVlm)
+        assertEquals("anime_soft", bridge.voiceFx.preset)
+        assertEquals(2.4f, bridge.voiceFx.pitchSemitones!!, 1e-5f)
+        assertEquals(0.35f, bridge.voiceFx.formantBrightness!!, 1e-5f)
+        assertEquals(-4.5f, bridge.voiceFx.chestCutDb!!, 1e-5f)
+        assertFalse(bridge.enabledTools.webSearch)
+        assertFalse(bridge.enabledTools.deviceControl)
+        assertTrue(bridge.enabledTools.typeText)
     }
 }

@@ -96,6 +96,51 @@ fi
 echo ""
 echo "APK built successfully:"
 echo "  ${APK_PATH}"
+
+# Verify 16KB ELF LOAD alignment on every native library inside the APK (including libjnidispatch.so).
+NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_HOME}/ndk/30.0.16248370}"
+READELF_BIN=""
+for candidate in "${NDK_DIR}"/toolchains/llvm/prebuilt/*/bin/llvm-readelf; do
+    if [[ -x "${candidate}" ]]; then
+        READELF_BIN="${candidate}"
+        break
+    fi
+done
+if [[ -n "${READELF_BIN}" ]]; then
+    TMP_SO_DIR="$(mktemp -d)"
+    trap 'rm -rf "${TMP_SO_DIR}"' EXIT
+    python3 -c '
+import sys, zipfile
+apk, out = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(apk) as z:
+    for n in z.namelist():
+        if n.startswith("lib/") and n.endswith(".so"):
+            z.extract(n, out)
+' "${APK_PATH}" "${TMP_SO_DIR}"
+    SO_FAILED=0
+    while IFS= read -r so_file; do
+        [[ -z "${so_file}" ]] && continue
+        LOAD_LINES="$("${READELF_BIN}" -lW "${so_file}" | awk '$1 == "LOAD"')"
+        while IFS= read -r line; do
+            [[ -z "${line}" ]] && continue
+            align_hex="$(awk '{print $NF}' <<< "${line}")"
+            if [[ "${align_hex}" =~ ^0x[0-9a-fA-F]+$ ]]; then
+                align_dec=$((align_hex))
+                if (( align_dec < 0x4000 )); then
+                    echo "Error: APK library ${so_file#"${TMP_SO_DIR}/"} has LOAD alignment ${align_hex} (< 0x4000)!" >&2
+                    SO_FAILED=1
+                fi
+            fi
+        done <<< "${LOAD_LINES}"
+        echo "  Verified 16KB alignment: ${so_file#"${TMP_SO_DIR}/"}"
+    done < <(find "${TMP_SO_DIR}" -name '*.so' | sort)
+    if (( SO_FAILED != 0 )); then
+        exit 1
+    fi
+else
+    echo "Warning: llvm-readelf not found under ${NDK_DIR}/toolchains/llvm/prebuilt/*/bin; skipping APK 16KB alignment check." >&2
+fi
+
 echo ""
 echo "Install via adb:"
 echo "  adb install -r \"${APK_PATH}\""

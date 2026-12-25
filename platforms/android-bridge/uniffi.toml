@@ -1,0 +1,5 @@
+[crates.android_bridge.bindings.kotlin]
+package_name = "com.gehihiwibu.android.uniffi"
+cdylib_name = "android_bridge"
+android = true
+android_cleaner = true

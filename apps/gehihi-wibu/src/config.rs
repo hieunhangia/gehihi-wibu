@@ -3,8 +3,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use agent_tools::{CommonToolEnableConfig, CommonToolsConfig};
-use gemini_live::DEFAULT_GEMINI_MODEL;
+use agent_tools::CommonToolEnableConfig;
 use gemini_live::client::GeminiSessionConfig;
 use gemini_live::protocol::{MediaResolution, ThinkingLevel};
 use live_session::{
@@ -239,18 +238,45 @@ impl AppConfig {
         })
     }
 
+    /// Build a canonical [`session_runtime::CoreSessionConfig`] from this desktop config.
+    pub fn to_core_session_config(&self) -> session_runtime::CoreSessionConfig {
+        session_runtime::CoreSessionConfig {
+            gemini_api_key: self.gemini_api_key.clone(),
+            gemini_ws_url: Some(DEFAULT_GEMINI_WS_URL.to_string()),
+            voice: Some(self.gemini_voice.clone()),
+            thinking_level: self.gemini_thinking_level.map(|l| match l {
+                ThinkingLevel::Minimal => "minimal".to_string(),
+                ThinkingLevel::Low => "low".to_string(),
+                ThinkingLevel::Medium => "medium".to_string(),
+                ThinkingLevel::High => "high".to_string(),
+            }),
+            media_resolution: Some(match self.gemini_media_resolution {
+                Some(MediaResolution::Low) => "low".to_string(),
+                Some(MediaResolution::Medium) => "medium".to_string(),
+                Some(MediaResolution::High) => "high".to_string(),
+                None => "auto".to_string(),
+            }),
+            max_tool_calls_per_turn: Some(self.session_guard.max_tool_calls_per_turn),
+            enabled_tools: self.enabled_tools.common.clone(),
+            tavily_api_key: self.tavily_api_key.clone(),
+            tavily_api_url: Some(self.tavily_api_url.clone()),
+            vlm: self.vlm.clone(),
+            include_desktop_paste_hints: true,
+            ..session_runtime::CoreSessionConfig::default()
+        }
+    }
+
     /// Build a `DesktopToolsConfig` from this application configuration and discovered animation clips.
     pub fn to_desktop_tools_config(
         &self,
         available_animation_clips: Vec<String>,
     ) -> DesktopToolsConfig {
+        let common = self
+            .to_core_session_config()
+            .to_common_tools_config()
+            .expect("AppConfig is already validated");
         DesktopToolsConfig {
-            common: CommonToolsConfig {
-                tavily_api_key: self.tavily_api_key.clone(),
-                tavily_api_url: self.tavily_api_url.clone(),
-                vlm: self.vlm.clone(),
-                enabled_tools: self.enabled_tools.common.clone(),
-            },
+            common,
             press_hotkey: self.enabled_tools.press_hotkey,
             set_avatar_state: self.enabled_tools.set_avatar_state,
             available_animation_clips,
@@ -260,20 +286,9 @@ impl AppConfig {
 
 impl From<&AppConfig> for GeminiSessionConfig {
     fn from(cfg: &AppConfig) -> Self {
-        Self {
-            ws_url: DEFAULT_GEMINI_WS_URL.to_string(),
-            api_key: cfg.gemini_api_key.clone(),
-            model: DEFAULT_GEMINI_MODEL.to_string(),
-            voice: cfg.gemini_voice.clone(),
-            language_code: None,
-            system_instruction: String::new(),
-            tool_declarations: Vec::new(),
-            thinking_level: cfg.gemini_thinking_level,
-            media_resolution: cfg.gemini_media_resolution,
-            proactive_video: true,
-            enable_session_resumption: true,
-            session_resumption_handle: None,
-        }
+        cfg.to_core_session_config()
+            .to_gemini_config()
+            .expect("AppConfig is already validated")
     }
 }
 
@@ -391,10 +406,29 @@ mod tests {
 
         let session_cfg = GeminiSessionConfig::from(&cfg);
         assert_eq!(session_cfg.ws_url, DEFAULT_GEMINI_WS_URL);
-        assert_eq!(session_cfg.model, DEFAULT_GEMINI_MODEL);
+        assert_eq!(session_cfg.model, gemini_live::DEFAULT_GEMINI_MODEL);
         assert_eq!(session_cfg.language_code, None);
         assert!(session_cfg.proactive_video);
         assert!(session_cfg.enable_session_resumption);
+
+        let auto_cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k1"),
+            ("GEMINI_VOICE", "v1"),
+            ("GEMINI_MEDIA_RESOLUTION", "auto"),
+        ]))
+        .unwrap();
+        assert_eq!(auto_cfg.gemini_media_resolution, None);
+        assert_eq!(GeminiSessionConfig::from(&auto_cfg).media_resolution, None);
+
+        let default_cfg = AppConfig::from_lookup(map_lookup(&[
+            ("GEMINI_API_KEY", "k1"),
+            ("GEMINI_VOICE", "v1"),
+        ]))
+        .unwrap();
+        assert_eq!(
+            GeminiSessionConfig::from(&default_cfg).media_resolution,
+            Some(MediaResolution::Medium)
+        );
     }
 
     #[test]
@@ -470,7 +504,7 @@ mod tests {
             });
 
         assert_eq!(session_cfg.ws_url, DEFAULT_GEMINI_WS_URL);
-        assert_eq!(session_cfg.model, DEFAULT_GEMINI_MODEL);
+        assert_eq!(session_cfg.model, gemini_live::DEFAULT_GEMINI_MODEL);
         assert_eq!(session_cfg.api_key, "my-secret-api-key");
         assert_eq!(session_cfg.language_code, None);
         assert_eq!(session_cfg.thinking_level, Some(ThinkingLevel::High));

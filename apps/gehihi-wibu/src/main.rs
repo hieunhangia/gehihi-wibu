@@ -12,12 +12,12 @@ use gehihi_wibu::ui::shell::run_adaptive_desktop;
 use live_session::ToolRegistry;
 
 #[cfg(debug_assertions)]
-const DEFAULT_LOG_FILTER: &str = "info,gehihi_wibu=debug,agent_tools=debug,avatar_core=debug,avatar_wgpu=debug,desktop_io=debug,gemini_live=debug,live_session=debug,tavily_client=debug,vlm_client=debug,voice_audio=debug";
+const DEFAULT_LOG_FILTER: &str = "info,gehihi_wibu=debug,agent_tools=debug,avatar_core=debug,avatar_wgpu=debug,gemini_live=debug,live_session=debug,platform_desktop_common=debug,platform_wayland=debug,platform_windows=debug,session_runtime=debug,tavily_client=debug,vlm_client=debug,voice_audio=debug";
 #[cfg(not(debug_assertions))]
 const DEFAULT_LOG_FILTER: &str = "info";
 
 fn main() -> anyhow::Result<()> {
-    desktop_io::init_windows_dpi_awareness();
+    gehihi_wibu::platform::init_dpi_awareness();
     dotenvy::dotenv().ok();
 
     let filter = EnvFilter::try_from_default_env()

@@ -18,11 +18,18 @@ pub const TYPE_TEXT_BUSY_STATUS_TEXT: &str = "Đang gõ chữ...";
 pub const TYPE_TEXT_ERROR_NOTICE_TEXT: &str =
     "Không thể gõ chữ vào máy lúc này, trợ lý vẫn sẽ trả lời bạn.";
 
-const TYPE_TEXT_SYSTEM_INSTRUCTION: &str = "\
+const TYPE_TEXT_SYSTEM_INSTRUCTION_DESKTOP: &str = "\
 Use type_text only when it helps fulfill the user's request. \
 When the text to enter is clear, call type_text immediately without asking for confirmation again; ask briefly only if the text is unclear or missing. \
 Pass only printable characters (letters, numbers, spaces, punctuation, symbols) at the current cursor position; never include newlines/Enter, Tab, control characters, or hotkeys. \
 Use default paste_shortcut \"ctrl_v\" for normal apps, and \"ctrl_shift_v\" (or \"shift_insert\") for terminals. \
+If it fails, explain briefly and instruct the user to type manually. \
+After typing, check verified (true/false/null), verification.status, verification.frame_sent, and the latest screen frame before confirming the text appeared in the right input field; never claim success when verified is false (ok: false / unchanged), and never pretend a post-action frame was seen when verification.frame_sent is false.";
+
+const TYPE_TEXT_SYSTEM_INSTRUCTION_MOBILE: &str = "\
+Use type_text only when it helps fulfill the user's request. \
+When the text to enter is clear, call type_text immediately without asking for confirmation again; ask briefly only if the text is unclear or missing. \
+Pass only printable characters (letters, numbers, spaces, punctuation, symbols) at the current cursor position; never include newlines/Enter, Tab, control characters, or hotkeys. \
 If it fails, explain briefly and instruct the user to type manually. \
 After typing, check verified (true/false/null), verification.status, verification.frame_sent, and the latest screen frame before confirming the text appeared in the right input field; never claim success when verified is false (ok: false / unchanged), and never pretend a post-action frame was seen when verification.frame_sent is false.";
 
@@ -39,6 +46,7 @@ pub struct TypeTextTool {
     exec_lock: Arc<tokio::sync::Mutex<()>>,
     snapshot: Option<Arc<dyn ScreenSnapshotPort>>,
     settle_delay: Duration,
+    include_paste_shortcut_hints: bool,
 }
 
 impl TypeTextTool {
@@ -47,7 +55,7 @@ impl TypeTextTool {
         Self::with_exec_lock(typer, Arc::new(tokio::sync::Mutex::new(())))
     }
 
-    /// Create a new `TypeTextTool` sharing an external execution lock with other desktop I/O tools.
+    /// Create a new `TypeTextTool` sharing an external execution lock with other UI I/O tools.
     pub fn with_exec_lock(
         typer: Arc<dyn TextTyper>,
         exec_lock: Arc<tokio::sync::Mutex<()>>,
@@ -57,7 +65,14 @@ impl TypeTextTool {
             exec_lock,
             snapshot: None,
             settle_delay: DEFAULT_INPUT_SETTLE_DELAY,
+            include_paste_shortcut_hints: true,
         }
+    }
+
+    /// Control whether desktop paste shortcut hints (`ctrl_v`/`ctrl_shift_v`/`shift_insert`) are exposed.
+    pub fn with_paste_shortcut_hints(mut self, include: bool) -> Self {
+        self.include_paste_shortcut_hints = include;
+        self
     }
 
     /// Attach a [`ScreenSnapshotPort`] for best-effort post-action visual verification.
@@ -101,7 +116,11 @@ impl Tool for TypeTextTool {
     }
 
     fn system_instruction(&self) -> Option<&str> {
-        Some(TYPE_TEXT_SYSTEM_INSTRUCTION)
+        if self.include_paste_shortcut_hints {
+            Some(TYPE_TEXT_SYSTEM_INSTRUCTION_DESKTOP)
+        } else {
+            Some(TYPE_TEXT_SYSTEM_INSTRUCTION_MOBILE)
+        }
     }
 
     fn busy_status_text(&self) -> &str {
@@ -179,7 +198,7 @@ impl Tool for TypeTextTool {
                     } else {
                         drop(owned_guard);
                         outcome.with_observation(ToolObservation {
-                            mutates_desktop: true,
+                            mutates_ui: true,
                             screen_changed: None,
                             screen_fingerprint: None,
                         })
@@ -576,7 +595,7 @@ mod tests {
         assert_eq!(
             outcome.observation,
             Some(ToolObservation {
-                mutates_desktop: true,
+                mutates_ui: true,
                 screen_changed: None,
                 screen_fingerprint: None,
             })
@@ -612,7 +631,7 @@ mod tests {
         assert_eq!(r_changed.response["verification"]["screen_changed"], true);
         assert!(r_changed.post_action_frame.is_some());
         let obs = r_changed.observation.unwrap();
-        assert!(obs.mutates_desktop);
+        assert!(obs.mutates_ui);
         assert_eq!(obs.screen_changed, Some(true));
         assert!(obs.screen_fingerprint.is_some());
         assert_eq!(snap_changed.call_count(), 2);
@@ -649,7 +668,7 @@ mod tests {
         assert_eq!(outcome.response["verification"]["status"], "unavailable");
         assert!(outcome.post_action_frame.is_none());
         let obs = outcome.observation.unwrap();
-        assert!(obs.mutates_desktop);
+        assert!(obs.mutates_ui);
         assert_eq!(obs.screen_changed, None);
 
         let before = make_test_jpeg_snapshot(64, 64, [10, 20, 30], None);

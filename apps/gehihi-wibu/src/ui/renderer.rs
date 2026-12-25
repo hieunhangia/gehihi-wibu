@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 
-pub use avatar_wgpu::AvatarRenderInput;
+pub use avatar_wgpu::{AvatarRenderInput, select_surface_format, select_transparent_alpha_mode};
 use avatar_wgpu::{AvatarPipelineConfig, AvatarRenderPipeline};
 
 /// Build a `wgpu::InstanceDescriptor` configured for transparent swapchains on the target OS.
@@ -40,41 +40,6 @@ pub fn create_transparent_wgpu_instance_with_backends() -> (wgpu::Instance, wgpu
         build_transparent_instance_descriptor_for_os(std::env::consts::OS, |k| std::env::var(k).ok());
     let backends = desc.backends;
     (wgpu::Instance::new(&desc), backends)
-}
-
-/// Select the best available composite alpha mode for transparent window presentation.
-pub fn select_transparent_alpha_mode(
-    alpha_modes: &[wgpu::CompositeAlphaMode],
-) -> wgpu::CompositeAlphaMode {
-    const PRIORITY: [wgpu::CompositeAlphaMode; 4] = [
-        wgpu::CompositeAlphaMode::PreMultiplied,
-        wgpu::CompositeAlphaMode::PostMultiplied,
-        wgpu::CompositeAlphaMode::Inherit,
-        wgpu::CompositeAlphaMode::Auto,
-    ];
-    for candidate in PRIORITY {
-        if alpha_modes.contains(&candidate) {
-            return candidate;
-        }
-    }
-    wgpu::CompositeAlphaMode::Auto
-}
-
-/// Select the preferred surface texture format, favoring non-sRGB `Bgra8Unorm`/`Rgba8Unorm`
-/// for `egui-wgpu` and DXGI DirectComposition compatibility.
-pub fn select_surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat> {
-    const PRIORITY: [wgpu::TextureFormat; 4] = [
-        wgpu::TextureFormat::Bgra8Unorm,
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureFormat::Bgra8UnormSrgb,
-        wgpu::TextureFormat::Rgba8UnormSrgb,
-    ];
-    for candidate in PRIORITY {
-        if formats.contains(&candidate) {
-            return Some(candidate);
-        }
-    }
-    formats.first().copied()
 }
 
 /// Native `wgpu` + `egui-wgpu` rendering engine for transparent desktop windows.

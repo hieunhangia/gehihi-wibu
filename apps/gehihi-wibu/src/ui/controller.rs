@@ -13,15 +13,16 @@ use crate::avatar::{
     AvatarConfig, AvatarStateCommand, LipSyncAnalyzer, LipSyncSample, VrmaLibrary,
 };
 use crate::config::AppConfig;
-use desktop_io::cursor::{GlobalCursorSample, GlobalCursorTracker};
-use desktop_io::screen::frame::create_screen_off_sentinel_jpeg;
-use desktop_io::screen::{ScreenCaptureConfig, ScreenCaptureEngine, ScreenEvent};
+use crate::platform::{
+    GlobalCursorSample, GlobalCursorTracker, ScreenCaptureConfig, ScreenCaptureEngine, ScreenEvent,
+    create_screen_off_sentinel_jpeg,
+};
 use live_session::runner::{SessionEvent, SessionHandle, StartSessionOptions, spawn_session};
 use live_session::state::{ServerActivity, ServerActivityState};
 use live_session::ToolRegistry;
 
 const _: () = assert!(
-    desktop_io::screen::frame::MAX_VIDEO_FRAME_BYTES
+    crate::platform::MAX_VIDEO_FRAME_BYTES
         == live_session::runner::MAX_VIDEO_FRAME_BYTES
 );
 const MEDIA_CHANNEL_CAPACITY: usize = 64;
@@ -990,7 +991,7 @@ async fn start_runtime(
             greet_on_connect: true,
             guard_config: app_cfg.session_guard,
             tool_policy: Some(tool_policy),
-            platform_context: None,
+            prompt_profile: None,
         },
     );
     tracing::debug!(run_id, "start_runtime: session spawned");

@@ -251,11 +251,9 @@ class AgentForegroundService : Service() {
         pillOverlay?.hide()
         pillOverlay = null
 
-        if (resetToIdle) {
-            Thread {
-                AgentRuntimeHub.stopSession()
-            }.start()
-        }
+        Thread {
+            AgentRuntimeHub.stopSession(preserveErrorState = !resetToIdle)
+        }.start()
 
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()

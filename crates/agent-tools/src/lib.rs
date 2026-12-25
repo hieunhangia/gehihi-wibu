@@ -1,3 +1,5 @@
+#[cfg(feature = "avatar")]
+pub mod avatar_state;
 pub mod click_screen;
 pub mod clipboard;
 pub mod drag_screen;
@@ -72,6 +74,7 @@ pub struct CommonToolsConfig {
     pub tavily_api_url: String,
     pub vlm: Option<vlm_client::VlmClientConfig>,
     pub enabled_tools: CommonToolEnableConfig,
+    pub include_desktop_paste_hints: bool,
 }
 
 impl Default for CommonToolsConfig {
@@ -81,6 +84,7 @@ impl Default for CommonToolsConfig {
             tavily_api_url: tavily_client::DEFAULT_TAVILY_API_URL.to_string(),
             vlm: None,
             enabled_tools: CommonToolEnableConfig::default(),
+            include_desktop_paste_hints: true,
         }
     }
 }
@@ -126,7 +130,8 @@ pub fn register_common_tools(
         let Some(typer) = ports.typer.clone() else {
             bail!("type_text tool requires a TextTyper port");
         };
-        let mut tool = TypeTextTool::with_exec_lock(typer, Arc::clone(&input_lock));
+        let mut tool = TypeTextTool::with_exec_lock(typer, Arc::clone(&input_lock))
+            .with_paste_shortcut_hints(config.include_desktop_paste_hints);
         if let Some(snapshot) = ports.snapshot.clone() {
             tool = tool.with_snapshot(snapshot);
         }

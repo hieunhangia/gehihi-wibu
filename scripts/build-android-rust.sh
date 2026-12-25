@@ -152,3 +152,13 @@ if READELF_BIN="$(find_llvm_readelf)"; then
 else
     echo "Warning: llvm-readelf not found under ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/*/bin; skipping 16KB alignment check." >&2
 fi
+
+BINDINGS_OUT="${REPO_ROOT}/apps/android/uniffi-bindings/src/main/java"
+mkdir -p "${BINDINGS_OUT}"
+echo "Generating UniFFI Kotlin bindings into ${BINDINGS_OUT}..."
+cargo run --offline -p android-bridge --features bindgen-cli --bin uniffi-bindgen -- generate \
+    --library "${OUT_DIR}/arm64-v8a/libandroid_bridge.so" \
+    --language kotlin \
+    --no-format \
+    --config "${REPO_ROOT}/platforms/android-bridge/uniffi.toml" \
+    --out-dir "${BINDINGS_OUT}"

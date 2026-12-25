@@ -495,7 +495,7 @@ mod tests {
         assert!(res.response["y"].is_null());
         assert_eq!(res.response["verification"]["status"], "unavailable");
         assert!(res.post_action_frame.is_some());
-        assert!(res.observation.unwrap().mutates_desktop);
+        assert!(res.observation.unwrap().mutates_ui);
         assert_eq!(snapshot.call_count(), 2);
         assert!(grounder.calls().is_empty());
         assert_eq!(
@@ -531,7 +531,7 @@ mod tests {
         assert_eq!(res.response["verification"]["status"], "unavailable");
         assert!(res.post_action_frame.is_none());
         let obs = res.observation.unwrap();
-        assert!(obs.mutates_desktop);
+        assert!(obs.mutates_ui);
         assert_eq!(obs.screen_changed, None);
         assert!(grounder.calls().is_empty());
         assert_eq!(pointer.scrolls().len(), 1);

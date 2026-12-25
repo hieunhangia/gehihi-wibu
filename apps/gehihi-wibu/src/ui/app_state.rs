@@ -9,11 +9,11 @@ use crate::avatar::{
     format_avatar_load_error_vietnamese, format_missing_vrma_idle_error_vietnamese,
     load_avatar_entry,
 };
-use desktop_io::cursor::{
+use crate::platform::{
     AvatarAnchor, DEFAULT_EYE_VIEWPORT_UV, GlobalCursorSample, NormalizedGaze,
     cursor_to_gaze_with_eye_uv,
 };
-use live_session::ui_state::{ConnectionPhase, DesktopUiState, UiStatusKind};
+use live_session::ui_state::{ConnectionPhase, SessionUiState, UiStatusKind};
 use crate::ui::controller::{
     ControllerCommand, NoticeBanner, NoticeKind, RuntimeConfig, UiRuntimeEvent,
 };
@@ -24,7 +24,7 @@ use crate::ui::theme;
 pub struct AvatarAppState {
     controller_tx: Option<mpsc::UnboundedSender<ControllerCommand>>,
     current_run_id: u64,
-    ui_state: DesktopUiState,
+    ui_state: SessionUiState,
     notice: Option<NoticeBanner>,
     avatar_animator: AvatarAnimator,
     avatar_pose: AvatarPose,
@@ -160,7 +160,7 @@ impl AvatarAppState {
         Self {
             controller_tx: None,
             current_run_id: 0,
-            ui_state: DesktopUiState::default(),
+            ui_state: SessionUiState::default(),
             notice,
             avatar_animator,
             avatar_pose,
@@ -688,7 +688,7 @@ mod tests {
     use super::*;
     use voice_audio::voice_fx::VoiceFxConfig;
     use crate::avatar::AvatarConfig;
-    use desktop_io::cursor::{CursorCoordinateSpace, GlobalCursorSample, WindowScreenRect};
+    use crate::platform::{CursorCoordinateSpace, GlobalCursorSample, WindowScreenRect};
     use live_session::state::ServerActivity;
     use live_session::ToolRegistry;
 

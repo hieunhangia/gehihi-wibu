@@ -4,21 +4,22 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-agent-tools.workspace = true
+agent-tools = { workspace = true, features = ["avatar"] }
 anyhow.workspace = true
 avatar-core.workspace = true
 avatar-wgpu.workspace = true
 bytes.workspace = true
-desktop-io.workspace = true
 dotenvy.workspace = true
 egui.workspace = true
 egui-wgpu.workspace = true
 egui-winit.workspace = true
 gemini-live.workspace = true
 live-session.workspace = true
+platform-desktop-common.workspace = true
 platform-ports.workspace = true
 raw-window-handle.workspace = true
 serde_json.workspace = true
+session-runtime.workspace = true
 tavily-client.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing.workspace = true
@@ -33,10 +34,12 @@ image = { workspace = true, features = ["jpeg", "png"] }
 zip.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+platform-wayland.workspace = true
 smithay-client-toolkit.workspace = true
 wayland-client.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+platform-windows.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_DataExchange",

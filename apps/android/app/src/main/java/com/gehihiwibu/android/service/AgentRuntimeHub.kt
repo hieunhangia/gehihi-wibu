@@ -6,6 +6,8 @@ import com.gehihiwibu.android.bridge.HostRequestDispatcher
 import com.gehihiwibu.android.bridge.NativeBridge
 import com.gehihiwibu.android.config.AgentConfig
 import com.gehihiwibu.android.system.AndroidSystemController
+import com.gehihiwibu.android.uniffi.AndroidBridgeEvent
+import com.gehihiwibu.android.uniffi.AndroidRuntime
 import com.gehihiwibu.android.vlm.LiteRtVlmGrounder
 import com.gehihiwibu.android.vlm.VlmModelManager
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,7 +22,7 @@ object AgentRuntimeHub {
     private val lifecycleLock = Any()
 
     @Volatile
-    private var initialized: Boolean = false
+    private var runtime: AndroidRuntime? = null
 
     @Volatile
     private var dispatcher: HostRequestDispatcher? = null
@@ -37,7 +39,7 @@ object AgentRuntimeHub {
 
     @Synchronized
     fun ensureInitialized(appContext: Context): Boolean {
-        if (initialized) {
+        if (runtime != null) {
             return true
         }
         if (!NativeBridge.ensureLoaded()) {
@@ -45,22 +47,27 @@ object AgentRuntimeHub {
         }
 
         val ctx = appContext.applicationContext
-        val grounder = LiteRtVlmGrounder(ctx)
-        val bridgeDispatcher = HostRequestDispatcher(
-            accessibilityProvider = { AgentAccessibilityService.instance },
-            systemActions = AndroidSystemController(ctx),
-            onSnapshotOverlayVisibility = { hidden -> overlayVisibilityHook?.invoke(hidden) },
-            localVlmGrounder = grounder,
-            onEvent = { onNativeEvent(it) }
-        )
+        if (!NativeBridge.nativeInitAndroidContext(ctx)) {
+            return false
+        }
 
-        val ok = NativeBridge.nativeInit(ctx, bridgeDispatcher)
-        if (ok) {
+        return try {
+            val grounder = LiteRtVlmGrounder(ctx)
+            val bridgeDispatcher = HostRequestDispatcher(
+                accessibilityProvider = { AgentAccessibilityService.instance },
+                systemActions = AndroidSystemController(ctx),
+                onSnapshotOverlayVisibility = { hidden -> overlayVisibilityHook?.invoke(hidden) },
+                localVlmGrounder = grounder,
+                onBridgeEvent = { onNativeEvent(it) }
+            )
+            val created = AndroidRuntime(bridgeDispatcher)
             vlmGrounder = grounder
             dispatcher = bridgeDispatcher
-            initialized = true
+            runtime = created
+            true
+        } catch (_: Throwable) {
+            false
         }
-        return ok
     }
 
     fun startSession(appContext: Context, config: AgentConfig): Result<Unit> =
@@ -84,6 +91,12 @@ object AgentRuntimeHub {
                 return Result.failure(IllegalStateException(message))
             }
 
+            val rt = runtime ?: run {
+                val message = "Runtime chưa sẵn sàng."
+                reportError(message)
+                return Result.failure(IllegalStateException(message))
+            }
+
             _state.update {
                 it.copy(
                     phase = SessionPhase.STARTING,
@@ -97,73 +110,77 @@ object AgentRuntimeHub {
                 )
             }
 
-            val error = NativeBridge.nativeStartSession(config.toSessionConfigJson())
-            if (error.isNotEmpty()) {
-                reportError(error)
-                return Result.failure(IllegalStateException(error))
+            try {
+                rt.startSession(config.toBridgeConfig())
+                Result.success(Unit)
+            } catch (t: Throwable) {
+                val msg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                reportError(msg)
+                Result.failure(t)
             }
-            Result.success(Unit)
         }
 
-    fun stopSession() = synchronized(lifecycleLock) {
+    fun stopSession(preserveErrorState: Boolean = false) = synchronized(lifecycleLock) {
         vlmGrounder?.cancelActiveInference()
-        if (initialized) {
-            NativeBridge.nativeStopSession()
-        }
+        runtime?.stopSession()
         vlmGrounder?.unload()
-        _state.update {
-            it.copy(
-                phase = SessionPhase.IDLE,
-                statusText = "Đã dừng.",
-                activityState = "idle",
-                activeTool = null,
-                playing = false,
-                lastError = null
-            )
+        if (!preserveErrorState) {
+            _state.update {
+                it.copy(
+                    phase = SessionPhase.IDLE,
+                    statusText = "Đã dừng.",
+                    activityState = "idle",
+                    activeTool = null,
+                    playing = false,
+                    lastError = null
+                )
+            }
         }
     }
 
     fun setMicMuted(muted: Boolean): Result<Unit> {
-        if (!initialized) {
-            return Result.failure(IllegalStateException("Trợ lý chưa được khởi tạo."))
+        val rt = runtime ?: return Result.failure(IllegalStateException("Trợ lý chưa được khởi tạo."))
+        return try {
+            rt.setMicMuted(muted)
+            _state.update { it.copy(micMuted = muted) }
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
-        val error = NativeBridge.nativeSetMicMuted(muted)
-        if (error.isNotEmpty()) {
-            return Result.failure(IllegalStateException(error))
-        }
-        _state.update { it.copy(micMuted = muted) }
-        return Result.success(Unit)
     }
 
     fun setScreenActive(active: Boolean): Result<Unit> {
-        if (!initialized) {
-            return Result.failure(IllegalStateException("Trợ lý chưa được khởi tạo."))
+        val rt = runtime ?: return Result.failure(IllegalStateException("Trợ lý chưa được khởi tạo."))
+        return try {
+            rt.setScreenActive(active)
+            _state.update { it.copy(screenActive = active) }
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
-        val error = NativeBridge.nativeSetScreenActive(active)
-        if (error.isNotEmpty()) {
-            return Result.failure(IllegalStateException(error))
-        }
-        _state.update { it.copy(screenActive = active) }
-        return Result.success(Unit)
     }
 
     fun cancelActiveTools(): Result<Unit> {
-        if (!initialized) {
-            return Result.failure(IllegalStateException("Trợ lý chưa được khởi tạo."))
+        val rt = runtime ?: return Result.failure(IllegalStateException("Trợ lý chưa được khởi tạo."))
+        return try {
+            vlmGrounder?.cancelActiveInference()
+            rt.cancelActiveTools()
+            Result.success(Unit)
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
-        vlmGrounder?.cancelActiveInference()
-        val error = NativeBridge.nativeCancelActiveTools()
-        if (error.isNotEmpty()) {
-            return Result.failure(IllegalStateException(error))
-        }
-        return Result.success(Unit)
     }
 
     fun sendVideoFrame(mimeType: String, data: ByteArray): Boolean {
-        if (!initialized || _state.value.phase != SessionPhase.RUNNING) {
+        val rt = runtime ?: return false
+        if (_state.value.phase != SessionPhase.RUNNING) {
             return false
         }
-        return NativeBridge.nativeSendVideoFrame(mimeType, data)
+        return try {
+            rt.sendVideoFrame(mimeType, data)
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun resetErrorIfIdle() {
@@ -193,8 +210,7 @@ object AgentRuntimeHub {
         }
     }
 
-    private fun onNativeEvent(eventJson: String) {
-        val event = parseBridgeEvent(eventJson) ?: return
+    private fun onNativeEvent(event: AndroidBridgeEvent) {
         _state.update { current -> reduceSessionState(current, event) }
     }
 }

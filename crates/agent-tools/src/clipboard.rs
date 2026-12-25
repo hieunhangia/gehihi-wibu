@@ -46,7 +46,7 @@ impl ClipboardTool {
         Self::with_exec_lock(clipboard, Arc::new(tokio::sync::Mutex::new(())))
     }
 
-    /// Create a new `ClipboardTool` sharing an external execution lock with other desktop I/O tools.
+    /// Create a new `ClipboardTool` sharing an external execution lock with other UI I/O tools.
     pub fn with_exec_lock(
         clipboard: Arc<dyn ClipboardPort>,
         exec_lock: Arc<tokio::sync::Mutex<()>>,

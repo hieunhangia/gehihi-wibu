@@ -3,8 +3,13 @@ name = "agent-tools"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+avatar = ["dep:avatar-core"]
+
 [dependencies]
 anyhow.workspace = true
+avatar-core = { workspace = true, optional = true }
 gemini-live.workspace = true
 image = { workspace = true, features = ["jpeg", "png"] }
 live-session.workspace = true

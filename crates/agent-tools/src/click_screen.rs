@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(r1.response["reason"], "found button");
         assert_eq!(r1.response["verification"]["status"], "unavailable");
         assert!(r1.post_action_frame.is_some());
-        assert!(r1.observation.unwrap().mutates_desktop);
+        assert!(r1.observation.unwrap().mutates_ui);
 
         let r2 = tool
             .execute(&json!({
@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(r2.response["reason"], "found button");
         assert_eq!(r2.response["verification"]["status"], "unavailable");
         assert!(r2.post_action_frame.is_some());
-        assert!(r2.observation.unwrap().mutates_desktop);
+        assert!(r2.observation.unwrap().mutates_ui);
 
         assert_eq!(snapshot.call_count(), 4);
         assert_eq!(
@@ -829,7 +829,7 @@ mod tests {
         assert_eq!(after_fail.response["verification"]["status"], "unavailable");
         assert!(after_fail.post_action_frame.is_none());
         let obs = after_fail.observation.unwrap();
-        assert!(obs.mutates_desktop);
+        assert!(obs.mutates_ui);
         assert_eq!(obs.screen_changed, None);
     }
 }

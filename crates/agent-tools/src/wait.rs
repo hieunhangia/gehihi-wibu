@@ -33,7 +33,7 @@ impl WaitTool {
         }
     }
 
-    /// Share an execution mutex with other desktop-mutating tools so waits serialize cleanly.
+    /// Share an execution mutex with other UI-mutating tools so waits serialize cleanly.
     pub fn with_exec_lock(mut self, exec_lock: Arc<tokio::sync::Mutex<()>>) -> Self {
         self.exec_lock = exec_lock;
         self
