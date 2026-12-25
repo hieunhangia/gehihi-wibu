@@ -12,6 +12,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -375,7 +376,11 @@ class AndroidSystemController(private val context: Context) : SystemActions {
             "location" ->
                 startSettingsIntent(Settings.ACTION_LOCATION_SOURCE_SETTINGS)
             "notifications" ->
-                startSettingsIntent(Settings.ACTION_ALL_APPS_NOTIFICATION_SETTINGS, Settings.ACTION_SETTINGS)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    startSettingsIntent(Settings.ACTION_ALL_APPS_NOTIFICATION_SETTINGS, Settings.ACTION_SETTINGS)
+                } else {
+                    startSettingsIntent(Settings.ACTION_SETTINGS)
+                }
             "main", "general", "settings" ->
                 startSettingsIntent(Settings.ACTION_SETTINGS)
             else ->

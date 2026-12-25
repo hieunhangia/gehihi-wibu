@@ -3,6 +3,7 @@ package com.gehihiwibu.android.vlm
 import android.content.Context
 import android.content.SharedPreferences
 import android.net.Uri
+import androidx.core.content.edit
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -19,9 +20,9 @@ private class SharedPrefsAdapter(
     override fun getString(key: String): String? = prefs.getString(key, null)
 
     override fun putString(key: String, value: String?) {
-        prefs.edit().apply {
+        prefs.edit {
             if (value == null) remove(key) else putString(key, value)
-        }.apply()
+        }
     }
 }
 

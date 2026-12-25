@@ -14,6 +14,7 @@ import com.gehihiwibu.android.databinding.ActivitySettingsBinding
 import com.gehihiwibu.android.vlm.VlmModelCatalog
 import com.gehihiwibu.android.vlm.VlmModelManager
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import java.util.Locale
 
 class SettingsActivity : AppCompatActivity() {
 
@@ -87,7 +88,9 @@ class SettingsActivity : AppCompatActivity() {
         binding.switchLocalVlmEnabled.isChecked = config.enableLocalVlm
         updateActiveVlmSummary()
 
-        binding.inputMaxToolCallsPerTurn.setText(config.maxToolCallsPerTurn.toString())
+        binding.inputMaxToolCallsPerTurn.setText(
+            String.format(Locale.US, "%d", config.maxToolCallsPerTurn)
+        )
         binding.switchToolWebSearch.isChecked = config.enabledTools.webSearch
         binding.switchToolTypeText.isChecked = config.enabledTools.typeText
         binding.switchToolClipboard.isChecked = config.enabledTools.clipboard

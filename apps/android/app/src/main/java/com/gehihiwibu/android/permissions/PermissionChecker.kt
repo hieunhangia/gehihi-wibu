@@ -4,10 +4,10 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 
 data class PermissionStatus(
     val microphone: Boolean,
@@ -90,13 +90,13 @@ object PermissionChecker {
     fun buildOverlaySettingsIntent(packageName: String): Intent =
         Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:$packageName")
+            "package:$packageName".toUri()
         )
 
     fun buildWriteSettingsIntent(packageName: String): Intent =
         Intent(
             Settings.ACTION_MANAGE_WRITE_SETTINGS,
-            Uri.parse("package:$packageName")
+            "package:$packageName".toUri()
         )
 
     fun buildAccessibilitySettingsIntent(): Intent =

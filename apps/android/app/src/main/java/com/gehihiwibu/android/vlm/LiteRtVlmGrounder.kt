@@ -34,7 +34,6 @@ class LiteRtVlmGrounder(
     private var engine: Engine? = null
     private var loadedModelPath: String? = null
     private var loadedRequestedBackend: LocalVlmBackend? = null
-    private var loadedActualBackend: LocalVlmBackend? = null
     private var idleUnloadFuture: ScheduledFuture<*>? = null
 
     override fun groundScreen(
@@ -44,201 +43,60 @@ class LiteRtVlmGrounder(
         mimeType: String,
         width: Int,
         height: Int
-    ): GroundedPoint = groundScreenInternal(
-        target = target,
-        context = context,
-        imageBytes = imageBytes,
-        mimeType = mimeType,
-        width = width,
-        height = height,
-        source = SOURCE_AGENT
-    )
-
-    fun runSelfTest(
-        target: String,
-        imageBytes: ByteArray,
-        mimeType: String,
-        width: Int,
-        height: Int
-    ): GroundedPoint = groundScreenInternal(
-        target = target,
-        context = null,
-        imageBytes = imageBytes,
-        mimeType = mimeType,
-        width = width,
-        height = height,
-        source = SOURCE_SELF_TEST
-    )
-
-    private fun groundScreenInternal(
-        target: String,
-        context: String?,
-        imageBytes: ByteArray,
-        mimeType: String,
-        width: Int,
-        height: Int,
-        source: String
     ): GroundedPoint {
         val preferredBackend = modelManager.getPreferredBackend()
-        val startMs = System.currentTimeMillis()
-        var modelFileName: String? = null
-        var actualBackendLabel: String? = null
-        var sentMimeType: String? = null
-        var sentBytesCount: Int? = null
-        var rawResponse: String? = null
-        var recorded = false
+        val modelFile = modelManager.resolveActiveModelFile()
+            ?: throw IllegalStateException(
+                "Chưa có model VLM on-device (.litertlm). Hãy tải hoặc nhập model trước."
+            )
 
-        try {
-            val modelFile = modelManager.resolveActiveModelFile()
-                ?: throw IllegalStateException(
-                    "Chưa có model VLM on-device (.litertlm). Hãy tải hoặc nhập model trước."
+        val pngBytes = ensurePngBytes(imageBytes)
+        val prompt = GemmaGroundingParser.buildGroundingPrompt(target, context)
+        val rawResponse = synchronized(engineLock) {
+            cancelIdleTimerLocked()
+            try {
+                val activeEngine = ensureEngineLocked(modelFile, preferredBackend)
+                val conversationConfig = ConversationConfig(
+                    samplerConfig = SamplerConfig(
+                        topK = 1,
+                        topP = 1.0,
+                        temperature = 0.0
+                    ),
+                    extraContext = mapOf("enable_thinking" to false)
                 )
-            modelFileName = modelFile.name
-
-            val (pngBytes, pngMime) = ensurePngBytes(imageBytes, mimeType)
-            sentMimeType = pngMime
-            sentBytesCount = pngBytes.size
-
-            val prompt = GemmaGroundingParser.buildGroundingPrompt(target, context)
-            val (responseText, activeBackend) = synchronized(engineLock) {
-                cancelIdleTimerLocked()
-                try {
-                    val activeEngine = ensureEngineLocked(modelFile, preferredBackend)
-                    val backendLabel = loadedActualBackend ?: preferredBackend
-                    actualBackendLabel = backendLabel.name
-                    val conversationConfig = ConversationConfig(
-                        samplerConfig = SamplerConfig(
-                            topK = 1,
-                            topP = 1.0,
-                            temperature = 0.0
-                        ),
-                        extraContext = mapOf("enable_thinking" to false)
-                    )
-                    val message = activeEngine.createConversation(conversationConfig).use { conversation ->
-                        conversation.sendMessage(
-                            Contents.of(
-                                Content.ImageBytes(pngBytes),
-                                Content.Text(prompt)
-                            )
+                val message = activeEngine.createConversation(conversationConfig).use { conversation ->
+                    conversation.sendMessage(
+                        Contents.of(
+                            Content.ImageBytes(pngBytes),
+                            Content.Text(prompt)
                         )
-                    }
-                    extractText(message) to backendLabel
-                } finally {
-                    scheduleIdleUnloadLocked()
+                    )
                 }
+                extractText(message)
+            } finally {
+                scheduleIdleUnloadLocked()
             }
-            rawResponse = responseText
-            actualBackendLabel = activeBackend.name
-
-            val elapsedMs = System.currentTimeMillis() - startMs
-            val logPreview = formatPreview(responseText, LOG_PREVIEW_MAX_CHARS)
-            Log.d(
-                TAG,
-                "groundScreen source=$source backend=$activeBackend input=${mimeType}:${imageBytes.size} " +
-                    "sent=${pngMime}:${pngBytes.size} size=${width}x${height} " +
-                    "elapsedMs=$elapsedMs target='$target' raw='$logPreview'"
-            )
-
-            val parsed = GemmaGroundingParser.parseGroundingResponse(responseText, target)
-            if (parsed != null) {
-                VlmDiagnosticsStore.record(
-                    VlmDiagnosticRecord(
-                        timestampMs = System.currentTimeMillis(),
-                        source = source,
-                        target = target,
-                        modelFile = modelFileName,
-                        requestedBackend = preferredBackend.name,
-                        actualBackend = actualBackendLabel,
-                        inputMimeType = mimeType,
-                        inputBytes = imageBytes.size,
-                        sentMimeType = sentMimeType,
-                        sentBytes = sentBytesCount,
-                        width = width,
-                        height = height,
-                        elapsedMs = elapsedMs,
-                        success = true,
-                        pointX = parsed.x,
-                        pointY = parsed.y,
-                        rawResponse = responseText,
-                        error = null
-                    )
-                )
-                recorded = true
-                return parsed
-            }
-
-            Log.w(
-                TAG,
-                "groundScreen parse failed source=$source backend=$activeBackend target='$target' " +
-                    "elapsedMs=$elapsedMs raw='$logPreview'"
-            )
-            val errorMsg = if (responseText.isBlank()) {
-                "VLM trả về phản hồi rỗng khi tìm '$target'."
-            } else {
-                val preview = formatPreview(responseText, ERROR_PREVIEW_MAX_CHARS)
-                "VLM không tìm thấy '$target' trên màn hình (raw: $preview)."
-            }
-            VlmDiagnosticsStore.record(
-                VlmDiagnosticRecord(
-                    timestampMs = System.currentTimeMillis(),
-                    source = source,
-                    target = target,
-                    modelFile = modelFileName,
-                    requestedBackend = preferredBackend.name,
-                    actualBackend = actualBackendLabel,
-                    inputMimeType = mimeType,
-                    inputBytes = imageBytes.size,
-                    sentMimeType = sentMimeType,
-                    sentBytes = sentBytesCount,
-                    width = width,
-                    height = height,
-                    elapsedMs = elapsedMs,
-                    success = false,
-                    pointX = null,
-                    pointY = null,
-                    rawResponse = responseText,
-                    error = errorMsg
-                )
-            )
-            recorded = true
-            throw IllegalStateException(errorMsg)
-        } catch (t: Throwable) {
-            if (!recorded) {
-                val elapsedMs = System.currentTimeMillis() - startMs
-                VlmDiagnosticsStore.record(
-                    VlmDiagnosticRecord(
-                        timestampMs = System.currentTimeMillis(),
-                        source = source,
-                        target = target,
-                        modelFile = modelFileName,
-                        requestedBackend = preferredBackend.name,
-                        actualBackend = actualBackendLabel,
-                        inputMimeType = mimeType,
-                        inputBytes = imageBytes.size,
-                        sentMimeType = sentMimeType,
-                        sentBytes = sentBytesCount,
-                        width = width,
-                        height = height,
-                        elapsedMs = elapsedMs,
-                        success = false,
-                        pointX = null,
-                        pointY = null,
-                        rawResponse = rawResponse,
-                        error = formatError(t)
-                    )
-                )
-            }
-            throw t
         }
+
+        return GemmaGroundingParser.parseGroundingResponse(rawResponse, target)
+            ?: throw IllegalStateException("VLM không tìm thấy '$target' trên màn hình.")
     }
 
-    private fun ensurePngBytes(imageBytes: ByteArray, mimeType: String): Pair<ByteArray, String> {
+    private fun isPngBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < PNG_SIGNATURE.size) return false
+        for (i in PNG_SIGNATURE.indices) {
+            if (bytes[i] != PNG_SIGNATURE[i]) return false
+        }
+        return true
+    }
+
+    private fun ensurePngBytes(imageBytes: ByteArray): ByteArray {
         if (isPngBytes(imageBytes)) {
-            return imageBytes to "image/png"
+            return imageBytes
         }
         val bitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
             ?: throw IllegalArgumentException(
-                "Không thể giải mã ảnh đầu vào ($mimeType, ${imageBytes.size} bytes) để chuyển sang PNG."
+                "Không thể giải mã ảnh đầu vào (${imageBytes.size} bytes) để chuyển sang PNG."
             )
         try {
             val out = ByteArrayOutputStream()
@@ -246,30 +104,10 @@ class LiteRtVlmGrounder(
             if (!ok) {
                 throw IllegalStateException("Không thể nén ảnh sang định dạng PNG.")
             }
-            return out.toByteArray() to "image/png"
+            return out.toByteArray()
         } finally {
             bitmap.recycle()
         }
-    }
-
-    private fun formatError(t: Throwable): String {
-        val base = buildThrowableLabel(t)
-        var root: Throwable = t
-        while (root.cause != null && root.cause !== root) {
-            root = root.cause!!
-        }
-        return if (root !== t) {
-            val rootLabel = buildThrowableLabel(root)
-            if (rootLabel != base) "$base | cause: $rootLabel" else base
-        } else {
-            base
-        }
-    }
-
-    private fun buildThrowableLabel(t: Throwable): String {
-        val cls = t.javaClass.simpleName.ifEmpty { t.javaClass.name }
-        val msg = t.message?.trim()
-        return if (!msg.isNullOrEmpty()) "$cls: $msg" else cls
     }
 
     override fun unload() {
@@ -289,7 +127,6 @@ class LiteRtVlmGrounder(
         closeEngineLocked()
 
         val cacheDir = appContext.cacheDir.absolutePath
-        var actualBackend = preferredBackend
         val created = try {
             createAndInitEngine(path, cacheDir, preferredBackend)
         } catch (t: Throwable) {
@@ -299,7 +136,6 @@ class LiteRtVlmGrounder(
                     "GPU backend initialization failed for LiteRT-LM; falling back to CPU.",
                     t
                 )
-                actualBackend = LocalVlmBackend.CPU
                 createAndInitEngine(path, cacheDir, LocalVlmBackend.CPU)
             } else {
                 throw t
@@ -309,7 +145,6 @@ class LiteRtVlmGrounder(
         engine = created
         loadedModelPath = path
         loadedRequestedBackend = preferredBackend
-        loadedActualBackend = actualBackend
         return created
     }
 
@@ -345,7 +180,6 @@ class LiteRtVlmGrounder(
         engine = null
         loadedModelPath = null
         loadedRequestedBackend = null
-        loadedActualBackend = null
         if (current != null) {
             runCatching { current.close() }.onFailure { t ->
                 Log.w(TAG, "Error closing LiteRT-LM engine.", t)
@@ -381,22 +215,19 @@ class LiteRtVlmGrounder(
         return textParts.ifEmpty { message.toString() }
     }
 
-    private fun formatPreview(text: String, maxChars: Int): String {
-        val collapsed = text.replace(Regex("\\s+"), " ").trim()
-        return if (collapsed.length <= maxChars) {
-            collapsed
-        } else {
-            collapsed.take(maxChars) + "..."
-        }
-    }
-
     companion object {
         private const val TAG = "LiteRtVlmGrounder"
-        private const val SOURCE_AGENT = "agent"
-        private const val SOURCE_SELF_TEST = "self_test"
         const val DEFAULT_MAX_NUM_TOKENS = 4096
         const val IDLE_UNLOAD_MS = 90_000L
-        private const val LOG_PREVIEW_MAX_CHARS = 240
-        private const val ERROR_PREVIEW_MAX_CHARS = 120
+        private val PNG_SIGNATURE = byteArrayOf(
+            0x89.toByte(),
+            0x50.toByte(),
+            0x4E.toByte(),
+            0x47.toByte(),
+            0x0D.toByte(),
+            0x0A.toByte(),
+            0x1A.toByte(),
+            0x0A.toByte()
+        )
     }
 }

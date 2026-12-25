@@ -10,6 +10,8 @@ android {
     defaultConfig {
         applicationId = "com.gehihiwibu.android"
         minSdk = 30
+        // API 36 is the latest Android SDK platform installed in this environment.
+        //noinspection OldTargetApi
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
@@ -36,10 +38,28 @@ android {
         viewBinding = true
     }
 
+    lint {
+        abortOnError = true
+        warningsAsErrors = true
+        checkReleaseBuilds = true
+        explainIssues = true
+        disable += setOf(
+            "GradleDependency",
+            "AndroidGradlePluginVersion",
+            "NewerVersionAvailable"
+        )
+    }
+
     packaging {
         jniLibs {
             useLegacyPackaging = false
         }
+    }
+}
+
+tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
+    compilerOptions {
+        allWarningsAsErrors.set(true)
     }
 }
 

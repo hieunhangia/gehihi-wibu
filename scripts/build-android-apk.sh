@@ -4,6 +4,7 @@ set -euo pipefail
 RELEASE=0
 ALL_ABIS=0
 SKIP_RUST=0
+SKIP_CHECKS=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -19,13 +20,17 @@ while [[ $# -gt 0 ]]; do
             SKIP_RUST=1
             shift
             ;;
+        --skip-checks)
+            SKIP_CHECKS=1
+            shift
+            ;;
         -h|--help)
-            echo "Usage: $0 [--release] [--all-abis] [--skip-rust]"
+            echo "Usage: $0 [--release] [--all-abis] [--skip-rust] [--skip-checks]"
             exit 0
             ;;
         *)
             echo "Error: unknown argument '$1'" >&2
-            echo "Usage: $0 [--release] [--all-abis] [--skip-rust]" >&2
+            echo "Usage: $0 [--release] [--all-abis] [--skip-rust] [--skip-checks]" >&2
             exit 1
             ;;
     esac
@@ -41,6 +46,16 @@ if [[ ! -d "${ANDROID_HOME}" ]]; then
 fi
 
 if [[ "${SKIP_RUST}" -eq 0 ]]; then
+    if [[ "${SKIP_CHECKS}" -eq 0 ]]; then
+        echo "Running Rust checks for android-bridge..."
+        (
+            cd "${REPO_ROOT}"
+            cargo clippy -p android-bridge --all-targets -- -D warnings
+            cargo test -p android-bridge
+        )
+    else
+        echo "Skipping Rust checks (--skip-checks)."
+    fi
     RUST_ARGS=()
     if [[ "${RELEASE}" -eq 1 ]]; then
         RUST_ARGS+=(--release)
@@ -60,6 +75,13 @@ if [[ "${RELEASE}" -eq 1 ]]; then
 else
     GRADLE_TASK="assembleDebug"
     APK_REL_DIR="apps/android/app/build/outputs/apk/debug"
+fi
+
+if [[ "${SKIP_CHECKS}" -eq 0 ]]; then
+    echo "Running Android unit tests and lint (testDebugUnitTest lintDebug)..."
+    "${REPO_ROOT}/apps/android/gradlew" -p "${REPO_ROOT}/apps/android" testDebugUnitTest lintDebug --no-daemon
+else
+    echo "Skipping Android checks (--skip-checks)."
 fi
 
 echo "Building Android APK (${GRADLE_TASK}) with ANDROID_HOME=${ANDROID_HOME}..."

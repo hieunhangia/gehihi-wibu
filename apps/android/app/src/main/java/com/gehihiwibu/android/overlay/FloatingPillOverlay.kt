@@ -2,7 +2,6 @@ package com.gehihiwibu.android.overlay
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
@@ -15,6 +14,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.TextView
+import androidx.core.graphics.toColorInt
 import com.gehihiwibu.android.R
 import com.gehihiwibu.android.service.AgentSessionUiState
 import com.gehihiwibu.android.service.SessionPhase
@@ -240,21 +240,21 @@ class FloatingPillOverlay(
             if (state.activityState == "tool_running") View.VISIBLE else View.GONE
 
         val dotColor = when {
-            state.phase == SessionPhase.ERROR -> Color.parseColor("#FF5252")
-            state.phase == SessionPhase.STARTING -> Color.parseColor("#FFC107")
+            state.phase == SessionPhase.ERROR -> "#FF5252".toColorInt()
+            state.phase == SessionPhase.STARTING -> "#FFC107".toColorInt()
             state.phase == SessionPhase.RUNNING && state.activityState == "reconnecting" ->
-                Color.parseColor("#FFC107")
+                "#FFC107".toColorInt()
             state.phase == SessionPhase.RUNNING && state.activityState == "tool_running" ->
-                Color.parseColor("#FF9800")
+                "#FF9800".toColorInt()
             state.phase == SessionPhase.RUNNING && state.activityState == "thinking" ->
-                Color.parseColor("#448AFF")
+                "#448AFF".toColorInt()
             state.phase == SessionPhase.RUNNING && state.playing ->
-                Color.parseColor("#18FFFF")
+                "#18FFFF".toColorInt()
             state.phase == SessionPhase.RUNNING && state.micMuted ->
-                Color.parseColor("#9E9E9E")
+                "#9E9E9E".toColorInt()
             state.phase == SessionPhase.RUNNING ->
-                Color.parseColor("#4CAF50")
-            else -> Color.parseColor("#9E9E9E")
+                "#4CAF50".toColorInt()
+            else -> "#9E9E9E".toColorInt()
         }
         (statusDot?.background as? GradientDrawable)?.setColor(dotColor)
     }

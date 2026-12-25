@@ -19,6 +19,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import androidx.core.graphics.scale
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -278,7 +279,7 @@ class AgentAccessibilityService : AccessibilityService(), AccessibilityActions {
                         val (dstW, dstH) = GestureMath.computeScaledDimensions(srcW, srcH, targetMaxDim)
 
                         scaledBitmap = if (dstW != srcW || dstH != srcH) {
-                            Bitmap.createScaledBitmap(softwareBitmap, dstW, dstH, true)
+                            softwareBitmap.scale(dstW, dstH, true)
                         } else {
                             softwareBitmap
                         }

@@ -2,6 +2,7 @@ package com.gehihiwibu.android.config
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.core.content.edit
 
 class AgentConfigStore(context: Context) {
     private val prefs: SharedPreferences =
@@ -76,29 +77,29 @@ class AgentConfigStore(context: Context) {
     }
 
     fun save(config: AgentConfig) {
-        prefs.edit()
-            .putString(KEY_GEMINI_API_KEY, config.geminiApiKey.trim())
-            .putString(KEY_VOICE, config.voice.trim())
-            .putString(KEY_THINKING_LEVEL, config.thinkingLevel.trim().lowercase())
-            .putString(KEY_MEDIA_RESOLUTION, config.mediaResolution.trim().lowercase())
-            .putString(KEY_VOICE_FX_PRESET, config.voiceFxPreset.trim().lowercase())
-            .putString(KEY_VOICE_PITCH_SEMITONES, config.voicePitchSemitones.trim())
-            .putString(KEY_VOICE_FORMANT_BRIGHTNESS, config.voiceFormantBrightness.trim())
-            .putString(KEY_VOICE_CHEST_CUT_DB, config.voiceChestCutDb.trim())
-            .putString(KEY_TAVILY_API_KEY, config.tavilyApiKey.trim())
-            .putString(KEY_TAVILY_API_URL, config.tavilyApiUrl.trim())
-            .putInt(KEY_MAX_TOOL_CALLS_PER_TURN, config.maxToolCallsPerTurn)
-            .putBoolean(KEY_TOOL_WEB_SEARCH, config.enabledTools.webSearch)
-            .putBoolean(KEY_TOOL_TYPE_TEXT, config.enabledTools.typeText)
-            .putBoolean(KEY_TOOL_CLIPBOARD, config.enabledTools.clipboard)
-            .putBoolean(KEY_TOOL_WAIT, config.enabledTools.wait)
-            .putBoolean(KEY_TOOL_CLICK_SCREEN, config.enabledTools.clickScreen)
-            .putBoolean(KEY_TOOL_SCROLL_SCREEN, config.enabledTools.scrollScreen)
-            .putBoolean(KEY_TOOL_DRAG_SCREEN, config.enabledTools.dragScreen)
-            .putBoolean(KEY_TOOL_SYSTEM_CONTROL, config.enabledTools.systemControl)
-            .putBoolean(KEY_TOOL_DEVICE_CONTROL, config.enabledTools.deviceControl)
-            .putBoolean(KEY_ENABLE_LOCAL_VLM, config.enableLocalVlm)
-            .apply()
+        prefs.edit {
+            putString(KEY_GEMINI_API_KEY, config.geminiApiKey.trim())
+            putString(KEY_VOICE, config.voice.trim())
+            putString(KEY_THINKING_LEVEL, config.thinkingLevel.trim().lowercase())
+            putString(KEY_MEDIA_RESOLUTION, config.mediaResolution.trim().lowercase())
+            putString(KEY_VOICE_FX_PRESET, config.voiceFxPreset.trim().lowercase())
+            putString(KEY_VOICE_PITCH_SEMITONES, config.voicePitchSemitones.trim())
+            putString(KEY_VOICE_FORMANT_BRIGHTNESS, config.voiceFormantBrightness.trim())
+            putString(KEY_VOICE_CHEST_CUT_DB, config.voiceChestCutDb.trim())
+            putString(KEY_TAVILY_API_KEY, config.tavilyApiKey.trim())
+            putString(KEY_TAVILY_API_URL, config.tavilyApiUrl.trim())
+            putInt(KEY_MAX_TOOL_CALLS_PER_TURN, config.maxToolCallsPerTurn)
+            putBoolean(KEY_TOOL_WEB_SEARCH, config.enabledTools.webSearch)
+            putBoolean(KEY_TOOL_TYPE_TEXT, config.enabledTools.typeText)
+            putBoolean(KEY_TOOL_CLIPBOARD, config.enabledTools.clipboard)
+            putBoolean(KEY_TOOL_WAIT, config.enabledTools.wait)
+            putBoolean(KEY_TOOL_CLICK_SCREEN, config.enabledTools.clickScreen)
+            putBoolean(KEY_TOOL_SCROLL_SCREEN, config.enabledTools.scrollScreen)
+            putBoolean(KEY_TOOL_DRAG_SCREEN, config.enabledTools.dragScreen)
+            putBoolean(KEY_TOOL_SYSTEM_CONTROL, config.enabledTools.systemControl)
+            putBoolean(KEY_TOOL_DEVICE_CONTROL, config.enabledTools.deviceControl)
+            putBoolean(KEY_ENABLE_LOCAL_VLM, config.enableLocalVlm)
+        }
     }
 
     fun resetToDefaults(preserveApiKeys: Boolean = false): AgentConfig {
