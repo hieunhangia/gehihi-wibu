@@ -308,8 +308,7 @@ pub(crate) fn is_portal_cancelled_error(err: &anyhow::Error) -> bool {
 }
 
 async fn run_portal_worker(
-    include_control: bool,
-    ready_tx: std::sync::mpsc::SyncSender<Result<Option<ControlStreamState>>>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<ControlStreamState>>,
     cmd_rx: mpsc::UnboundedReceiver<PortalCommand>,
     alive: Arc<AtomicBool>,
 ) {
@@ -317,7 +316,6 @@ async fn run_portal_worker(
 
     let saved_token = token_path.as_ref().and_then(|p| load_restore_token(p));
     let retry_cmd_rx = match try_connect_and_run_portal(
-        include_control,
         saved_token.as_deref(),
         &ready_tx,
         cmd_rx,
@@ -333,7 +331,6 @@ async fn run_portal_worker(
                 }
                 tracing::warn!(
                     error = %err,
-                    include_control,
                     "Wayland portal handshake with restore token failed; cleared stale token and retrying once"
                 );
                 Some(cmd_rx)
@@ -347,7 +344,7 @@ async fn run_portal_worker(
 
     if let Some(cmd_rx) = retry_cmd_rx
         && let Err((err, _)) =
-            try_connect_and_run_portal(include_control, None, &ready_tx, cmd_rx, &alive).await
+            try_connect_and_run_portal(None, &ready_tx, cmd_rx, &alive).await
     {
         alive.store(false, Ordering::Release);
         let _ = ready_tx.send(Err(err));
@@ -417,9 +414,8 @@ fn session_object_path<T: SessionPortal>(session: &Session<T>) -> Option<String>
 }
 
 async fn try_connect_and_run_portal(
-    include_control: bool,
     saved_token: Option<&str>,
-    ready_tx: &std::sync::mpsc::SyncSender<Result<Option<ControlStreamState>>>,
+    ready_tx: &std::sync::mpsc::SyncSender<Result<ControlStreamState>>,
     cmd_rx: mpsc::UnboundedReceiver<PortalCommand>,
     alive: &Arc<AtomicBool>,
 ) -> std::result::Result<(), (anyhow::Error, mpsc::UnboundedReceiver<PortalCommand>)> {
@@ -456,16 +452,12 @@ async fn try_connect_and_run_portal(
             .and_then(|r| r.context("failed to create Clipboard portal proxy"))
     ));
 
-    let screencast = if include_control {
-        Some(try_or_return!(
-            tokio::time::timeout(HANDSHAKE_TIMEOUT, Screencast::with_connection(conn.clone()))
-                .await
-                .context("timed out creating ScreenCast portal proxy")
-                .and_then(|r| r.context("failed to create ScreenCast portal proxy"))
-        ))
-    } else {
-        None
-    };
+    let screencast = try_or_return!(
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, Screencast::with_connection(conn.clone()))
+            .await
+            .context("timed out creating ScreenCast portal proxy")
+            .and_then(|r| r.context("failed to create ScreenCast portal proxy"))
+    );
 
     let session = Arc::new(try_or_return!(
         tokio::time::timeout(
@@ -497,11 +489,7 @@ async fn try_connect_and_run_portal(
             .context("failed to subscribe to Session.Closed")
     ));
 
-    let device_types = if include_control {
-        DeviceType::KEYBOARD | DeviceType::POINTER
-    } else {
-        DeviceType::KEYBOARD
-    };
+    let device_types = DeviceType::KEYBOARD | DeviceType::POINTER;
 
     let select_devices_req = try_or_close!(
         tokio::time::timeout(
@@ -524,28 +512,26 @@ async fn try_connect_and_run_portal(
             .context("RemoteDesktop.SelectDevices response failed")
     );
 
-    if let Some(ref sc) = screencast {
-        let select_sources_req = try_or_close!(
-            tokio::time::timeout(
-                HANDSHAKE_TIMEOUT,
-                sc.select_sources(
-                    &session,
-                    SelectSourcesOptions::default()
-                        .set_sources(SourceType::MONITOR)
-                        .set_multiple(false)
-                        .set_cursor_mode(CursorMode::EMBEDDED),
-                ),
-            )
-            .await
-            .context("timed out calling ScreenCast.SelectSources")
-            .and_then(|r| r.context("ScreenCast.SelectSources failed"))
-        );
-        try_or_close!(
-            select_sources_req
-                .response()
-                .context("ScreenCast.SelectSources response failed")
-        );
-    }
+    let select_sources_req = try_or_close!(
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            screencast.select_sources(
+                &session,
+                SelectSourcesOptions::default()
+                    .set_sources(SourceType::MONITOR)
+                    .set_multiple(false)
+                    .set_cursor_mode(CursorMode::EMBEDDED),
+            ),
+        )
+        .await
+        .context("timed out calling ScreenCast.SelectSources")
+        .and_then(|r| r.context("ScreenCast.SelectSources failed"))
+    );
+    try_or_close!(
+        select_sources_req
+            .response()
+            .context("ScreenCast.SelectSources response failed")
+    );
 
     let clipboard_requested = match tokio::time::timeout(
         HANDSHAKE_TIMEOUT,
@@ -627,29 +613,26 @@ async fn try_connect_and_run_portal(
         }
     }
 
-    let (control_stream, stream_info) = if let Some(sc) = screencast {
-        let first_stream = try_or_close!(
-            start_response
-                .streams()
-                .first()
-                .context("RemoteDesktop.Start did not return any ScreenCast streams")
-        );
-        let info = stream_to_portal_info(first_stream);
+    let first_stream = try_or_close!(
+        start_response
+            .streams()
+            .first()
+            .context("RemoteDesktop.Start did not return any ScreenCast streams")
+    );
+    let info = stream_to_portal_info(first_stream);
 
-        let pw_fd: OwnedFd = try_or_close!(
-            tokio::time::timeout(
-                HANDSHAKE_TIMEOUT,
-                sc.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default()),
-            )
-            .await
-            .context("timed out calling ScreenCast.OpenPipeWireRemote")
-            .and_then(|r| r.context("ScreenCast.OpenPipeWireRemote failed"))
-        );
-        let pw_receiver = try_or_close!(PipeWireSnapshotReceiver::start(pw_fd, info.node_id));
-        (Some(ControlStreamState { pw_receiver }), Some(info))
-    } else {
-        (None, None)
-    };
+    let pw_fd: OwnedFd = try_or_close!(
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            screencast.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default()),
+        )
+        .await
+        .context("timed out calling ScreenCast.OpenPipeWireRemote")
+        .and_then(|r| r.context("ScreenCast.OpenPipeWireRemote failed"))
+    );
+    let pw_receiver = try_or_close!(PipeWireSnapshotReceiver::start(pw_fd, info.node_id));
+    let control_stream = ControlStreamState { pw_receiver };
+    let stream_info = Some(info);
 
     let eis_fd: OwnedFd = try_or_close!(
         tokio::time::timeout(
@@ -663,7 +646,7 @@ async fn try_connect_and_run_portal(
         ))
     );
     let mut eis = try_or_close!(
-        EisClient::connect(eis_fd, include_control, stream_info, HANDSHAKE_TIMEOUT)
+        EisClient::connect(eis_fd, stream_info, HANDSHAKE_TIMEOUT)
             .await
             .context("failed to establish EIS input session")
     );
@@ -951,31 +934,21 @@ pub(crate) struct WaylandPortalSession {
     cmd_tx: mpsc::UnboundedSender<PortalCommand>,
     alive: Arc<AtomicBool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-    control_stream: Option<ControlStreamState>,
+    control_stream: ControlStreamState,
 }
 
 impl WaylandPortalSession {
     /// Connect to `xdg-desktop-portal` with keyboard, pointer, clipboard, and screencast enabled.
     pub(crate) fn connect_control() -> Result<Self> {
-        Self::connect_with_mode(true)
-    }
-
-    fn connect_with_mode(include_control: bool) -> Result<Self> {
         let (ready_tx, ready_rx) =
-            std::sync::mpsc::sync_channel::<Result<Option<ControlStreamState>>>(1);
+            std::sync::mpsc::sync_channel::<Result<ControlStreamState>>(1);
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_worker = Arc::clone(&alive);
 
-        let thread_name = if include_control {
-            "wayland-control-portal"
-        } else {
-            "wayland-typing-portal"
-        };
-
         let worker = std::thread::Builder::new()
-            .name(thread_name.to_string())
+            .name("wayland-control-portal".to_string())
             .spawn(move || {
                 let rt = match Builder::new_current_thread().enable_all().build() {
                     Ok(rt) => rt,
@@ -987,17 +960,17 @@ impl WaylandPortalSession {
                 };
 
                 rt.block_on(async move {
-                    run_portal_worker(include_control, ready_tx, cmd_rx, alive_worker).await;
+                    run_portal_worker(ready_tx, cmd_rx, alive_worker).await;
                 });
             })
             .context("failed to spawn wayland portal thread")?;
 
         match ready_rx.recv() {
-            Ok(Ok(_ready_payload)) => Ok(Self {
+            Ok(Ok(control_stream)) => Ok(Self {
                 cmd_tx,
                 alive,
                 worker: Mutex::new(Some(worker)),
-                control_stream: _ready_payload,
+                control_stream,
             }),
             Ok(Err(err)) => {
                 alive.store(false, Ordering::Release);
@@ -1017,9 +990,7 @@ impl WaylandPortalSession {
     }
 
     pub(crate) fn close(&self) {
-        if let Some(ref stream) = self.control_stream {
-            stream.pw_receiver.stop();
-        }
+        self.control_stream.pw_receiver.stop();
         if self.alive.swap(false, Ordering::AcqRel) {
             let _ = self.cmd_tx.send(PortalCommand::Shutdown);
         }
@@ -1063,12 +1034,6 @@ impl WaylandPortalSession {
         reply_rx
             .blocking_recv()
             .context("Wayland portal session dropped text utf8 reply")?
-    }
-
-    fn require_control_stream(&self) -> Result<&ControlStreamState> {
-        self.control_stream
-            .as_ref()
-            .context("Wayland portal session was not initialized with control stream")
     }
 
     fn send_pointer_motion(&self, point: NormalizedPoint) -> Result<()> {
@@ -1251,8 +1216,7 @@ impl ScreenSnapshotPort for WaylandPortalSession {
         if max_dimension == 0 {
             bail!("max_dimension must be greater than zero");
         }
-        let stream = self.require_control_stream()?;
-        let raw = stream.pw_receiver.capture_frame(SNAPSHOT_TIMEOUT)?;
+        let raw = self.control_stream.pw_receiver.capture_frame(SNAPSHOT_TIMEOUT)?;
         let encoded = encode_frame_jpeg(&raw, max_dimension, jpeg_quality)?;
         Ok(ScreenSnapshot {
             mime_type: encoded.mime_type,
@@ -1384,13 +1348,12 @@ impl ScreenSnapshotPort for WaylandSessionBackend {
     }
 }
 
-fn select_backend_for_env(include_control: bool) -> WaylandBackendKind {
+fn select_backend_for_env() -> WaylandBackendKind {
     match probe_wayland_protocols() {
         Ok(support) => {
-            let kind = select_wayland_backend(&support, include_control);
+            let kind = select_wayland_backend(&support);
             tracing::info!(
                 backend = ?kind,
-                include_control,
                 has_virtual_keyboard = support.has_virtual_keyboard,
                 has_virtual_pointer = support.has_virtual_pointer,
                 has_ext_data_control = support.has_ext_data_control,
@@ -1402,7 +1365,6 @@ fn select_backend_for_env(include_control: bool) -> WaylandBackendKind {
         Err(err) => {
             tracing::warn!(
                 error = %err,
-                include_control,
                 "Failed to probe Wayland compositor protocols; defaulting to PortalEis"
             );
             WaylandBackendKind::PortalEis
@@ -1437,7 +1399,7 @@ impl LazyWaylandControl {
             return Ok(existing.clone());
         }
 
-        let created = match select_backend_for_env(true) {
+        let created = match select_backend_for_env() {
             WaylandBackendKind::Wlr => {
                 WaylandSessionBackend::Wlr(Arc::new(WaylandWlrSession::connect_control()?))
             }

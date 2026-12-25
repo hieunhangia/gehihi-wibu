@@ -94,7 +94,7 @@
 
     #[test]
     fn select_wayland_backend_matrix() {
-        // GNOME / ubuntu:GNOME -> PortalEis even with virtual keyboard
+        // GNOME / ubuntu:GNOME / KDE -> PortalEis even with virtual keyboard and pointer
         for de in ["GNOME", "ubuntu:GNOME", "KDE", "plasma:wayland"] {
             let support = WaylandProtocolSupport {
                 has_virtual_keyboard: true,
@@ -103,14 +103,9 @@
                 ..WaylandProtocolSupport::default()
             };
             assert_eq!(
-                select_wayland_backend(&support, false),
+                select_wayland_backend(&support),
                 WaylandBackendKind::PortalEis,
-                "desktop_env={de} include_control=false"
-            );
-            assert_eq!(
-                select_wayland_backend(&support, true),
-                WaylandBackendKind::PortalEis,
-                "desktop_env={de} include_control=true"
+                "desktop_env={de}"
             );
         }
 
@@ -125,19 +120,17 @@
                 has_niri_env: niri,
                 ..WaylandProtocolSupport::default()
             };
-            assert_eq!(select_wayland_backend(&support, false), WaylandBackendKind::Wlr);
-            assert_eq!(select_wayland_backend(&support, true), WaylandBackendKind::Wlr);
+            assert_eq!(select_wayland_backend(&support), WaylandBackendKind::Wlr);
         }
 
-        // Hyprland with virtual keyboard only: typing -> Wlr, control -> PortalEis
+        // Hyprland with virtual keyboard only -> PortalEis (unified control needs pointer)
         let vk_only = WaylandProtocolSupport {
             has_virtual_keyboard: true,
             has_virtual_pointer: false,
             has_hyprland_env: true,
             ..WaylandProtocolSupport::default()
         };
-        assert_eq!(select_wayland_backend(&vk_only, false), WaylandBackendKind::Wlr);
-        assert_eq!(select_wayland_backend(&vk_only, true), WaylandBackendKind::PortalEis);
+        assert_eq!(select_wayland_backend(&vk_only), WaylandBackendKind::PortalEis);
 
         // Generic wlroots compositor (no desktop env) with vk + vp -> Wlr
         let generic_wlr = WaylandProtocolSupport {
@@ -145,13 +138,11 @@
             has_virtual_pointer: true,
             ..WaylandProtocolSupport::default()
         };
-        assert_eq!(select_wayland_backend(&generic_wlr, false), WaylandBackendKind::Wlr);
-        assert_eq!(select_wayland_backend(&generic_wlr, true), WaylandBackendKind::Wlr);
+        assert_eq!(select_wayland_backend(&generic_wlr), WaylandBackendKind::Wlr);
 
         // Neither vk nor vp -> PortalEis
         let empty = WaylandProtocolSupport::default();
-        assert_eq!(select_wayland_backend(&empty, false), WaylandBackendKind::PortalEis);
-        assert_eq!(select_wayland_backend(&empty, true), WaylandBackendKind::PortalEis);
+        assert_eq!(select_wayland_backend(&empty), WaylandBackendKind::PortalEis);
     }
 
     #[test]

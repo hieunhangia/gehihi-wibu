@@ -239,7 +239,6 @@ struct TrackedDevice<I> {
 pub(crate) struct EisClient {
     connection: reis::event::Connection,
     events: EiConvertEventStream,
-    want_pointer: bool,
     stream_info: Option<PortalStreamInfo>,
     sequence: u32,
     start: Instant,
@@ -256,7 +255,6 @@ impl EisClient {
     /// bind required seat capabilities, and wait until required devices are resumed.
     pub(crate) async fn connect(
         fd: OwnedFd,
-        want_pointer: bool,
         stream_info: Option<PortalStreamInfo>,
         timeout: Duration,
     ) -> Result<Self> {
@@ -274,7 +272,6 @@ impl EisClient {
         let mut client = Self {
             connection,
             events,
-            want_pointer,
             stream_info,
             sequence: 0,
             start: Instant::now(),
@@ -299,26 +296,18 @@ impl EisClient {
     }
 
     fn desired_capabilities(&self) -> BitFlags<DeviceCapability> {
-        let mut caps = DeviceCapability::Keyboard | DeviceCapability::Text;
-        if self.want_pointer {
-            caps |= DeviceCapability::PointerAbsolute;
-            caps |= DeviceCapability::Button;
-            caps |= DeviceCapability::Scroll;
-        }
-        caps
+        DeviceCapability::Keyboard
+            | DeviceCapability::Text
+            | DeviceCapability::PointerAbsolute
+            | DeviceCapability::Button
+            | DeviceCapability::Scroll
     }
 
     fn has_required_devices(&self) -> bool {
-        let kb_ready = self.keyboards.iter().any(|d| d.resumed);
-        if !kb_ready {
-            return false;
-        }
-        if self.want_pointer {
-            return self.pointer_abs.iter().any(|d| d.resumed)
-                && self.buttons.iter().any(|d| d.resumed)
-                && self.scrolls.iter().any(|d| d.resumed);
-        }
-        true
+        self.keyboards.iter().any(|d| d.resumed)
+            && self.pointer_abs.iter().any(|d| d.resumed)
+            && self.buttons.iter().any(|d| d.resumed)
+            && self.scrolls.iter().any(|d| d.resumed)
     }
 
     fn timestamp_usec(&self) -> u64 {
@@ -369,31 +358,29 @@ impl EisClient {
                     });
                 }
 
-                if self.want_pointer {
-                    if let Some(ptr) = added.device.interface::<ei::PointerAbsolute>() {
-                        self.pointer_abs.push(TrackedDevice {
-                            device: proto_dev.clone(),
-                            iface: ptr,
-                            resumed: false,
-                            regions: regions.clone(),
-                        });
-                    }
-                    if let Some(btn) = added.device.interface::<ei::Button>() {
-                        self.buttons.push(TrackedDevice {
-                            device: proto_dev.clone(),
-                            iface: btn,
-                            resumed: false,
-                            regions: regions.clone(),
-                        });
-                    }
-                    if let Some(scroll) = added.device.interface::<ei::Scroll>() {
-                        self.scrolls.push(TrackedDevice {
-                            device: proto_dev,
-                            iface: scroll,
-                            resumed: false,
-                            regions,
-                        });
-                    }
+                if let Some(ptr) = added.device.interface::<ei::PointerAbsolute>() {
+                    self.pointer_abs.push(TrackedDevice {
+                        device: proto_dev.clone(),
+                        iface: ptr,
+                        resumed: false,
+                        regions: regions.clone(),
+                    });
+                }
+                if let Some(btn) = added.device.interface::<ei::Button>() {
+                    self.buttons.push(TrackedDevice {
+                        device: proto_dev.clone(),
+                        iface: btn,
+                        resumed: false,
+                        regions: regions.clone(),
+                    });
+                }
+                if let Some(scroll) = added.device.interface::<ei::Scroll>() {
+                    self.scrolls.push(TrackedDevice {
+                        device: proto_dev,
+                        iface: scroll,
+                        resumed: false,
+                        regions,
+                    });
                 }
             }
             EiEvent::DeviceResumed(resumed) => {

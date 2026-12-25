@@ -111,7 +111,6 @@ impl ScreenCaptureEngine {
                 .map_err(|err| anyhow::anyhow!(format_screen_error_vietnamese(&err.to_string())))?;
                 CaptureBackendHandle::Windows(handle)
             }
-            #[allow(unreachable_patterns)]
             _ => {
                 bail!("{}", format_screen_error_vietnamese("unsupported display server"));
             }

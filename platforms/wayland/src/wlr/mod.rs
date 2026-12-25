@@ -159,10 +159,7 @@ pub(crate) enum WaylandBackendKind {
     Wlr,
 }
 
-pub(crate) fn select_wayland_backend(
-    support: &WaylandProtocolSupport,
-    include_control: bool,
-) -> WaylandBackendKind {
+pub(crate) fn select_wayland_backend(support: &WaylandProtocolSupport) -> WaylandBackendKind {
     let is_gnome_or_kde = support.desktop_env.as_deref().is_some_and(|env_val| {
         env_val.split(':').any(|tok| {
             let t = tok.trim().to_ascii_lowercase();
@@ -176,7 +173,7 @@ pub(crate) fn select_wayland_backend(
         return WaylandBackendKind::PortalEis;
     }
 
-    if support.has_virtual_keyboard && (!include_control || support.has_virtual_pointer) {
+    if support.has_virtual_keyboard && support.has_virtual_pointer {
         return WaylandBackendKind::Wlr;
     }
 
@@ -193,7 +190,7 @@ pub(crate) fn modifier_bit_for_evdev(evdev_keycode: u32) -> u32 {
     }
 }
 
-/// Self-contained valid XKB v1 keymap covering every [`crate::typing::KeyCode`] variant
+/// Self-contained valid XKB v1 keymap covering every [`platform_ports::KeyCode`] variant
 /// with XKB keycode = `evdev + 8`.
 pub(crate) fn build_minimal_xkb_keymap() -> String {
     r#"xkb_keymap {
@@ -978,13 +975,13 @@ struct WlrObjects {
     state: WlrState,
     seat: WlSeat,
     vk: ZwpVirtualKeyboardV1,
-    vp_mgr: Option<ZwlrVirtualPointerManagerV1>,
-    vp: Option<ZwlrVirtualPointerV1>,
+    vp_mgr: ZwlrVirtualPointerManagerV1,
+    vp: ZwlrVirtualPointerV1,
     dc_mgr: Option<ExtDataControlManagerV1>,
     dc_dev: Option<ExtDataControlDeviceV1>,
 }
 
-fn init_wlr_objects(include_control: bool) -> Result<WlrObjects> {
+fn init_wlr_objects() -> Result<WlrObjects> {
     let conn = Connection::connect_to_env().context("failed to connect to Wayland display")?;
     let display = conn.display();
     let mut event_queue = conn.new_event_queue::<WlrState>();
@@ -1005,38 +1002,33 @@ fn init_wlr_objects(include_control: bool) -> Result<WlrObjects> {
         .clone()
         .context("Wayland compositor did not advertise zwp_virtual_keyboard_manager_v1")?;
 
-    let (vp_mgr, vp) = if include_control {
-        // Ensure any wl_output registered before zxdg_output_manager_v1 gets an xdg_output.
-        state.attach_xdg_outputs(&qh);
-        // Roundtrip once after binding globals so wl_output / zxdg_output metadata populate.
-        event_queue
-            .roundtrip(&mut state)
-            .context("Wayland wl_output metadata roundtrip failed")?;
+    // Ensure any wl_output registered before zxdg_output_manager_v1 gets an xdg_output.
+    state.attach_xdg_outputs(&qh);
+    // Roundtrip once after binding globals so wl_output / zxdg_output metadata populate.
+    event_queue
+        .roundtrip(&mut state)
+        .context("Wayland wl_output metadata roundtrip failed")?;
 
-        let (mgr, vp_ver) = state
-            .vp_mgr
-            .clone()
-            .context("Wayland compositor did not advertise zwlr_virtual_pointer_manager_v1")?;
-        if vp_ver < 2 {
-            bail!(
-                "Wayland compositor exposes zwlr_virtual_pointer_manager_v1 v{vp_ver}, but v2 (create_virtual_pointer_with_output) is required"
-            );
-        }
-        let first_output = state
-            .outputs
-            .first()
-            .context("Wayland compositor did not advertise any wl_output")?;
-        let pointer = mgr.create_virtual_pointer_with_output(
-            Some(&seat),
-            Some(&first_output.output),
-            &qh,
-            (),
+    let (vp_mgr, vp_ver) = state
+        .vp_mgr
+        .clone()
+        .context("Wayland compositor did not advertise zwlr_virtual_pointer_manager_v1")?;
+    if vp_ver < 2 {
+        bail!(
+            "Wayland compositor exposes zwlr_virtual_pointer_manager_v1 v{vp_ver}, but v2 (create_virtual_pointer_with_output) is required"
         );
-        state.bound_output_global = Some(first_output.global_name);
-        (Some(mgr), Some(pointer))
-    } else {
-        (None, None)
-    };
+    }
+    let first_output = state
+        .outputs
+        .first()
+        .context("Wayland compositor did not advertise any wl_output")?;
+    let vp = vp_mgr.create_virtual_pointer_with_output(
+        Some(&seat),
+        Some(&first_output.output),
+        &qh,
+        (),
+    );
+    state.bound_output_global = Some(first_output.global_name);
 
     let (dc_mgr, dc_dev) = if let Some(ext_mgr) = state.ext_dc_mgr.take() {
         let dev = ext_mgr.get_data_device(&seat, &qh, ());
@@ -1155,66 +1147,57 @@ async fn run_wlr_loop(
                     WlrCommand::PointerMotionAbsolute { point, reply } => {
                         let res = (|| -> Result<()> {
                             if state.bound_output_global.is_none() {
-                                let mgr = vp_mgr
-                                    .as_ref()
-                                    .context("virtual pointer manager not initialized")?;
                                 let fallback = state
                                     .outputs
                                     .first()
                                     .context("no active wl_output available for virtual pointer")?;
-                                if let Some(old) = vp.take() {
-                                    old.destroy();
-                                }
-                                vp = Some(mgr.create_virtual_pointer_with_output(
-                                    Some(&seat),
-                                    Some(&fallback.output),
-                                    &qh,
-                                    (),
-                                ));
+                                let old = std::mem::replace(
+                                    &mut vp,
+                                    vp_mgr.create_virtual_pointer_with_output(
+                                        Some(&seat),
+                                        Some(&fallback.output),
+                                        &qh,
+                                        (),
+                                    ),
+                                );
+                                old.destroy();
                                 state.bound_output_global = Some(fallback.global_name);
                             }
-                            let pointer = vp.as_ref().context("virtual pointer not initialized")?;
                             let (x, y) = normalized_to_wlr_extent(point, WLR_POINTER_EXTENT)?;
-                            pointer.motion_absolute(
+                            vp.motion_absolute(
                                 timestamp_ms(start),
                                 x,
                                 y,
                                 WLR_POINTER_EXTENT,
                                 WLR_POINTER_EXTENT,
                             );
-                            pointer.frame();
+                            vp.frame();
                             flush_ignore_wouldblock(&conn)
                         })();
                         let _ = reply.send(res);
                     }
                     WlrCommand::PointerButton { button, pressed, reply } => {
-                        let res = (|| -> Result<()> {
-                            let pointer = vp.as_ref().context("virtual pointer not initialized")?;
-                            let state_val = if pressed {
-                                ButtonState::Pressed
-                            } else {
-                                ButtonState::Released
-                            };
-                            pointer.button(timestamp_ms(start), button, state_val);
-                            pointer.frame();
-                            flush_ignore_wouldblock(&conn)
-                        })();
+                        let state_val = if pressed {
+                            ButtonState::Pressed
+                        } else {
+                            ButtonState::Released
+                        };
+                        vp.button(timestamp_ms(start), button, state_val);
+                        vp.frame();
+                        let res = flush_ignore_wouldblock(&conn);
                         let _ = reply.send(res);
                     }
                     WlrCommand::PointerScrollDiscrete { direction, ticks, reply } => {
-                        let res = (|| -> Result<()> {
-                            let pointer = vp.as_ref().context("virtual pointer not initialized")?;
-                            let (is_horizontal, discrete, value) = scroll_to_wlr_axis(direction, ticks);
-                            let axis = if is_horizontal {
-                                Axis::HorizontalScroll
-                            } else {
-                                Axis::VerticalScroll
-                            };
-                            pointer.axis_source(AxisSource::Wheel);
-                            pointer.axis_discrete(timestamp_ms(start), axis, value, discrete);
-                            pointer.frame();
-                            flush_ignore_wouldblock(&conn)
-                        })();
+                        let (is_horizontal, discrete, value) = scroll_to_wlr_axis(direction, ticks);
+                        let axis = if is_horizontal {
+                            Axis::HorizontalScroll
+                        } else {
+                            Axis::VerticalScroll
+                        };
+                        vp.axis_source(AxisSource::Wheel);
+                        vp.axis_discrete(timestamp_ms(start), axis, value, discrete);
+                        vp.frame();
+                        let res = flush_ignore_wouldblock(&conn);
                         let _ = reply.send(res);
                     }
                     WlrCommand::ClipboardGetText { timeout, reply } => {
@@ -1318,18 +1301,17 @@ async fn run_wlr_loop(
                             state.outputs.iter().map(|o| o.meta.clone()).collect();
                         if let Some(idx) = select_wlr_output(&metas, &stream_info) {
                             let target = &state.outputs[idx];
-                            if state.bound_output_global != Some(target.global_name)
-                                && let Some(ref mgr) = vp_mgr
-                            {
-                                if let Some(old) = vp.take() {
-                                    old.destroy();
-                                }
-                                vp = Some(mgr.create_virtual_pointer_with_output(
-                                    Some(&seat),
-                                    Some(&target.output),
-                                    &qh,
-                                    (),
-                                ));
+                            if state.bound_output_global != Some(target.global_name) {
+                                let old = std::mem::replace(
+                                    &mut vp,
+                                    vp_mgr.create_virtual_pointer_with_output(
+                                        Some(&seat),
+                                        Some(&target.output),
+                                        &qh,
+                                        (),
+                                    ),
+                                );
+                                old.destroy();
                                 state.bound_output_global = Some(target.global_name);
                                 let _ = flush_ignore_wouldblock(&conn);
                             }
@@ -1341,17 +1323,17 @@ async fn run_wlr_loop(
                             .iter()
                             .find(|o| o.meta.name.as_deref() == Some(output_name.as_str()))
                             && state.bound_output_global != Some(target.global_name)
-                            && let Some(ref mgr) = vp_mgr
                         {
-                            if let Some(old) = vp.take() {
-                                old.destroy();
-                            }
-                            vp = Some(mgr.create_virtual_pointer_with_output(
-                                Some(&seat),
-                                Some(&target.output),
-                                &qh,
-                                (),
-                            ));
+                            let old = std::mem::replace(
+                                &mut vp,
+                                vp_mgr.create_virtual_pointer_with_output(
+                                    Some(&seat),
+                                    Some(&target.output),
+                                    &qh,
+                                    (),
+                                ),
+                            );
+                            old.destroy();
                             state.bound_output_global = Some(target.global_name);
                             let _ = flush_ignore_wouldblock(&conn);
                         }
@@ -1401,15 +1383,11 @@ async fn run_wlr_loop(
         src.destroy();
     }
     vk.destroy();
-    {
-        if let Some(pointer) = vp {
-            pointer.destroy();
-        }
-        let taken = screencast.lock().await.take();
-        if let Some(sc) = taken {
-            sc.pw_receiver.stop();
-            close_portal_session(&sc.session).await;
-        }
+    vp.destroy();
+    let taken = screencast.lock().await.take();
+    if let Some(sc) = taken {
+        sc.pw_receiver.stop();
+        close_portal_session(&sc.session).await;
     }
     let _ = conn.flush();
     alive.store(false, Ordering::Release);
@@ -1600,26 +1578,16 @@ pub(crate) struct WaylandWlrSession {
 
 impl WaylandWlrSession {
     pub(crate) fn connect_control() -> Result<Self> {
-        Self::connect_with_mode(true)
-    }
-
-    fn connect_with_mode(include_control: bool) -> Result<Self> {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let cmd_tx_worker = cmd_tx.clone();
         let alive = Arc::new(AtomicBool::new(true));
         let alive_worker = Arc::clone(&alive);
 
-        let thread_name = if include_control {
-            "wayland-wlr-control"
-        } else {
-            "wayland-wlr-typing"
-        };
-
         let worker = std::thread::Builder::new()
-            .name(thread_name.to_string())
+            .name("wayland-wlr-control".to_string())
             .spawn(move || {
-                let objs = match init_wlr_objects(include_control) {
+                let objs = match init_wlr_objects() {
                     Ok(objs) => objs,
                     Err(err) => {
                         alive_worker.store(false, Ordering::Release);
