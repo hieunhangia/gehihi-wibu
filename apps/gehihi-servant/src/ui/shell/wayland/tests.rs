@@ -52,7 +52,6 @@ fn overlay_corner_maps_to_expected_sctk_anchor() {
 fn app_state_preserves_window_scale_across_corner_transitions() {
     let runtime_cfg = RuntimeConfig {
         app_config: None,
-        voice_fx_config: voice_audio::voice_fx::VoiceFxConfig::default(),
         startup_error: None,
         tools: std::sync::Arc::new(live_session::ToolRegistry::new()),
     };

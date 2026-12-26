@@ -14,7 +14,6 @@ use live_session::ToolRegistry;
 use live_session::runner::{SessionEvent, SessionHandle, StartSessionOptions, spawn_session};
 use live_session::state::{ServerActivity, ServerActivityState};
 use voice_audio::engine::{AudioEngineConfig, AudioEvent, CaptureEvent, VoiceAudioEngine};
-use voice_audio::voice_fx::VoiceFxConfig;
 
 const _: () = assert!(
     crate::platform::MAX_VIDEO_FRAME_BYTES == live_session::runner::MAX_VIDEO_FRAME_BYTES
@@ -84,7 +83,6 @@ pub enum UiRuntimeEvent {
 #[derive(Clone)]
 pub struct RuntimeConfig {
     pub app_config: Option<AppConfig>,
-    pub voice_fx_config: VoiceFxConfig,
     pub startup_error: Option<String>,
     pub tools: Arc<ToolRegistry>,
 }
@@ -434,7 +432,6 @@ pub async fn run_controller_loop(
                     )
                 }
                 Some(SessionEvent::TurnComplete) => {
-                    rt.audio.flush_playback_fx();
                     emit_ui_event(
                         &event_tx,
                         wake.as_ref(),
@@ -611,16 +608,8 @@ async fn start_runtime(
 
     let (capture_tx, capture_rx) = mpsc::channel::<CaptureEvent>(MEDIA_CHANNEL_CAPACITY);
     let (audio_tx, audio_rx) = mpsc::channel::<AudioEvent>(MEDIA_CHANNEL_CAPACITY);
-    let voice_fx = runtime_cfg.voice_fx_config.clone();
     let mut audio_join = tokio::task::spawn_blocking(move || {
-        VoiceAudioEngine::start(
-            AudioEngineConfig {
-                voice_fx,
-                ..Default::default()
-            },
-            capture_tx,
-            audio_tx,
-        )
+        VoiceAudioEngine::start(AudioEngineConfig::default(), capture_tx, audio_tx)
     });
 
     let audio = loop {
@@ -928,7 +917,6 @@ mod tests {
 
         let runtime_cfg = RuntimeConfig {
             app_config: None,
-            voice_fx_config: VoiceFxConfig::default(),
             startup_error: Some("missing config".to_string()),
             tools: Arc::new(ToolRegistry::new()),
         };
@@ -979,7 +967,6 @@ mod tests {
     fn runtime_bridge_stop_while_idle_emits_stopped() {
         let runtime_cfg = RuntimeConfig {
             app_config: None,
-            voice_fx_config: VoiceFxConfig::default(),
             startup_error: None,
             tools: Arc::new(ToolRegistry::new()),
         };

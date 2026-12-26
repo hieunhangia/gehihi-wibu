@@ -215,7 +215,7 @@ class MainActivity : AppCompatActivity() {
         }
         binding.textConfigSummarySecondary.text = getString(
             R.string.config_summary_secondary,
-            currentConfig.voiceFxPreset,
+            currentConfig.mediaResolution,
             vlmStatus
         )
     }

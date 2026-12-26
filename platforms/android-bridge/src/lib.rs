@@ -13,6 +13,6 @@ pub use ffi::{
     AndroidConnectivityInfo, AndroidGroundingResult, AndroidHostCallback, AndroidInstalledAppInfo,
     AndroidLaunchedAppInfo, AndroidSessionConfig, AndroidSnapshotData, AndroidSystemStatus,
     AndroidToolsEnableConfig, AndroidUiBounds, AndroidUiNodeInfo, AndroidUiStatus,
-    AndroidUiTreeSnapshot, AndroidVoiceFxConfig, AndroidVolumeInfo, BridgeError,
+    AndroidUiTreeSnapshot, AndroidVolumeInfo, BridgeError,
 };
 pub use runtime::AndroidRuntime;

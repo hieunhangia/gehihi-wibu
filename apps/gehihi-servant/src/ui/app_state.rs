@@ -319,12 +319,10 @@ mod tests {
     use super::*;
     use live_session::ToolRegistry;
     use live_session::state::ServerActivity;
-    use voice_audio::voice_fx::VoiceFxConfig;
 
     fn test_runtime_cfg(startup_error: Option<&str>) -> RuntimeConfig {
         RuntimeConfig {
             app_config: None,
-            voice_fx_config: VoiceFxConfig::default(),
             startup_error: startup_error.map(ToString::to_string),
             tools: Arc::new(ToolRegistry::new()),
         }

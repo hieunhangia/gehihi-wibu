@@ -55,19 +55,6 @@ class SettingsActivity : AppCompatActivity() {
                 AgentConfig.MEDIA_RESOLUTIONS
             )
         )
-        binding.inputVoiceFxPreset.setAdapter(
-            ArrayAdapter(
-                this,
-                android.R.layout.simple_dropdown_item_1line,
-                AgentConfig.VOICE_FX_PRESETS
-            )
-        )
-
-        binding.inputVoiceFxPreset.setOnItemClickListener { _, _, _, _ ->
-            updateVoiceFxOverridesVisibility(
-                binding.inputVoiceFxPreset.text?.toString().orEmpty()
-            )
-        }
     }
 
     private fun loadConfigIntoForm(config: AgentConfig) {
@@ -75,12 +62,6 @@ class SettingsActivity : AppCompatActivity() {
         binding.inputVoice.setText(config.voice)
         binding.inputThinkingLevel.setText(config.thinkingLevel, false)
         binding.inputMediaResolution.setText(config.mediaResolution, false)
-
-        binding.inputVoiceFxPreset.setText(config.voiceFxPreset, false)
-        binding.inputVoicePitch.setText(config.voicePitchSemitones)
-        binding.inputVoiceFormant.setText(config.voiceFormantBrightness)
-        binding.inputVoiceChestCut.setText(config.voiceChestCutDb)
-        updateVoiceFxOverridesVisibility(config.voiceFxPreset)
 
         binding.inputTavilyApiKey.setText(config.tavilyApiKey)
         binding.inputTavilyApiUrl.setText(config.tavilyApiUrl)
@@ -100,12 +81,6 @@ class SettingsActivity : AppCompatActivity() {
         binding.switchToolDragScreen.isChecked = config.enabledTools.dragScreen
         binding.switchToolSystemControl.isChecked = config.enabledTools.systemControl
         binding.switchToolDeviceControl.isChecked = config.enabledTools.deviceControl
-    }
-
-    private fun updateVoiceFxOverridesVisibility(preset: String) {
-        val normalized = preset.trim().lowercase()
-        binding.containerVoiceFxOverrides.visibility =
-            if (normalized == "off") View.GONE else View.VISIBLE
     }
 
     private fun updateActiveVlmSummary() {
@@ -168,8 +143,6 @@ class SettingsActivity : AppCompatActivity() {
             .ifEmpty { AgentConfig.DEFAULT_THINKING_LEVEL }
         val mediaResolution = binding.inputMediaResolution.text?.toString().orEmpty().trim()
             .ifEmpty { AgentConfig.DEFAULT_MEDIA_RESOLUTION }
-        val voiceFxPreset = binding.inputVoiceFxPreset.text?.toString().orEmpty().trim()
-            .ifEmpty { AgentConfig.DEFAULT_VOICE_FX_PRESET }
         val tavilyApiUrl = binding.inputTavilyApiUrl.text?.toString().orEmpty().trim()
             .ifEmpty { AgentConfig.DEFAULT_TAVILY_API_URL }
 
@@ -178,10 +151,6 @@ class SettingsActivity : AppCompatActivity() {
             voice = voice,
             thinkingLevel = thinkingLevel,
             mediaResolution = mediaResolution,
-            voiceFxPreset = voiceFxPreset,
-            voicePitchSemitones = binding.inputVoicePitch.text?.toString().orEmpty(),
-            voiceFormantBrightness = binding.inputVoiceFormant.text?.toString().orEmpty(),
-            voiceChestCutDb = binding.inputVoiceChestCut.text?.toString().orEmpty(),
             tavilyApiKey = binding.inputTavilyApiKey.text?.toString().orEmpty(),
             tavilyApiUrl = tavilyApiUrl,
             maxToolCallsPerTurn = parsedMaxToolCalls,

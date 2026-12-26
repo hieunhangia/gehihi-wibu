@@ -29,16 +29,6 @@ class AgentConfigStore(context: Context) {
             AgentConfig.DEFAULT_MEDIA_RESOLUTION
         }
 
-        val rawFxPreset = prefs.getString(KEY_VOICE_FX_PRESET, AgentConfig.DEFAULT_VOICE_FX_PRESET)
-            ?.trim()
-            ?.lowercase()
-            .orEmpty()
-        val voiceFxPreset = if (rawFxPreset in AgentConfig.VOICE_FX_PRESETS) {
-            rawFxPreset
-        } else {
-            AgentConfig.DEFAULT_VOICE_FX_PRESET
-        }
-
         return AgentConfig(
             geminiApiKey = prefs.getString(KEY_GEMINI_API_KEY, "") ?: "",
             voice = prefs.getString(KEY_VOICE, AgentConfig.DEFAULT_VOICE)
@@ -46,10 +36,6 @@ class AgentConfigStore(context: Context) {
                 ?: AgentConfig.DEFAULT_VOICE,
             thinkingLevel = thinkingLevel,
             mediaResolution = mediaResolution,
-            voiceFxPreset = voiceFxPreset,
-            voicePitchSemitones = prefs.getString(KEY_VOICE_PITCH_SEMITONES, "") ?: "",
-            voiceFormantBrightness = prefs.getString(KEY_VOICE_FORMANT_BRIGHTNESS, "") ?: "",
-            voiceChestCutDb = prefs.getString(KEY_VOICE_CHEST_CUT_DB, "") ?: "",
             tavilyApiKey = prefs.getString(KEY_TAVILY_API_KEY, "") ?: "",
             tavilyApiUrl = prefs.getString(KEY_TAVILY_API_URL, AgentConfig.DEFAULT_TAVILY_API_URL)
                 ?.takeIf { it.isNotBlank() }
@@ -82,10 +68,6 @@ class AgentConfigStore(context: Context) {
             putString(KEY_VOICE, config.voice.trim())
             putString(KEY_THINKING_LEVEL, config.thinkingLevel.trim().lowercase())
             putString(KEY_MEDIA_RESOLUTION, config.mediaResolution.trim().lowercase())
-            putString(KEY_VOICE_FX_PRESET, config.voiceFxPreset.trim().lowercase())
-            putString(KEY_VOICE_PITCH_SEMITONES, config.voicePitchSemitones.trim())
-            putString(KEY_VOICE_FORMANT_BRIGHTNESS, config.voiceFormantBrightness.trim())
-            putString(KEY_VOICE_CHEST_CUT_DB, config.voiceChestCutDb.trim())
             putString(KEY_TAVILY_API_KEY, config.tavilyApiKey.trim())
             putString(KEY_TAVILY_API_URL, config.tavilyApiUrl.trim())
             putInt(KEY_MAX_TOOL_CALLS_PER_TURN, config.maxToolCallsPerTurn)
@@ -123,10 +105,6 @@ class AgentConfigStore(context: Context) {
         private const val KEY_VOICE = "voice"
         private const val KEY_THINKING_LEVEL = "thinking_level"
         private const val KEY_MEDIA_RESOLUTION = "media_resolution"
-        private const val KEY_VOICE_FX_PRESET = "voice_fx_preset"
-        private const val KEY_VOICE_PITCH_SEMITONES = "voice_pitch_semitones"
-        private const val KEY_VOICE_FORMANT_BRIGHTNESS = "voice_formant_brightness"
-        private const val KEY_VOICE_CHEST_CUT_DB = "voice_chest_cut_db"
         private const val KEY_TAVILY_API_KEY = "tavily_api_key"
         private const val KEY_TAVILY_API_URL = "tavily_api_url"
         private const val KEY_MAX_TOOL_CALLS_PER_TURN = "max_tool_calls_per_turn"

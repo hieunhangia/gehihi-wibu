@@ -1419,29 +1419,6 @@ public object FfiConverterULong: FfiConverter<ULong, Long> {
 /**
  * @suppress
  */
-public object FfiConverterFloat: FfiConverter<Float, Float> {
-    override fun lift(value: Float): Float {
-        return value
-    }
-
-    override fun read(buf: ByteBuffer): Float {
-        return buf.getFloat()
-    }
-
-    override fun lower(value: Float): Float {
-        return value
-    }
-
-    override fun allocationSize(value: Float) = 4UL
-
-    override fun write(value: Float, buf: ByteBuffer) {
-        buf.putFloat(value)
-    }
-}
-
-/**
- * @suppress
- */
 public object FfiConverterDouble: FfiConverter<Double, Double> {
     override fun lift(value: Double): Double {
         return value
@@ -2255,8 +2232,6 @@ data class AndroidSessionConfig (
     , 
     var `mediaResolution`: kotlin.String?
     , 
-    var `voiceFx`: AndroidVoiceFxConfig
-    , 
     var `maxToolCallsPerTurn`: kotlin.UInt?
     , 
     var `enabledTools`: AndroidToolsEnableConfig
@@ -2297,7 +2272,6 @@ public object FfiConverterTypeAndroidSessionConfig: FfiConverterRustBuffer<Andro
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
-            FfiConverterTypeAndroidVoiceFxConfig.read(buf),
             FfiConverterOptionalUInt.read(buf),
             FfiConverterTypeAndroidToolsEnableConfig.read(buf),
             FfiConverterBoolean.read(buf),
@@ -2317,7 +2291,6 @@ public object FfiConverterTypeAndroidSessionConfig: FfiConverterRustBuffer<Andro
             FfiConverterOptionalString.allocationSize(value.`voice`) +
             FfiConverterOptionalString.allocationSize(value.`thinkingLevel`) +
             FfiConverterOptionalString.allocationSize(value.`mediaResolution`) +
-            FfiConverterTypeAndroidVoiceFxConfig.allocationSize(value.`voiceFx`) +
             FfiConverterOptionalUInt.allocationSize(value.`maxToolCallsPerTurn`) +
             FfiConverterTypeAndroidToolsEnableConfig.allocationSize(value.`enabledTools`) +
             FfiConverterBoolean.allocationSize(value.`proactiveVideo`) +
@@ -2336,7 +2309,6 @@ public object FfiConverterTypeAndroidSessionConfig: FfiConverterRustBuffer<Andro
             FfiConverterOptionalString.write(value.`voice`, buf)
             FfiConverterOptionalString.write(value.`thinkingLevel`, buf)
             FfiConverterOptionalString.write(value.`mediaResolution`, buf)
-            FfiConverterTypeAndroidVoiceFxConfig.write(value.`voiceFx`, buf)
             FfiConverterOptionalUInt.write(value.`maxToolCallsPerTurn`, buf)
             FfiConverterTypeAndroidToolsEnableConfig.write(value.`enabledTools`, buf)
             FfiConverterBoolean.write(value.`proactiveVideo`, buf)
@@ -2808,54 +2780,6 @@ public object FfiConverterTypeAndroidUiTreeSnapshot: FfiConverterRustBuffer<Andr
             FfiConverterUInt.write(value.`totalNodes`, buf)
             FfiConverterBoolean.write(value.`truncated`, buf)
             FfiConverterSequenceTypeAndroidUiNodeInfo.write(value.`nodes`, buf)
-    }
-}
-
-
-
-data class AndroidVoiceFxConfig (
-    var `preset`: kotlin.String
-    , 
-    var `pitchSemitones`: kotlin.Float?
-    , 
-    var `formantBrightness`: kotlin.Float?
-    , 
-    var `chestCutDb`: kotlin.Float?
-    
-){
-    
-
-    
-
-    
-    companion object
-}
-
-/**
- * @suppress
- */
-public object FfiConverterTypeAndroidVoiceFxConfig: FfiConverterRustBuffer<AndroidVoiceFxConfig> {
-    override fun read(buf: ByteBuffer): AndroidVoiceFxConfig {
-        return AndroidVoiceFxConfig(
-            FfiConverterString.read(buf),
-            FfiConverterOptionalFloat.read(buf),
-            FfiConverterOptionalFloat.read(buf),
-            FfiConverterOptionalFloat.read(buf),
-        )
-    }
-
-    override fun allocationSize(value: AndroidVoiceFxConfig) = (
-            FfiConverterString.allocationSize(value.`preset`) +
-            FfiConverterOptionalFloat.allocationSize(value.`pitchSemitones`) +
-            FfiConverterOptionalFloat.allocationSize(value.`formantBrightness`) +
-            FfiConverterOptionalFloat.allocationSize(value.`chestCutDb`)
-    )
-
-    override fun write(value: AndroidVoiceFxConfig, buf: ByteBuffer) {
-            FfiConverterString.write(value.`preset`, buf)
-            FfiConverterOptionalFloat.write(value.`pitchSemitones`, buf)
-            FfiConverterOptionalFloat.write(value.`formantBrightness`, buf)
-            FfiConverterOptionalFloat.write(value.`chestCutDb`, buf)
     }
 }
 
@@ -3720,38 +3644,6 @@ public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
         } else {
             buf.put(1)
             FfiConverterULong.write(value, buf)
-        }
-    }
-}
-
-
-
-
-/**
- * @suppress
- */
-public object FfiConverterOptionalFloat: FfiConverterRustBuffer<kotlin.Float?> {
-    override fun read(buf: ByteBuffer): kotlin.Float? {
-        if (buf.get().toInt() == 0) {
-            return null
-        }
-        return FfiConverterFloat.read(buf)
-    }
-
-    override fun allocationSize(value: kotlin.Float?): ULong {
-        if (value == null) {
-            return 1UL
-        } else {
-            return 1UL + FfiConverterFloat.allocationSize(value)
-        }
-    }
-
-    override fun write(value: kotlin.Float?, buf: ByteBuffer) {
-        if (value == null) {
-            buf.put(0)
-        } else {
-            buf.put(1)
-            FfiConverterFloat.write(value, buf)
         }
     }
 }

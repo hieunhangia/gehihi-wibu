@@ -3,7 +3,7 @@ use platform_ports::{
     BatteryInfo, BrightnessInfo, ClickNodeResult, ConnectivityInfo, InstalledAppInfo,
     LaunchedAppInfo, SystemStatus, UiBounds, UiNodeInfo, UiTreeSnapshot, VolumeInfo,
 };
-use session_runtime::{CoreSessionConfig, DEFAULT_VOICE, DEFAULT_VOICE_FX_PRESET, VoiceFxSettings};
+use session_runtime::{CoreSessionConfig, DEFAULT_VOICE};
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum BridgeError {
@@ -22,36 +22,6 @@ impl BridgeError {
 impl From<anyhow::Error> for BridgeError {
     fn from(err: anyhow::Error) -> Self {
         Self::new(format!("{err:#}"))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, uniffi::Record)]
-pub struct AndroidVoiceFxConfig {
-    pub preset: String,
-    pub pitch_semitones: Option<f32>,
-    pub formant_brightness: Option<f32>,
-    pub chest_cut_db: Option<f32>,
-}
-
-impl Default for AndroidVoiceFxConfig {
-    fn default() -> Self {
-        Self {
-            preset: DEFAULT_VOICE_FX_PRESET.to_string(),
-            pitch_semitones: None,
-            formant_brightness: None,
-            chest_cut_db: None,
-        }
-    }
-}
-
-impl From<&AndroidVoiceFxConfig> for VoiceFxSettings {
-    fn from(cfg: &AndroidVoiceFxConfig) -> Self {
-        Self {
-            preset: cfg.preset.clone(),
-            pitch_semitones: cfg.pitch_semitones,
-            formant_brightness: cfg.formant_brightness,
-            chest_cut_db: cfg.chest_cut_db,
-        }
     }
 }
 
@@ -91,7 +61,6 @@ pub struct AndroidSessionConfig {
     pub voice: Option<String>,
     pub thinking_level: Option<String>,
     pub media_resolution: Option<String>,
-    pub voice_fx: AndroidVoiceFxConfig,
     pub max_tool_calls_per_turn: Option<u32>,
     pub enabled_tools: AndroidToolsEnableConfig,
     pub proactive_video: bool,
@@ -112,7 +81,6 @@ impl Default for AndroidSessionConfig {
             voice: Some(DEFAULT_VOICE.to_string()),
             thinking_level: Some("minimal".to_string()),
             media_resolution: Some("medium".to_string()),
-            voice_fx: AndroidVoiceFxConfig::default(),
             max_tool_calls_per_turn: Some(live_session::DEFAULT_MAX_TOOL_CALLS_PER_TURN as u32),
             enabled_tools: AndroidToolsEnableConfig::default(),
             proactive_video: true,
@@ -136,7 +104,6 @@ impl AndroidSessionConfig {
             voice: self.voice.clone(),
             thinking_level: self.thinking_level.clone(),
             media_resolution: self.media_resolution.clone(),
-            voice_fx: VoiceFxSettings::from(&self.voice_fx),
             max_tool_calls_per_turn: self.max_tool_calls_per_turn.map(|v| v as usize),
             enabled_tools: agent_tools::CommonToolEnableConfig {
                 web_search: self.enabled_tools.web_search,

@@ -6,100 +6,14 @@ use live_session::{
     DEFAULT_MAX_TOOL_CALLS_PER_TURN, MAX_MAX_TOOL_CALLS_PER_TURN, MIN_MAX_TOOL_CALLS_PER_TURN,
     SessionGuardConfig,
 };
-use serde::{Deserialize, Serialize};
 use vlm_client::VlmClientConfig;
 use voice_audio::AudioEngineConfig;
-use voice_audio::voice_fx::{
-    MAX_CHEST_CUT_DB, MAX_FORMANT_BRIGHTNESS, MAX_PITCH_SEMITONES, MIN_CHEST_CUT_DB,
-    MIN_FORMANT_BRIGHTNESS, MIN_PITCH_SEMITONES, VoiceFxConfig, VoiceFxPreset, parse_preset,
-};
 
-pub const DEFAULT_VOICE: &str = "ja-jp-assistant-7";
-pub const DEFAULT_VOICE_FX_PRESET: &str = "off";
+pub const DEFAULT_VOICE: &str = "Aoede";
 pub use tavily_client::DEFAULT_TAVILY_API_URL;
 
 fn default_true() -> bool {
     true
-}
-
-fn default_voice_fx_preset() -> String {
-    DEFAULT_VOICE_FX_PRESET.to_string()
-}
-
-fn validate_voice_fx_override(name: &str, value: f32, min: f32, max: f32) -> Result<f32> {
-    if !value.is_finite() || !(min..=max).contains(&value) {
-        bail!("invalid voice_fx.{name} '{value}': expected finite number in {min}..={max}");
-    }
-    Ok(value)
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct VoiceFxSettings {
-    #[serde(default = "default_voice_fx_preset")]
-    pub preset: String,
-    #[serde(default)]
-    pub pitch_semitones: Option<f32>,
-    #[serde(default)]
-    pub formant_brightness: Option<f32>,
-    #[serde(default)]
-    pub chest_cut_db: Option<f32>,
-}
-
-impl Default for VoiceFxSettings {
-    fn default() -> Self {
-        Self {
-            preset: default_voice_fx_preset(),
-            pitch_semitones: None,
-            formant_brightness: None,
-            chest_cut_db: None,
-        }
-    }
-}
-
-impl VoiceFxSettings {
-    /// Convert and validate these settings into a [`VoiceFxConfig`].
-    pub fn to_voice_fx_config(&self) -> Result<VoiceFxConfig> {
-        let raw_preset = self.preset.trim();
-        let preset = parse_preset(raw_preset).ok_or_else(|| {
-            anyhow::anyhow!(
-                "invalid voice_fx.preset '{raw_preset}': expected off, anime_soft, anime_cute, anime_bright, or custom"
-            )
-        })?;
-
-        let mut cfg = VoiceFxConfig::from_preset(preset);
-        if preset == VoiceFxPreset::Off {
-            cfg.enabled = false;
-            return Ok(cfg);
-        }
-
-        if let Some(pitch) = self.pitch_semitones {
-            cfg.pitch_semitones = validate_voice_fx_override(
-                "pitch_semitones",
-                pitch,
-                MIN_PITCH_SEMITONES,
-                MAX_PITCH_SEMITONES,
-            )?;
-        }
-        if let Some(brightness) = self.formant_brightness {
-            cfg.formant_brightness = validate_voice_fx_override(
-                "formant_brightness",
-                brightness,
-                MIN_FORMANT_BRIGHTNESS,
-                MAX_FORMANT_BRIGHTNESS,
-            )?;
-        }
-        if let Some(chest_cut) = self.chest_cut_db {
-            cfg.chest_cut_db = validate_voice_fx_override(
-                "chest_cut_db",
-                chest_cut,
-                MIN_CHEST_CUT_DB,
-                MAX_CHEST_CUT_DB,
-            )?;
-        }
-
-        cfg.enabled = true;
-        Ok(cfg)
-    }
 }
 
 /// Canonical OS-agnostic session configuration shared by Desktop and Android.
@@ -110,7 +24,6 @@ pub struct CoreSessionConfig {
     pub voice: Option<String>,
     pub thinking_level: Option<String>,
     pub media_resolution: Option<String>,
-    pub voice_fx: VoiceFxSettings,
     pub max_tool_calls_per_turn: Option<usize>,
     pub enabled_tools: CommonToolEnableConfig,
     pub proactive_video: bool,
@@ -132,7 +45,6 @@ impl Default for CoreSessionConfig {
             voice: Some(DEFAULT_VOICE.to_string()),
             thinking_level: Some("minimal".to_string()),
             media_resolution: Some("medium".to_string()),
-            voice_fx: VoiceFxSettings::default(),
             max_tool_calls_per_turn: Some(DEFAULT_MAX_TOOL_CALLS_PER_TURN),
             enabled_tools: CommonToolEnableConfig::default(),
             proactive_video: default_true(),
@@ -156,9 +68,6 @@ impl CoreSessionConfig {
             errors.push(err.to_string());
         }
         if let Err(err) = self.to_session_guard_config() {
-            errors.push(err.to_string());
-        }
-        if let Err(err) = self.voice_fx.to_voice_fx_config() {
             errors.push(err.to_string());
         }
         errors
@@ -249,10 +158,7 @@ impl CoreSessionConfig {
     }
 
     pub fn to_audio_engine_config(&self) -> Result<AudioEngineConfig> {
-        Ok(AudioEngineConfig {
-            voice_fx: self.voice_fx.to_voice_fx_config()?,
-            ..AudioEngineConfig::default()
-        })
+        Ok(AudioEngineConfig::default())
     }
 
     pub fn to_common_tools_config(&self) -> Result<CommonToolsConfig> {
@@ -288,10 +194,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_core_config_requires_api_key() {
+    fn default_core_config_uses_aoede_and_requires_api_key() {
         let cfg = CoreSessionConfig::default();
+        assert_eq!(DEFAULT_VOICE, "Aoede");
+        assert_eq!(cfg.voice.as_deref(), Some("Aoede"));
         assert!(!cfg.validate().is_empty());
-        assert!(cfg.to_gemini_config().unwrap_err().to_string().contains("gemini_api_key"));
+        assert!(
+            cfg.to_gemini_config()
+                .unwrap_err()
+                .to_string()
+                .contains("gemini_api_key")
+        );
     }
 
     #[test]
@@ -301,12 +214,6 @@ mod tests {
             voice: Some("Aoede".to_string()),
             thinking_level: Some("low".to_string()),
             media_resolution: Some("high".to_string()),
-            voice_fx: VoiceFxSettings {
-                preset: "anime_bright".to_string(),
-                pitch_semitones: Some(2.0),
-                formant_brightness: Some(0.3),
-                chest_cut_db: Some(-3.0),
-            },
             max_tool_calls_per_turn: Some(25),
             include_desktop_paste_hints: false,
             ..CoreSessionConfig::default()
@@ -318,25 +225,19 @@ mod tests {
         assert_eq!(g.media_resolution, Some(MediaResolution::High));
         let guard = cfg.to_session_guard_config().unwrap();
         assert_eq!(guard.max_tool_calls_per_turn, 25);
-        let audio = cfg.to_audio_engine_config().unwrap();
-        assert!(audio.voice_fx.enabled);
+        let _audio = cfg.to_audio_engine_config().unwrap();
         let tools = cfg.to_common_tools_config().unwrap();
         assert!(!tools.include_desktop_paste_hints);
     }
 
     #[test]
-    fn rejects_out_of_range_voice_fx_and_tool_limits() {
+    fn rejects_out_of_range_tool_limits() {
         let cfg = CoreSessionConfig {
             gemini_api_key: "k".to_string(),
             max_tool_calls_per_turn: Some(0),
-            voice_fx: VoiceFxSettings {
-                preset: "anime_cute".to_string(),
-                pitch_semitones: Some(99.0),
-                ..VoiceFxSettings::default()
-            },
             ..CoreSessionConfig::default()
         };
         let errs = cfg.validate();
-        assert_eq!(errs.len(), 2);
+        assert_eq!(errs.len(), 1);
     }
 }

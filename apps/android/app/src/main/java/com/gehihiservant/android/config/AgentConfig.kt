@@ -2,7 +2,6 @@ package com.gehihiservant.android.config
 
 import com.gehihiservant.android.uniffi.AndroidSessionConfig
 import com.gehihiservant.android.uniffi.AndroidToolsEnableConfig
-import com.gehihiservant.android.uniffi.AndroidVoiceFxConfig
 import java.net.URI
 
 data class EnabledToolsConfig(
@@ -34,10 +33,6 @@ data class AgentConfig(
     val voice: String = DEFAULT_VOICE,
     val thinkingLevel: String = DEFAULT_THINKING_LEVEL,
     val mediaResolution: String = DEFAULT_MEDIA_RESOLUTION,
-    val voiceFxPreset: String = DEFAULT_VOICE_FX_PRESET,
-    val voicePitchSemitones: String = "",
-    val voiceFormantBrightness: String = "",
-    val voiceChestCutDb: String = "",
     val tavilyApiKey: String = "",
     val tavilyApiUrl: String = DEFAULT_TAVILY_API_URL,
     val maxToolCallsPerTurn: Int = DEFAULT_MAX_TOOL_CALLS_PER_TURN,
@@ -60,31 +55,6 @@ data class AgentConfig(
         if (normalizedRes !in MEDIA_RESOLUTIONS) {
             errors.add("Độ phân giải media không hợp lệ (chọn: ${MEDIA_RESOLUTIONS.joinToString(", ")}).")
         }
-        val normalizedFxPreset = voiceFxPreset.trim().lowercase()
-        if (normalizedFxPreset !in VOICE_FX_PRESETS) {
-            errors.add("Preset Voice FX không hợp lệ (chọn: ${VOICE_FX_PRESETS.joinToString(", ")}).")
-        }
-        validateOptionalFloat(
-            raw = voicePitchSemitones,
-            label = "Pitch (semitones)",
-            min = MIN_VOICE_PITCH_SEMITONES,
-            max = MAX_VOICE_PITCH_SEMITONES,
-            errors = errors
-        )
-        validateOptionalFloat(
-            raw = voiceFormantBrightness,
-            label = "Formant brightness",
-            min = MIN_VOICE_FORMANT_BRIGHTNESS,
-            max = MAX_VOICE_FORMANT_BRIGHTNESS,
-            errors = errors
-        )
-        validateOptionalFloat(
-            raw = voiceChestCutDb,
-            label = "Chest cut (dB)",
-            min = MIN_VOICE_CHEST_CUT_DB,
-            max = MAX_VOICE_CHEST_CUT_DB,
-            errors = errors
-        )
         val trimmedTavilyUrl = tavilyApiUrl.trim()
         if (!isValidHttpUrl(trimmedTavilyUrl)) {
             errors.add("Tavily API URL phải bắt đầu bằng http:// hoặc https:// và hợp lệ.")
@@ -103,12 +73,6 @@ data class AgentConfig(
         voice = voice.trim(),
         thinkingLevel = thinkingLevel.trim().lowercase(),
         mediaResolution = mediaResolution.trim().lowercase(),
-        voiceFx = AndroidVoiceFxConfig(
-            preset = voiceFxPreset.trim().lowercase(),
-            pitchSemitones = voicePitchSemitones.trim().toFloatOrNull()?.takeIf { it.isFinite() },
-            formantBrightness = voiceFormantBrightness.trim().toFloatOrNull()?.takeIf { it.isFinite() },
-            chestCutDb = voiceChestCutDb.trim().toFloatOrNull()?.takeIf { it.isFinite() }
-        ),
         maxToolCallsPerTurn = maxToolCallsPerTurn.toUInt(),
         enabledTools = enabledTools.toBridgeConfig(),
         proactiveVideo = true,
@@ -120,21 +84,6 @@ data class AgentConfig(
         tavilyApiUrl = tavilyApiUrl.trim().ifEmpty { DEFAULT_TAVILY_API_URL },
         enableLocalVlm = enableLocalVlm
     )
-
-    private fun validateOptionalFloat(
-        raw: String,
-        label: String,
-        min: Double,
-        max: Double,
-        errors: MutableList<String>
-    ) {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return
-        val value = trimmed.toDoubleOrNull()
-        if (value == null || !value.isFinite() || value !in min..max) {
-            errors.add("$label phải là số thực trong khoảng $min..$max.")
-        }
-    }
 
     private fun isValidHttpUrl(raw: String): Boolean {
         if (raw.isEmpty()) return false
@@ -148,25 +97,16 @@ data class AgentConfig(
     }
 
     companion object {
-        const val DEFAULT_VOICE = "ja-jp-assistant-7"
+        const val DEFAULT_VOICE = "Aoede"
         const val DEFAULT_THINKING_LEVEL = "minimal"
         const val DEFAULT_MEDIA_RESOLUTION = "medium"
-        const val DEFAULT_VOICE_FX_PRESET = "off"
         const val DEFAULT_TAVILY_API_URL = "https://api.tavily.com/search"
         const val DEFAULT_MAX_TOOL_CALLS_PER_TURN = 50
         const val MIN_MAX_TOOL_CALLS_PER_TURN = 1
         const val MAX_MAX_TOOL_CALLS_PER_TURN = 500
 
-        const val MIN_VOICE_PITCH_SEMITONES = -12.0
-        const val MAX_VOICE_PITCH_SEMITONES = 12.0
-        const val MIN_VOICE_FORMANT_BRIGHTNESS = -1.0
-        const val MAX_VOICE_FORMANT_BRIGHTNESS = 1.0
-        const val MIN_VOICE_CHEST_CUT_DB = -12.0
-        const val MAX_VOICE_CHEST_CUT_DB = 6.0
-
         val THINKING_LEVELS = listOf("minimal", "low", "medium", "high")
         val MEDIA_RESOLUTIONS = listOf("low", "medium", "high", "auto")
-        val VOICE_FX_PRESETS = listOf("off", "anime_soft", "anime_cute", "anime_bright", "custom")
 
         fun defaults(): AgentConfig = AgentConfig()
     }

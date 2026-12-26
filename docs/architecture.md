@@ -9,10 +9,10 @@ Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "
 - `crates/gemini-live`: WebSocket client kết nối Gemini Live & giao thức `BidiGenerateContent`.
 - `crates/tavily-client`: Async HTTP client gọi Tavily Search API.
 - `crates/vlm-client`: OpenAI-compatible HTTP client cho VLM grounding (`lfm3-vl` / `holo3.1`).
-- `crates/voice-audio`: Thu/phát âm thanh native `cpal`, DSP WebRTC `sonora` (AEC3/NS/AGC2), `EchoGuard` và bộ biến đổi giọng nói 24 kHz WSOLA `VoiceFx`.
+- `crates/voice-audio`: Thu/phát âm thanh native `cpal`, DSP WebRTC `sonora` (AEC3/NS/AGC2) và `EchoGuard`.
 - `crates/live-session`: Máy trạng thái phiên thoại (`runner/{mod.rs, tests.rs}`), `PlatformPromptProfile` (tách riêng prompt Desktop và Android, trung lập và tập trung nghiệp vụ), `SessionUiState` / `SessionUiSnapshot` (dùng chung Desktop & Android), `SessionGuard` (`mutates_ui`) và framework plugin `Tool` / `ToolRegistry`.
 - `crates/agent-tools`: Các tool dùng chung (`web_search`, `wait`, `type_text` với tùy chọn `include_desktop_paste_hints`, `clipboard`, `click_screen`, `scroll_screen`, `drag_screen`, `system_control`), module xác minh (`verification.rs`), so sánh ảnh (`visual_diff.rs`), VLM grounding (`grounding.rs`) và `register_common_tools`.
-- `crates/session-runtime`: **Single source of truth** cho `CoreSessionConfig`, `VoiceFxSettings` (mặc định `off`, một bộ defaults & validation duy nhất) và `LiveVoiceSession` (gói `VoiceAudioEngine` + `live_session::spawn_session` + `SessionUiState`).
+- `crates/session-runtime`: **Single source of truth** cho `CoreSessionConfig` và `LiveVoiceSession` (gói `VoiceAudioEngine` + `live_session::spawn_session` + `SessionUiState`).
 
 ### Tầng 2: `platforms/` — Platform Adapters riêng rẽ (không feature flag/cfg đan chéo)
 - `platforms/desktop-common`: Helper thuần CPU dùng chung giữa Wayland và Windows (`control`, `cursor`, `keys`, `screen`, `screen_frame`, `system_math`, `token_store`, `typing`).

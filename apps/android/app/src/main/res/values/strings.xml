@@ -18,25 +18,20 @@
     <string name="status_api_key_configured">Đã cấu hình</string>
     <string name="status_api_key_missing">Chưa cấu hình</string>
     <string name="config_summary_primary">API Key: %1$s · %2$s · %3$s</string>
-    <string name="config_summary_secondary">Voice FX: %1$s · VLM: %2$s</string>
+    <string name="config_summary_secondary">Độ phân giải: %1$s · VLM: %2$s</string>
     <string name="status_summary_vlm_on_model">Bật (%1$s)</string>
     <string name="status_summary_vlm_on_no_model">Bật (chưa có model)</string>
     <string name="status_summary_vlm_off">Tắt</string>
 
     <string name="section_settings_gemini">Gemini Live</string>
-    <string name="section_settings_voice_fx">Hiệu ứng giọng nói (Voice FX)</string>
     <string name="section_settings_tavily">Tìm kiếm web (Tavily)</string>
     <string name="section_settings_vlm">VLM On-device (LiteRT-LM)</string>
     <string name="section_settings_tools">Công cụ &amp; Giới hạn Agent</string>
 
     <string name="hint_gemini_api_key">Gemini API Key</string>
-    <string name="hint_voice">Giọng nói (mặc định: ja-jp-assistant-7)</string>
+    <string name="hint_voice">Giọng nói (mặc định: Aoede)</string>
     <string name="hint_thinking_level">Mức suy luận (minimal / low / medium / high)</string>
     <string name="hint_media_resolution">Độ phân giải media (low / medium / high / auto)</string>
-    <string name="hint_voice_fx_preset">Preset Voice FX</string>
-    <string name="hint_voice_pitch">Pitch semitones (-12.0 .. 12.0, tùy chọn)</string>
-    <string name="hint_voice_formant">Formant brightness (-1.0 .. 1.0, tùy chọn)</string>
-    <string name="hint_voice_chest_cut">Chest cut dB (-12.0 .. 6.0, tùy chọn)</string>
     <string name="hint_tavily_api_key">Tavily API Key (tuỳ chọn)</string>
     <string name="hint_tavily_api_url">Tavily API URL</string>
     <string name="hint_max_tool_calls_per_turn">Giới hạn tool mỗi lượt (1..500)</string>

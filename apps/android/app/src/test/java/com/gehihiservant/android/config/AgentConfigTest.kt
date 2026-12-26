@@ -12,13 +12,9 @@ class AgentConfigTest {
     fun defaults_matchDesktopEnvExample() {
         val config = AgentConfig.defaults()
         assertEquals("", config.geminiApiKey)
-        assertEquals("ja-jp-assistant-7", config.voice)
+        assertEquals("Aoede", config.voice)
         assertEquals("minimal", config.thinkingLevel)
         assertEquals("medium", config.mediaResolution)
-        assertEquals("off", config.voiceFxPreset)
-        assertEquals("", config.voicePitchSemitones)
-        assertEquals("", config.voiceFormantBrightness)
-        assertEquals("", config.voiceChestCutDb)
         assertEquals("", config.tavilyApiKey)
         assertEquals("https://api.tavily.com/search", config.tavilyApiUrl)
         assertEquals(50, config.maxToolCallsPerTurn)
@@ -59,16 +55,6 @@ class AgentConfigTest {
     }
 
     @Test
-    fun validate_rejectsInvalidVoiceFxValues() {
-        assertFalse(AgentConfig(geminiApiKey = "k", voiceFxPreset = "chipmunk").validate().isEmpty())
-        assertFalse(AgentConfig(geminiApiKey = "k", voicePitchSemitones = "20.0").validate().isEmpty())
-        assertFalse(AgentConfig(geminiApiKey = "k", voicePitchSemitones = "NaN").validate().isEmpty())
-        assertFalse(AgentConfig(geminiApiKey = "k", voiceFormantBrightness = "1.5").validate().isEmpty())
-        assertFalse(AgentConfig(geminiApiKey = "k", voiceChestCutDb = "-13.0").validate().isEmpty())
-        assertFalse(AgentConfig(geminiApiKey = "k", voiceChestCutDb = "7.0").validate().isEmpty())
-    }
-
-    @Test
     fun validate_rejectsInvalidTavilyUrlAndToolBudget() {
         assertFalse(AgentConfig(geminiApiKey = "k", tavilyApiUrl = "ftp://example.com").validate().isEmpty())
         assertFalse(AgentConfig(geminiApiKey = "k", tavilyApiUrl = "not-a-url").validate().isEmpty())
@@ -88,17 +74,13 @@ class AgentConfigTest {
 
         val bridge = config.toBridgeConfig()
         assertEquals("my-secret", bridge.geminiApiKey)
-        assertEquals("ja-jp-assistant-7", bridge.voice)
+        assertEquals("Aoede", bridge.voice)
         assertEquals("minimal", bridge.thinkingLevel)
         assertEquals("medium", bridge.mediaResolution)
         assertEquals("https://api.tavily.com/search", bridge.tavilyApiUrl)
         assertEquals(50u, bridge.maxToolCallsPerTurn)
         assertNull(bridge.tavilyApiKey)
         assertFalse(bridge.enableLocalVlm)
-        assertEquals("off", bridge.voiceFx.preset)
-        assertNull(bridge.voiceFx.pitchSemitones)
-        assertNull(bridge.voiceFx.formantBrightness)
-        assertNull(bridge.voiceFx.chestCutDb)
         assertTrue(bridge.enabledTools.webSearch)
         assertTrue(bridge.enabledTools.deviceControl)
     }
@@ -110,10 +92,6 @@ class AgentConfigTest {
             voice = "Puck",
             thinkingLevel = "HIGH",
             mediaResolution = "auto",
-            voiceFxPreset = "anime_soft",
-            voicePitchSemitones = "2.4",
-            voiceFormantBrightness = "0.35",
-            voiceChestCutDb = "-4.5",
             tavilyApiKey = "tvly-123",
             tavilyApiUrl = "https://tavily.local/search",
             maxToolCallsPerTurn = 120,
@@ -132,10 +110,6 @@ class AgentConfigTest {
         assertEquals("https://tavily.local/search", bridge.tavilyApiUrl)
         assertEquals(120u, bridge.maxToolCallsPerTurn)
         assertTrue(bridge.enableLocalVlm)
-        assertEquals("anime_soft", bridge.voiceFx.preset)
-        assertEquals(2.4f, bridge.voiceFx.pitchSemitones!!, 1e-5f)
-        assertEquals(0.35f, bridge.voiceFx.formantBrightness!!, 1e-5f)
-        assertEquals(-4.5f, bridge.voiceFx.chestCutDb!!, 1e-5f)
         assertFalse(bridge.enabledTools.webSearch)
         assertFalse(bridge.enabledTools.deviceControl)
         assertTrue(bridge.enabledTools.typeText)

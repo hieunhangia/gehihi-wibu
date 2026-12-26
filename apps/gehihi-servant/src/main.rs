@@ -8,7 +8,6 @@ use gehihi_servant::config::AppConfig;
 use gehihi_servant::ui::controller::RuntimeConfig;
 use gehihi_servant::ui::shell::run_adaptive_desktop;
 use live_session::ToolRegistry;
-use voice_audio::voice_fx::VoiceFxConfig;
 
 #[cfg(debug_assertions)]
 const DEFAULT_LOG_FILTER: &str = "info,gehihi_servant=debug,agent_tools=debug,gemini_live=debug,live_session=debug,platform_desktop_common=debug,platform_wayland=debug,platform_windows=debug,session_runtime=debug,tavily_client=debug,vlm_client=debug,voice_audio=debug";
@@ -23,15 +22,12 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let voice_fx_config = VoiceFxConfig::from_env();
-
     let runtime_cfg = match AppConfig::from_env() {
         Ok(cfg) => {
             let desktop_cfg = cfg.to_desktop_tools_config();
             match gehihi_servant::tools::build_desktop_tools(&desktop_cfg) {
                 Ok(registry) => RuntimeConfig {
                     app_config: Some(cfg),
-                    voice_fx_config,
                     startup_error: None,
                     tools: Arc::new(registry),
                 },
@@ -39,7 +35,6 @@ fn main() -> anyhow::Result<()> {
                     tracing::warn!(error = %err, "Failed to initialize tool registry");
                     RuntimeConfig {
                         app_config: Some(cfg),
-                        voice_fx_config,
                         startup_error: Some(
                             "Không thể khởi tạo một số công cụ. Trợ lý vẫn hoạt động bình thường."
                                 .to_string(),
@@ -53,7 +48,6 @@ fn main() -> anyhow::Result<()> {
             tracing::warn!(error = %err, "Startup configuration missing or invalid");
             RuntimeConfig {
                 app_config: None,
-                voice_fx_config,
                 startup_error: Some(
                     "Chưa tìm thấy cấu hình kết nối (tệp .env hoặc biến GEMINI_API_KEY, GEMINI_VOICE). Bạn vui lòng kiểm tra lại cấu hình trước khi bấm Bắt đầu."
                         .to_string(),

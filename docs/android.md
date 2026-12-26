@@ -66,7 +66,7 @@ adb install -r apps/android/app/build/outputs/apk/debug/app-debug.apk
 
 ## Cấu hình & 5 quyền cần cấp
 
-Nhấn biểu tượng bánh răng (**⚙**) trên màn hình chính để mở **Cài đặt** (`SettingsActivity`), cấu hình Gemini Live, Voice FX, Tavily Search, VLM On-device (`LiteRT-LM 0.21.0`) và 9 nhóm công cụ.
+Nhấn biểu tượng bánh răng (**⚙**) trên màn hình chính để mở **Cài đặt** (`SettingsActivity`), cấu hình Gemini Live, Tavily Search, VLM On-device (`LiteRT-LM 0.21.0`) và 9 nhóm công cụ.
 
 Cấp đủ 5 quyền:
 1. **Microphone (`RECORD_AUDIO`)**

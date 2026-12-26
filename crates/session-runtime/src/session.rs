@@ -241,11 +241,6 @@ impl LiveVoiceSession {
                         }
                     }
                     SessionEvent::TurnComplete => {
-                        if let Ok(guard) = pump_audio.lock()
-                            && let Some(engine) = guard.as_ref()
-                        {
-                            engine.flush_playback_fx();
-                        }
                         let snap = pump_ui.lock().ok().map(|mut st| {
                             st.on_turn_complete();
                             st.snapshot()

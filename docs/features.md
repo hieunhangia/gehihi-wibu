@@ -7,9 +7,8 @@
 - **Chia sẻ toàn màn hình trực tiếp:**
   - Gửi khung hình liên tục đúng chuẩn **1 FPS** (`1000 ms`) định dạng JPEG (kích thước tối đa `768 px`) để Gemini 4 Live xử lý chủ động (`proactiveVideo = true`); `live-session` giới hạn tốc độ tối đa 1 FPS và ưu tiên đi thẳng cho ảnh xác minh `post_action_frame` của tool.
   - Hỗ trợ native trên **Linux Wayland** (`xdg-desktop-portal` + `PipeWire`, tự động lưu và xoay vòng `restore_token` để chỉ cần cấp quyền 1 lần) và **Windows** (`xcap`).
-- **Xử lý âm thanh & Voice FX thuần Rust:**
+- **Xử lý âm thanh thuần Rust:**
   - Khử tiếng vọng WebRTC **AEC3 + lọc nhiễu NS + cân bằng âm lượng AGC2** qua `sonora` kết hợp `cpal` và `EchoGuard`, cho phép dùng loa ngoài mà không bị vọng tiếng và vẫn ngắt lời tự nhiên.
-  - Bộ biến đổi giọng nói thời gian thực (`Voice FX`) tích hợp ngay trên luồng phát 24 kHz (mặc định tắt: `off`).
 - **Thanh công cụ nổi trong suốt native (`wgpu` + `egui`):**
   - Render trực tiếp bằng **`wgpu` + `egui` (`egui-wgpu` / `egui-winit`)** dạng **một thanh ngang duy nhất** gồm trạng thái và toàn bộ nút điều khiển đứng cạnh nhau (không có hệ thống render 3D).
   - Hai chế độ hiển thị: **Thường (`1x`, `510×50`)** và **Thu gọn (`0.5x`, `220×40`)**. Khung thông báo và khung nhập văn bản tự động mở rộng bên dưới thanh công cụ (hoặc phía trên khi neo ở góc dưới trên Wayland).
