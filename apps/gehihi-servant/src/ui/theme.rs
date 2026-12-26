@@ -34,7 +34,7 @@ impl WindowScalePreset {
         match self {
             Self::Normal => {
                 let w = WINDOW_WIDTH.round() as u32;
-                let h = 50
+                let h = WINDOW_HEIGHT.round() as u32
                     + if has_notice { 78 } else { 0 }
                     + if text_input_open { 130 } else { 0 };
                 (w, h)

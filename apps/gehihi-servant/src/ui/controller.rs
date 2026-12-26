@@ -294,7 +294,6 @@ pub async fn run_controller_loop(
                 }
             },
             audio_ev = recv_opt(&mut rt.audio_rx) => match audio_ev {
-                Some(AudioEvent::PlaybackReferenceChunk { .. }) => RuntimeStep::Continue,
                 Some(AudioEvent::PlaybackStateChanged(playing)) => {
                     emit_ui_event(
                         &event_tx,

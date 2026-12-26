@@ -207,8 +207,6 @@ impl AndroidRuntime {
             audio: audio_cfg,
             enable_audio: config.enable_audio,
             initial_mic_muted: false,
-            // Future 3D Avatar on Android: flip to `true` to drive LipSyncAnalyzer.
-            emit_playback_reference: false,
             session_options: StartSessionOptions {
                 voice_override: None,
                 initial_screen_active: config.initial_screen_active,
@@ -260,7 +258,6 @@ impl AndroidRuntime {
                     LiveVoiceSessionEvent::Activity(_)
                     | LiveVoiceSessionEvent::PlaybackChanged(_)
                     | LiveVoiceSessionEvent::BargeInChanged(_)
-                    | LiveVoiceSessionEvent::PlaybackReferenceChunk { .. }
                     | LiveVoiceSessionEvent::Interrupted
                     | LiveVoiceSessionEvent::TurnComplete => {}
                 }

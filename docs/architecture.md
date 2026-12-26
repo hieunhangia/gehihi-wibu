@@ -15,8 +15,8 @@ Dự án được tổ chức dưới dạng **Virtual Workspace** (`edition = "
 - `crates/session-runtime`: **Single source of truth** cho `CoreSessionConfig` và `LiveVoiceSession` (gói `VoiceAudioEngine` + `live_session::spawn_session` + `SessionUiState`).
 
 ### Tầng 2: `platforms/` — Platform Adapters riêng rẽ (không feature flag/cfg đan chéo)
-- `platforms/desktop-common`: Helper thuần CPU dùng chung giữa Wayland và Windows (`control`, `cursor`, `keys`, `screen`, `screen_frame`, `system_math`, `token_store`, `typing`).
-- `platforms/wayland`: Toàn bộ backend Linux Wayland (Portal, PipeWire, EIS, wlr-virtual-input, ext-capture, Hyprland cursor, `sysfs`/`wpctl`/`ddcutil`/`pactl`).
+- `platforms/desktop-common`: Helper thuần CPU dùng chung giữa Wayland và Windows (`control`, `keys`, `screen`, `screen_frame`, `system_math`, `token_store`, `typing`).
+- `platforms/wayland`: Toàn bộ backend Linux Wayland (Portal, PipeWire, EIS, wlr-virtual-input, ext-capture, `sysfs`/`wpctl`/`ddcutil`/`pactl`).
 - `platforms/windows`: Toàn bộ backend Windows (`Win32` SendInput, Clipboard, `xcap`, Core Audio WASAPI, WMI/DDC brightness, Per-Monitor DPI v2, `GetCursorPos`). Kiểm tra cross-compile trực tiếp trên Linux qua `cargo check --target x86_64-pc-windows-msvc -p platform-windows -p platform-desktop-common`.
 - `platforms/android-bridge`: Cầu nối **UniFFI 0.32** type-safe (`ffi.rs`, `ports.rs`, `runtime.rs` dùng `session-runtime::LiveVoiceSession` + `PlatformPromptProfile::android()`), truyền thẳng byte ảnh thô (`Vec<u8>`), cùng tool riêng Android `device_control`. Chỉ giữ một hàm JNI siêu mỏng (`jni_init.rs`: `nativeInitAndroidContext`) để khởi tạo `ndk_context` cho `cpal`/Oboe và `tracing-android`.
 

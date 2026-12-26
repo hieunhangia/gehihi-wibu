@@ -57,11 +57,6 @@ impl AppState {
             .window_size_px(self.notice.is_some(), self.text_input_open)
     }
 
-    pub fn window_size_logical(&self) -> (f32, f32) {
-        let (w, h) = self.window_size_px();
-        (w as f32, h as f32)
-    }
-
     pub fn cycle_window_scale(&mut self) -> theme::WindowScalePreset {
         self.window_scale = self.window_scale.next();
         self.window_scale

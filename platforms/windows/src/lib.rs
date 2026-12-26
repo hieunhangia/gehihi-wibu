@@ -26,7 +26,7 @@ use platform_ports::{
 #[cfg(target_os = "windows")]
 pub use control::{WindowsPointer, WindowsSnapshot};
 #[cfg(target_os = "windows")]
-pub use cursor::{PlatformPointerProbe, start_native_poller};
+pub use cursor::PlatformPointerProbe;
 #[cfg(target_os = "windows")]
 pub use input::{WindowsClipboard, WindowsKeyboard, WindowsTyper};
 #[cfg(target_os = "windows")]

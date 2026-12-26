@@ -1,4 +1,4 @@
-//! Native Linux Wayland platform adapter (Portal, PipeWire, EIS, wlr-virtual-input, ext-capture, Hyprland cursor, system controls).
+//! Native Linux Wayland platform adapter (Portal, PipeWire, EIS, wlr-virtual-input, ext-capture, system controls).
 
 #[cfg(target_os = "linux")]
 mod cursor;
@@ -28,10 +28,7 @@ use platform_desktop_common::control::DesktopControlPorts;
 use platform_ports::{ClipboardPort, KeyboardPort, PointerPort, ScreenSnapshotPort, TextTyper};
 
 #[cfg(target_os = "linux")]
-pub use cursor::{
-    HyprlandLayerGeometry, HyprlandMonitor, PlatformPointerProbe, parse_hyprland_cursorpos_json,
-    parse_hyprland_monitors_json, start_native_poller,
-};
+pub use cursor::PlatformPointerProbe;
 #[cfg(target_os = "linux")]
 pub use portal::{LazyWaylandControl, is_native_wayland};
 #[cfg(target_os = "linux")]

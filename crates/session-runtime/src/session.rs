@@ -22,8 +22,6 @@ pub struct LiveVoiceSessionOptions {
     pub audio: AudioEngineConfig,
     pub enable_audio: bool,
     pub initial_mic_muted: bool,
-    /// When `true`, forwards `PlaybackReferenceChunk` for lip-sync analysis (Desktop now; Android 3D Avatar later).
-    pub emit_playback_reference: bool,
     pub session_options: StartSessionOptions,
     pub tools: Arc<ToolRegistry>,
 }
@@ -44,10 +42,6 @@ pub enum LiveVoiceSessionEvent {
     },
     PlaybackChanged(bool),
     BargeInChanged(bool),
-    PlaybackReferenceChunk {
-        sample_rate: u32,
-        samples: Vec<f32>,
-    },
     Interrupted,
     TurnComplete,
     GoAway {
@@ -129,23 +123,9 @@ impl LiveVoiceSession {
         let audio_event_task = audio_event_rx.map(|mut rx| {
             let ev_tx = out_tx.clone();
             let ev_ui = Arc::clone(&ui_state);
-            let emit_ref = opts.emit_playback_reference;
             tokio::spawn(async move {
                 while let Some(ev) = rx.recv().await {
                     match ev {
-                        AudioEvent::PlaybackReferenceChunk {
-                            sample_rate,
-                            samples,
-                        } => {
-                            if emit_ref {
-                                let _ = ev_tx.try_send(
-                                    LiveVoiceSessionEvent::PlaybackReferenceChunk {
-                                        sample_rate,
-                                        samples,
-                                    },
-                                );
-                            }
-                        }
                         AudioEvent::PlaybackStateChanged(playing) => {
                             let snap = ev_ui.lock().ok().map(|mut st| {
                                 st.on_playback_changed(playing);

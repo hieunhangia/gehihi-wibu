@@ -21,7 +21,6 @@ use crate::echo_guard::{EchoGuard, EchoGuardConfig};
 
 const PLAYBACK_RB_CAPACITY: usize = PLAYBACK_SAMPLE_RATE as usize * 10;
 const RENDER_REF_RB_CAPACITY: usize = CAPTURE_SAMPLE_RATE as usize / 2;
-const PLAYBACK_MONITOR_WINDOW_SAMPLES: usize = CAPTURE_APM_FRAME_SAMPLES * 2;
 const DSP_IDLE_SLEEP: Duration = Duration::from_millis(5);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,10 +31,6 @@ pub enum CaptureEvent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AudioEvent {
-    PlaybackReferenceChunk {
-        sample_rate: u32,
-        samples: Vec<f32>,
-    },
     PlaybackStateChanged(bool),
     BargeInStateChanged(bool),
     Error(String),
@@ -758,7 +753,6 @@ fn run_audio_dsp_thread(
     let mut was_sending_to_gemini = false;
 
     let mut render_accum: Vec<f32> = Vec::with_capacity(1024);
-    let mut playback_monitor_accum: Vec<f32> = Vec::with_capacity(PLAYBACK_MONITOR_WINDOW_SAMPLES);
     let mut capture_16k_accum: Vec<f32> = Vec::with_capacity(2048);
     let mut processed_chunk: Vec<f32> = Vec::with_capacity(CAPTURE_CHUNK_SAMPLES * 2);
     let mut pcm_bytes: Vec<u8> = Vec::with_capacity(CAPTURE_CHUNK_SAMPLES * 2);
@@ -783,16 +777,12 @@ fn run_audio_dsp_thread(
             if was_barge_in {
                 let _ = event_tx.try_send(AudioEvent::BargeInStateChanged(false));
             }
-            playback_monitor_accum.clear();
         }
 
         let is_playing = controls.is_playing.load(Ordering::Acquire);
         if is_playing != last_playing {
             last_playing = is_playing;
             let _ = event_tx.try_send(AudioEvent::PlaybackStateChanged(is_playing));
-            if !is_playing {
-                playback_monitor_accum.clear();
-            }
         }
 
         // Feed far-end render reference first (render-before-capture ordering for AEC3).
@@ -807,21 +797,6 @@ fn run_audio_dsp_thread(
                 frame_10ms.copy_from_slice(&render_accum[..CAPTURE_APM_FRAME_SAMPLES]);
                 render_accum.drain(..CAPTURE_APM_FRAME_SAMPLES);
                 processor.feed_render_10ms(&frame_10ms);
-
-                if is_playing {
-                    playback_monitor_accum.extend_from_slice(&frame_10ms);
-                    while playback_monitor_accum.len() >= PLAYBACK_MONITOR_WINDOW_SAMPLES {
-                        let samples: Vec<f32> = playback_monitor_accum
-                            .drain(..PLAYBACK_MONITOR_WINDOW_SAMPLES)
-                            .collect();
-                        let _ = event_tx.try_send(AudioEvent::PlaybackReferenceChunk {
-                            sample_rate: CAPTURE_SAMPLE_RATE,
-                            samples,
-                        });
-                    }
-                } else {
-                    playback_monitor_accum.clear();
-                }
             }
         }
 
